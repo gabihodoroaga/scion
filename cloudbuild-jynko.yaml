@@ -1,0 +1,46 @@
+# scion/cloudbuild-jynko.yaml
+steps:
+  # 1. Build Hub image (root Dockerfile builds web/ frontend + static Go binary)
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-hub'
+    env: ['DOCKER_BUILDKIT=1']
+    args:
+      - 'build'
+      - '--platform=linux/amd64'
+      - '-t'
+      - '${_REGISTRY}/hub:${SHORT_SHA}'
+      - '-t'
+      - '${_REGISTRY}/hub:latest'
+      - '-f'
+      - 'Dockerfile'
+      - '.'
+
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'push-hub'
+    args: ['push', '--all-tags', '${_REGISTRY}/hub']
+    waitFor: ['build-hub']
+
+  # 2. Roll out new Cloud Run revision (preserves all existing volumes, secrets & env vars)
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk:slim'
+    id: 'deploy-hub'
+    entrypoint: 'gcloud'
+    args:
+      - 'run'
+      - 'services'
+      - 'update'
+      - '${_HUB_SERVICE}'
+      - '--image=${_REGISTRY}/hub:${SHORT_SHA}'
+      - '--region=${_REGION}'
+      - '--project=${PROJECT_ID}'
+      - '--quiet'
+    waitFor: ['push-hub']
+
+substitutions:
+  _REGISTRY: 'eu.gcr.io/aparaturafiscala-178410/jynko-scion'
+  _REGION: 'europe-west3'
+  _HUB_SERVICE: 'jynko-scion-hub'
+
+options:
+  machineType: 'E2_HIGHCPU_8'
+  logging: CLOUD_LOGGING_ONLY
+timeout: '1800s'

@@ -1,0 +1,93 @@
+# scion/cloudbuild-jynko-images.yaml
+steps:
+  # 1. Build core-base (context MUST be image-build/)
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-core-base'
+    dir: 'image-build'
+    env: ['DOCKER_BUILDKIT=1']
+    args:
+      - 'build'
+      - '--platform=linux/amd64'
+      - '-t'
+      - '${_REGISTRY}/core-base:latest'
+      - '-f'
+      - 'core-base/Dockerfile'
+      - '.'
+
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'push-core-base'
+    args: ['push', '${_REGISTRY}/core-base:latest']
+    waitFor: ['build-core-base']
+
+  # 2. Build scion-base (compiles scion + sciontool; context is repo root)
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-scion-base'
+    env: ['DOCKER_BUILDKIT=1']
+    args:
+      - 'build'
+      - '--platform=linux/amd64'
+      - '--build-arg'
+      - 'BASE_IMAGE=${_REGISTRY}/core-base:latest'
+      - '--build-arg'
+      - 'GIT_COMMIT=${SHORT_SHA}'
+      - '-t'
+      - '${_REGISTRY}/scion-base:latest'
+      - '-f'
+      - 'image-build/scion-base/Dockerfile'
+      - '.'
+    waitFor: ['push-core-base']
+
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'push-scion-base'
+    args: ['push', '${_REGISTRY}/scion-base:latest']
+    waitFor: ['build-scion-base']
+
+  # 3. Build Antigravity (agy) harness (context is harnesses/antigravity)
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-antigravity'
+    dir: 'harnesses/antigravity'
+    env: ['DOCKER_BUILDKIT=1']
+    args:
+      - 'build'
+      - '--platform=linux/amd64'
+      - '--build-arg'
+      - 'BASE_IMAGE=${_REGISTRY}/scion-base:latest'
+      - '--build-arg'
+      - 'TARGETARCH=amd64'
+      - '-t'
+      - '${_REGISTRY}/scion-antigravity:latest'
+      - '-f'
+      - 'Dockerfile'
+      - '.'
+    waitFor: ['push-scion-base']
+
+  # 4. Build Claude Code harness (context is harnesses/claude)
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build-claude'
+    dir: 'harnesses/claude'
+    env: ['DOCKER_BUILDKIT=1']
+    args:
+      - 'build'
+      - '--platform=linux/amd64'
+      - '--build-arg'
+      - 'BASE_IMAGE=${_REGISTRY}/scion-base:latest'
+      - '-t'
+      - '${_REGISTRY}/scion-claude:latest'
+      - '-f'
+      - 'Dockerfile'
+      - '.'
+    waitFor: ['push-scion-base']
+
+images:
+  - '${_REGISTRY}/core-base:latest'
+  - '${_REGISTRY}/scion-base:latest'
+  - '${_REGISTRY}/scion-antigravity:latest'
+  - '${_REGISTRY}/scion-claude:latest'
+
+substitutions:
+  _REGISTRY: 'eu.gcr.io/aparaturafiscala-178410/jynko-scion'
+
+options:
+  machineType: 'E2_HIGHCPU_8'
+  logging: CLOUD_LOGGING_ONLY
+timeout: '3600s'
