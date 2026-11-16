@@ -164,10 +164,11 @@ func TestPreflight_KeepsEndpointPathPrefix(t *testing.T) {
 // TestPreflight_SendsTransportHeaders: the preflight carries the same
 // transport (IAP) credentials as the WebSocket dial.
 func TestPreflight_SendsTransportHeaders(t *testing.T) {
-	var gotAuth, gotProxy string
+	var gotAuth, gotProxy, gotAppAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
 		gotProxy = r.Header.Get("Proxy-Authorization")
+		gotAppAuth = r.Header.Get(transportauth.HeaderAppAuthorization)
 		w.WriteHeader(http.StatusOK)
 	}))
 	t.Cleanup(srv.Close)
@@ -179,8 +180,9 @@ func TestPreflight_SendsTransportHeaders(t *testing.T) {
 		TransportMode:   transportauth.HeaderProxyAuthorization,
 	})
 	require.NoError(t, c.Preflight(context.Background()))
-	assert.Equal(t, "Bearer scion-user-token", gotAuth)
+	assert.Equal(t, "Bearer oidc-transport-token", gotAuth)
 	assert.Equal(t, "Bearer oidc-transport-token", gotProxy)
+	assert.Equal(t, "Bearer scion-user-token", gotAppAuth)
 }
 
 // TestPreflight_RedirectIsNotFollowed: a redirect (for example an auth

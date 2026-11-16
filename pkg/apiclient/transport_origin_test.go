@@ -329,7 +329,7 @@ func TestAuthenticatedHTTPClient_TransportAuthOnlyOnHubOrigin(t *testing.T) {
 
 			hubHeaders := map[transportauth.HeaderMode]string{
 				transportauth.HeaderAuthorization:           " authorization=Bearer transport-token proxy= serverless=",
-				transportauth.HeaderProxyAuthorization:      " authorization= proxy=Bearer transport-token serverless=",
+				transportauth.HeaderProxyAuthorization:      " authorization=Bearer transport-token proxy=Bearer transport-token serverless=",
 				transportauth.HeaderServerlessAuthorization: " authorization= proxy= serverless=Bearer transport-token",
 			}[tc.mode]
 			none := " authorization= proxy= serverless="

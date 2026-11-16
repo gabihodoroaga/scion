@@ -49,12 +49,13 @@ func (f *fakeTokenSource) SetToken(token string, expiry time.Time) {
 func (f *fakeTokenSource) Expiry() time.Time { return f.expiry }
 
 func TestConnect_WithTransportAuth_IAP(t *testing.T) {
-	var receivedAuth, receivedProxy string
+	var receivedAuth, receivedProxy, receivedAppAuth string
 	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		receivedAuth = r.Header.Get("Authorization")
 		receivedProxy = r.Header.Get("Proxy-Authorization")
+		receivedAppAuth = r.Header.Get(transportauth.HeaderAppAuthorization)
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
@@ -76,8 +77,9 @@ func TestConnect_WithTransportAuth_IAP(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = client.Close() }()
 
-	assert.Equal(t, "Bearer scion-user-token", receivedAuth, "scion token should be in Authorization")
+	assert.Equal(t, "Bearer oidc-transport-token", receivedAuth, "OIDC token should be in Authorization for Cloud Run Direct IAP")
 	assert.Equal(t, "Bearer oidc-transport-token", receivedProxy, "OIDC token should be in Proxy-Authorization")
+	assert.Equal(t, "Bearer scion-user-token", receivedAppAuth, "scion token should be in X-Scion-Authorization")
 }
 
 func TestConnect_WithTransportAuth_CloudRunInvoker(t *testing.T) {

@@ -1147,8 +1147,8 @@ func (ws *WebServer) MountHubAPI(hubHandler http.Handler, hubShutdown func(conte
 // takes the place of its driver's Google ID token (fixtureSessionBearer).
 func (ws *WebServer) sessionToBearerMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// If the caller already supplied an Authorization header, pass through.
-		if r.Header.Get("Authorization") != "" {
+		// If the caller already supplied an Authorization or X-Scion-Authorization header, pass through.
+		if r.Header.Get("Authorization") != "" || r.Header.Get(HeaderScionAuthorization) != "" {
 			// Proxy mode only, downgrade-only: see fixtureSessionBearer.
 			if tok := ws.fixtureSessionBearer(w, r); tok != "" {
 				r2 := r.Clone(r.Context())

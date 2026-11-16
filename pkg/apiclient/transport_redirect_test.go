@@ -297,13 +297,14 @@ func TestDo_SameOriginRedirectKeepsHeaders(t *testing.T) {
 
 func TestDo_CrossOriginRedirectOmitsTransportToken(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		mode   transportauth.HeaderMode
-		header string
+		name        string
+		mode        transportauth.HeaderMode
+		headers     string
+		checkHeader string
 	}{
-		{"authorization", transportauth.HeaderAuthorization, "Authorization"},
-		{"proxy_authorization", transportauth.HeaderProxyAuthorization, "Proxy-Authorization"},
-		{"serverless_authorization", transportauth.HeaderServerlessAuthorization, "X-Serverless-Authorization"},
+		{"authorization", transportauth.HeaderAuthorization, "Authorization", "Authorization"},
+		{"proxy_authorization", transportauth.HeaderProxyAuthorization, "Authorization,Proxy-Authorization", "Proxy-Authorization"},
+		{"serverless_authorization", transportauth.HeaderServerlessAuthorization, "X-Serverless-Authorization", "X-Serverless-Authorization"},
 	} {
 		for _, loc := range []string{"http://storage.test/landed", "http://hub.test:8080/landed", "/landed"} {
 			t.Run(tc.name+"-"+hopLabel(loc), func(t *testing.T) {
@@ -318,13 +319,13 @@ func TestDo_CrossOriginRedirectOmitsTransportToken(t *testing.T) {
 
 				const token = "Bearer transport-token"
 				start, _ := rec.headers("hub.test/start")
-				if got := headerNames(start); got != tc.header || start[tc.header] != token {
-					t.Errorf("hub request headers = %v, want %s: %s", start, tc.header, token)
+				if got := headerNames(start); got != tc.headers || start[tc.checkHeader] != token {
+					t.Errorf("hub request headers = %v, want %s (%s: %s)", start, tc.headers, tc.checkHeader, token)
 				}
 				hop := strings.TrimPrefix(loc, "http://")
 				want := ""
 				if loc == "/landed" {
-					hop, want = "hub.test/landed", tc.header
+					hop, want = "hub.test/landed", tc.headers
 				}
 				landed, ok := rec.headers(hop)
 				if !ok {

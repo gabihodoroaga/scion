@@ -273,8 +273,11 @@ func DevAuthMiddlewareWithDebug(validToken string, userCfg DevUserConfig, debug 
 				return
 			}
 
-			// Extract token from Authorization header
-			authHeader := r.Header.Get("Authorization")
+			// Extract token from X-Scion-Authorization or Authorization header
+			authHeader := r.Header.Get(HeaderScionAuthorization)
+			if authHeader == "" {
+				authHeader = r.Header.Get("Authorization")
+			}
 			if authHeader == "" {
 				if debug {
 					slog.Debug("Auth failed: missing Authorization header",

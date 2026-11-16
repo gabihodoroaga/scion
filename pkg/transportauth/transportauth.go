@@ -75,15 +75,22 @@ const (
 	// app-layer credential uses a custom header.
 	HeaderAuthorization HeaderMode = iota
 
-	// HeaderProxyAuthorization sends the OIDC token as Proxy-Authorization.
-	// Google IAP supports this for cases where Authorization is occupied by
-	// an app-layer credential, and strips the header before forwarding.
+	// HeaderProxyAuthorization sends the OIDC token in both Proxy-Authorization
+	// (for GCLB IAP) and Authorization (for Cloud Run Direct IAP, which ignores
+	// Proxy-Authorization). When Authorization already holds an app-layer
+	// Bearer token (such as a Scion PAT or user JWT), that inner token is
+	// preserved in HeaderAppAuthorization ("X-Scion-Authorization").
 	HeaderProxyAuthorization
 
 	// HeaderServerlessAuthorization sends X-Serverless-Authorization, which is
 	// Cloud Run's equivalent when the guard is invoker IAM rather than IAP.
 	HeaderServerlessAuthorization
 )
+
+// HeaderAppAuthorization preserves an app-layer Bearer credential (e.g.
+// "Bearer scion_pat_...") when HeaderProxyAuthorization places the outer
+// Google OIDC transport token in Authorization for Cloud Run Direct IAP.
+const HeaderAppAuthorization = "X-Scion-Authorization"
 
 // HeaderName returns the HTTP header that carries the transport token in
 // this mode. For HeaderAuthorization the header is only set when the
@@ -329,6 +336,16 @@ func applyToken(h http.Header, tok string, mode HeaderMode) {
 	switch mode {
 	case HeaderProxyAuthorization:
 		h.Set("Proxy-Authorization", bearer)
+		existing := h.Get("Authorization")
+		switch {
+		case existing == "":
+			h.Set("Authorization", bearer)
+		case hasBearerPrefix(existing):
+			if h.Get(HeaderAppAuthorization) == "" {
+				h.Set(HeaderAppAuthorization, existing)
+			}
+			h.Set("Authorization", bearer)
+		}
 	case HeaderServerlessAuthorization:
 		h.Set("X-Serverless-Authorization", bearer)
 	default:
@@ -336,6 +353,11 @@ func applyToken(h http.Header, tok string, mode HeaderMode) {
 			h.Set("Authorization", bearer)
 		}
 	}
+}
+
+func hasBearerPrefix(v string) bool {
+	parts := strings.SplitN(v, " ", 2)
+	return len(parts) == 2 && strings.EqualFold(parts[0], "bearer") && strings.TrimSpace(parts[1]) != ""
 }
 
 // roundTripper is an http.RoundTripper that injects a transport OIDC token.

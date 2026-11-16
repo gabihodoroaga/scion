@@ -1464,7 +1464,7 @@ func DefaultGlobalConfig() GlobalConfig {
 			CORSEnabled:        true,
 			CORSAllowedOrigins: []string{"*"},
 			CORSAllowedMethods: []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
-			CORSAllowedHeaders: []string{"Authorization", "Content-Type", "X-Scion-Broker-Token", "X-Scion-Agent-Token", "X-API-Key"},
+			CORSAllowedHeaders: []string{"Authorization", "X-Scion-Authorization", "Content-Type", "X-Scion-Broker-Token", "X-Scion-Agent-Token", "X-API-Key"},
 			CORSMaxAge:         3600,
 			AdminEmails:        []string{},
 		},

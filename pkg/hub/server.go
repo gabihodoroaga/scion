@@ -719,7 +719,7 @@ func DefaultServerConfig() ServerConfig {
 		CORSAllowedOrigins: []string{"*"},
 		CORSAllowedMethods: []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
 		CORSAllowedHeaders: []string{
-			"Authorization", "Content-Type",
+			"Authorization", "X-Scion-Authorization", "Content-Type",
 			"X-Scion-Broker-Token", "X-Scion-Agent-Token", "X-API-Key",
 			// Broker HMAC authentication headers
 			"X-Scion-Broker-ID", "X-Scion-Timestamp", "X-Scion-Nonce",

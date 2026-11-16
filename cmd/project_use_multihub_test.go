@@ -77,7 +77,11 @@ func (h *fakeProjectHub) serve(w http.ResponseWriter, r *http.Request) {
 	h.mu.Lock()
 	projects := append([]hubclient.Project(nil), h.projects...)
 	if strings.HasPrefix(r.URL.Path, "/api/v1/projects") {
-		h.authz = append(h.authz, r.Header.Get("Authorization"))
+		auth := r.Header.Get(transportauth.HeaderAppAuthorization)
+		if auth == "" {
+			auth = r.Header.Get("Authorization")
+		}
+		h.authz = append(h.authz, auth)
 	}
 	h.proxyAuthz = append(h.proxyAuthz, r.Header.Get("Proxy-Authorization"))
 	h.mu.Unlock()

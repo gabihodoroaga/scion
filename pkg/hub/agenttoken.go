@@ -533,25 +533,14 @@ func (s *AgentTokenService) AgentAuthMiddleware(next http.Handler) http.Handler 
 }
 
 // extractAgentToken extracts the agent token from the request.
-// It checks both the Authorization header and X-Scion-Agent-Token header.
+// It checks X-Scion-Agent-Token, X-Scion-Authorization, and Authorization.
 func extractAgentToken(r *http.Request) string {
 	// Check X-Scion-Agent-Token header first (takes precedence)
 	if token := r.Header.Get("X-Scion-Agent-Token"); token != "" {
 		return token
 	}
 
-	// Check Authorization header for Bearer token
-	authHeader := r.Header.Get("Authorization")
-	if authHeader == "" {
-		return ""
-	}
-
-	parts := strings.SplitN(authHeader, " ", 2)
-	if len(parts) != 2 || !strings.EqualFold(parts[0], "bearer") {
-		return ""
-	}
-
-	return parts[1]
+	return extractBearerToken(r)
 }
 
 // RequireAgentScope returns a middleware that requires the agent to have a specific scope.

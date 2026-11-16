@@ -67,7 +67,7 @@ const (
 
 // credentialHeaders are the app-layer credential headers a profile request
 // must never carry besides its own Authorization.
-var credentialHeaders = []string{"X-Scion-Agent-Token", "X-Scion-Broker-Token", "X-Scion-Federation-Token", "X-Scion-Broker-ID", "X-Scion-Run-Id", "X-Scion-Dev-Token", "X-API-Key"}
+var credentialHeaders = []string{"X-Scion-Authorization", "X-Scion-Agent-Token", "X-Scion-Broker-Token", "X-Scion-Federation-Token", "X-Scion-Broker-ID", "X-Scion-Run-Id", "X-Scion-Dev-Token", "X-API-Key"}
 
 // Deps are a session's external dependencies. Zero values use the real
 // ones.

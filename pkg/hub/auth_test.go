@@ -861,3 +861,60 @@ func TestDetermineUserRole_DefaultUserRole(t *testing.T) {
 		})
 	}
 }
+
+func TestUnifiedAuthMiddleware_ScionAuthorizationOverridesOuterIAPBearer(t *testing.T) {
+	devToken := "scion_dev_test_token_12345678901234567890123456789012"
+	userTokenSvc, err := NewUserTokenService(UserTokenConfig{})
+	if err != nil {
+		t.Fatalf("NewUserTokenService: %v", err)
+	}
+	userJWT, _, _, err := userTokenSvc.GenerateTokenPair("u-1", "gabriel@example.com", "Gabriel", "admin", ClientTypeCLI)
+	if err != nil {
+		t.Fatalf("GenerateTokenPair: %v", err)
+	}
+
+	middleware := UnifiedAuthMiddleware(AuthConfig{
+		Mode:           "development",
+		DevAuthEnabled: true,
+		DevAuthToken:   devToken,
+		UserTokenSvc:   userTokenSvc,
+	})
+
+	outerOIDC := "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJodHRwczovL2FjY291bnRzLmdvb2dsZS5jb20ifQ.sig"
+
+	for _, tc := range []struct {
+		name      string
+		innerAuth string
+		wantEmail string
+	}{
+		{"dev token in X-Scion-Authorization", "Bearer " + devToken, ""},
+		{"user JWT in X-Scion-Authorization", "Bearer " + userJWT, "gabriel@example.com"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotIdentity Identity
+			handler := middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotIdentity = GetIdentityFromContext(r.Context())
+				w.WriteHeader(http.StatusOK)
+			}))
+
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/projects", nil)
+			req.Header.Set("Authorization", "Bearer "+outerOIDC)
+			req.Header.Set(HeaderScionAuthorization, tc.innerAuth)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d (%s), want 200", rec.Code, rec.Body.String())
+			}
+			if gotIdentity == nil {
+				t.Fatal("expected authenticated identity in context")
+			}
+			if tc.wantEmail != "" {
+				u, ok := gotIdentity.(UserIdentity)
+				if !ok || u.Email() != tc.wantEmail {
+					t.Fatalf("user email = %v, want %q", gotIdentity, tc.wantEmail)
+				}
+			}
+		})
+	}
+}

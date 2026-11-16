@@ -1192,10 +1192,14 @@ func transportCheckHub(t *testing.T, accept string) (*httptest.Server, func() ma
 		seen[r.URL.Path] = append(seen[r.URL.Path], r.Header.Clone())
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
+		appAuth := r.Header.Get(transportauth.HeaderAppAuthorization)
+		if appAuth == "" {
+			appAuth = r.Header.Get("Authorization")
+		}
 		switch {
 		case r.URL.Path == "/healthz":
 			_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
-		case r.URL.Path == "/api/v1/auth/me" && r.Header.Get("Authorization") == "Bearer "+accept:
+		case r.URL.Path == "/api/v1/auth/me" && appAuth == "Bearer "+accept:
 			_ = json.NewEncoder(w).Encode(map[string]string{"id": "u1", "email": "alice@example.com"})
 		default:
 			w.WriteHeader(http.StatusUnauthorized)

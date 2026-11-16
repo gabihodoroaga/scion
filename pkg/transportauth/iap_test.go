@@ -205,3 +205,81 @@ func TestApplyHeaders_WithExistingHMACHeaders(t *testing.T) {
 		t.Errorf("Proxy-Authorization: expected %q, got %q", "Bearer "+testToken, got)
 	}
 }
+
+// fakeCloudRunDirectIAPMiddleware simulates Cloud Run Direct IAP (--iap on
+// *.run.app), which ONLY inspects Authorization: Bearer <oidc> (returning 401
+// empty token when only Proxy-Authorization is sent) and forwards the request
+// headers to the Cloud Run container.
+func fakeCloudRunDirectIAPMiddleware(expectedOIDCToken string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		if auth == "" {
+			http.Error(w, "Invalid IAP credentials: empty token", http.StatusUnauthorized)
+			return
+		}
+		if auth != "Bearer "+expectedOIDCToken {
+			http.Error(w, "Invalid IAP credentials: Invalid bearer token", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func TestWrap_ThroughCloudRunDirectIAP_WithAppBearerAndAgentToken(t *testing.T) {
+	const oidcToken = "cloudrun-iap-oidc-jwt"
+	const patToken = "scion_pat_secret123"
+	const agentToken = "scion-agent-jwt-456"
+
+	var gotAppAuth, gotAgentToken, gotAuth string
+	backend := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotAppAuth = r.Header.Get(HeaderAppAuthorization)
+		gotAgentToken = r.Header.Get("X-Scion-Agent-Token")
+		w.WriteHeader(http.StatusOK)
+	})
+
+	srv := httptest.NewServer(fakeCloudRunDirectIAPMiddleware(oidcToken, backend))
+	defer srv.Close()
+
+	src := NewInjectedSource()
+	src.SetToken(oidcToken, time.Now().Add(time.Hour))
+	client := &http.Client{
+		Transport: Wrap(http.DefaultTransport, src, HeaderProxyAuthorization),
+	}
+
+	// 1. CLI call with SCION_HUB_TOKEN (Authorization: Bearer scion_pat_...)
+	cliReq, _ := http.NewRequest("GET", srv.URL+"/api/v1/projects", nil)
+	cliReq.Header.Set("Authorization", "Bearer "+patToken)
+	resp, err := client.Do(cliReq)
+	if err != nil {
+		t.Fatalf("CLI request failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("CLI request status = %d, want 200", resp.StatusCode)
+	}
+	if gotAuth != "Bearer "+oidcToken {
+		t.Errorf("Authorization = %q, want %q", gotAuth, "Bearer "+oidcToken)
+	}
+	if gotAppAuth != "Bearer "+patToken {
+		t.Errorf("X-Scion-Authorization = %q, want %q", gotAppAuth, "Bearer "+patToken)
+	}
+
+	// 2. Agent call with X-Scion-Agent-Token (no initial Authorization header)
+	agentReq, _ := http.NewRequest("POST", srv.URL+"/api/v1/agents/a1/status", nil)
+	agentReq.Header.Set("X-Scion-Agent-Token", agentToken)
+	resp2, err := client.Do(agentReq)
+	if err != nil {
+		t.Fatalf("Agent request failed: %v", err)
+	}
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("Agent request status = %d, want 200", resp2.StatusCode)
+	}
+	if gotAuth != "Bearer "+oidcToken {
+		t.Errorf("Authorization = %q, want %q", gotAuth, "Bearer "+oidcToken)
+	}
+	if gotAgentToken != agentToken {
+		t.Errorf("X-Scion-Agent-Token = %q, want %q", gotAgentToken, agentToken)
+	}
+}

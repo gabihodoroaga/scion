@@ -267,6 +267,7 @@ func WelcomeGrantKeys(keys []HubGrantKey) []*conduitv1.GrantKey {
 // whatever the request lists. Both the relay and the hub apply this list.
 var forwardedCredentialHeaders = []string{
 	"Authorization",
+	"X-Scion-Authorization",
 	"X-Scion-Agent-Token",
 	"X-Scion-Run-Id",
 	"X-Api-Key",

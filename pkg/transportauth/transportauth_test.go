@@ -352,7 +352,7 @@ func TestHeaderMode_ProxyAuthorization(t *testing.T) {
 	_ = resp.Body.Close()
 
 	assert.Equal(t, "Bearer "+token, receivedProxy, "should set Proxy-Authorization")
-	assert.Empty(t, receivedAuth, "should not set Authorization in proxy mode")
+	assert.Equal(t, "Bearer "+token, receivedAuth, "should also set Authorization for Cloud Run Direct IAP")
 }
 
 func TestHeaderMode_ServerlessAuthorization(t *testing.T) {
@@ -381,10 +381,11 @@ func TestHeaderMode_ServerlessAuthorization(t *testing.T) {
 }
 
 func TestHeaderMode_ProxyDoesNotSkipExistingAuth(t *testing.T) {
-	var receivedProxy, receivedAuth string
+	var receivedProxy, receivedAuth, receivedAppAuth string
 	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		receivedProxy = r.Header.Get("Proxy-Authorization")
 		receivedAuth = r.Header.Get("Authorization")
+		receivedAppAuth = r.Header.Get(HeaderAppAuthorization)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer hubSrv.Close()
@@ -403,7 +404,8 @@ func TestHeaderMode_ProxyDoesNotSkipExistingAuth(t *testing.T) {
 	_ = resp.Body.Close()
 
 	assert.Equal(t, "Bearer "+token, receivedProxy, "Proxy-Authorization set regardless of existing Auth")
-	assert.Equal(t, "Bearer user-token", receivedAuth, "existing Authorization preserved")
+	assert.Equal(t, "Bearer "+token, receivedAuth, "Authorization carries transport OIDC token for Cloud Run Direct IAP")
+	assert.Equal(t, "Bearer user-token", receivedAppAuth, "existing Bearer token preserved in X-Scion-Authorization")
 }
 
 // --- ApplyHeaders tests ---
@@ -428,7 +430,15 @@ func TestApplyHeaders_ProxyAuthorization(t *testing.T) {
 	err := ApplyHeaders(h, source, HeaderProxyAuthorization)
 	require.NoError(t, err)
 	assert.Equal(t, "Bearer "+token, h.Get("Proxy-Authorization"))
-	assert.Empty(t, h.Get("Authorization"))
+	assert.Equal(t, "Bearer "+token, h.Get("Authorization"))
+	assert.Empty(t, h.Get(HeaderAppAuthorization))
+
+	hWithPAT := http.Header{}
+	hWithPAT.Set("Authorization", "Bearer scion_pat_abc")
+	require.NoError(t, ApplyHeaders(hWithPAT, source, HeaderProxyAuthorization))
+	assert.Equal(t, "Bearer "+token, hWithPAT.Get("Proxy-Authorization"))
+	assert.Equal(t, "Bearer "+token, hWithPAT.Get("Authorization"))
+	assert.Equal(t, "Bearer scion_pat_abc", hWithPAT.Get(HeaderAppAuthorization))
 }
 
 func TestApplyHeaders_Error(t *testing.T) {

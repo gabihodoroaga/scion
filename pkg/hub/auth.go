@@ -1032,9 +1032,13 @@ func looksLikeJWT(token string) bool {
 	return len(parts) == 3
 }
 
-// extractBearerToken extracts the bearer token from the Authorization header.
-func extractBearerToken(r *http.Request) string {
-	authHeader := r.Header.Get("Authorization")
+// HeaderScionAuthorization carries the inner Hub Bearer credential (such as a
+// PAT or user JWT) when a platform proxy like Cloud Run Direct IAP occupies
+// the standard Authorization header with an outer OIDC transport token.
+const HeaderScionAuthorization = "X-Scion-Authorization"
+
+// parseBearerHeader extracts the token from a "Bearer <token>" header value.
+func parseBearerHeader(authHeader string) string {
 	if authHeader == "" {
 		return ""
 	}
@@ -1045,6 +1049,15 @@ func extractBearerToken(r *http.Request) string {
 	}
 
 	return parts[1]
+}
+
+// extractBearerToken extracts the bearer token from X-Scion-Authorization
+// (preferred when present) or the Authorization header.
+func extractBearerToken(r *http.Request) string {
+	if tok := parseBearerHeader(r.Header.Get(HeaderScionAuthorization)); tok != "" {
+		return tok
+	}
+	return parseBearerHeader(r.Header.Get("Authorization"))
 }
 
 // isHealthEndpoint returns true if the path is a health check endpoint.

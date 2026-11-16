@@ -303,7 +303,7 @@ func (ws *WebServer) fixtureSessionBearer(w http.ResponseWriter, r *http.Request
 	if _, present := ws.readTestIdentityMarker(r); !present {
 		return ""
 	}
-	for _, h := range []string{"X-Scion-Agent-Token", "X-Scion-Broker-ID", FederationTokenHeader, testIssuerDelegationHeader} {
+	for _, h := range []string{"X-Scion-Agent-Token", "X-Scion-Broker-ID", FederationTokenHeader, testIssuerDelegationHeader, HeaderScionAuthorization} {
 		if r.Header.Get(h) != "" {
 			return ""
 		}
