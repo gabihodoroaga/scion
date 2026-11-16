@@ -1,11 +1,4 @@
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-  name: scion-hub
-  namespace: scion-system
-  annotations:
-    iam.gke.io/gcp-service-account: jynko-scion-runner@aparaturafiscala-178410.iam.gserviceaccount.com
----
+# Applied once by a cluster admin (Cloud Build SA holds least-privilege roles/container.developer)
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
