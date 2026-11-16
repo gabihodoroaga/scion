@@ -609,3 +609,37 @@ func TestRun_UpgradeExistingClaimsZeroWrites(t *testing.T) {
 		assert.Empty(t, pvcWrites(clientset))
 	})
 }
+
+func TestVerifyPodClaims_GCSFusePodAnnotations(t *testing.T) {
+	t.Run("annotated PVC injects default gke-gcsfuse pod annotations", func(t *testing.T) {
+		rt, clientset, _ := newTestK8sRuntime()
+		_, err := clientset.CoreV1().PersistentVolumeClaims("default").Create(context.Background(), &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "scion-projects-pvc",
+				Namespace:   "default",
+				UID:         "uid-gcs",
+				Annotations: map[string]string{pvcGCSFuseAnnotation: "true"},
+			},
+			Status: corev1.PersistentVolumeClaimStatus{Phase: corev1.ClaimBound},
+		}, metav1.CreateOptions{})
+		require.NoError(t, err)
+
+		pod := claimCheckPod("scion-projects-pvc")
+		pod.Annotations = map[string]string{"gke-gcsfuse/cpu-request": "100m"}
+		require.NoError(t, rt.verifyPodClaims(context.Background(), "default", pod, nil))
+
+		assert.Equal(t, "true", pod.Annotations["gke-gcsfuse/volumes"])
+		assert.Equal(t, "100m", pod.Annotations["gke-gcsfuse/cpu-request"], "caller override preserved")
+		assert.Equal(t, "128Mi", pod.Annotations["gke-gcsfuse/memory-request"])
+		assert.Equal(t, "500Mi", pod.Annotations["gke-gcsfuse/ephemeral-storage-request"])
+	})
+
+	t.Run("non-gcsfuse PVC leaves pod annotations untouched", func(t *testing.T) {
+		rt, clientset, _ := newTestK8sRuntime()
+		createClaim(t, clientset, "plain-pvc", "uid-plain", corev1.ClaimBound)
+
+		pod := claimCheckPod("plain-pvc")
+		require.NoError(t, rt.verifyPodClaims(context.Background(), "default", pod, nil))
+		assert.Empty(t, pod.Annotations)
+	})
+}

@@ -1,0 +1,77 @@
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: scion-projects-pv-system
+spec:
+  accessModes:
+    - ReadWriteMany
+  capacity:
+    storage: 100Gi
+  storageClassName: scion-gcsfuse
+  mountOptions:
+    - implicit-dirs
+    - uid=1000
+    - gid=1000
+  csi:
+    driver: gcsfuse.csi.storage.gke.io
+    volumeHandle: aparaturafiscala-178410-jynko-scion-test
+    volumeAttributes:
+      skipCSIBucketAccessCheck: "true"
+  claimRef:
+    namespace: scion-system
+    name: scion-projects-pvc
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: scion-projects-pvc
+  namespace: scion-system
+  annotations:
+    scion.io/gcsfuse: "true"
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: scion-gcsfuse
+  volumeName: scion-projects-pv-system
+  resources:
+    requests:
+      storage: 100Gi
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: scion-projects-pv-agents
+spec:
+  accessModes:
+    - ReadWriteMany
+  capacity:
+    storage: 100Gi
+  storageClassName: scion-gcsfuse
+  mountOptions:
+    - implicit-dirs
+    - uid=1000
+    - gid=1000
+  csi:
+    driver: gcsfuse.csi.storage.gke.io
+    volumeHandle: aparaturafiscala-178410-jynko-scion-test
+    volumeAttributes:
+      skipCSIBucketAccessCheck: "true"
+  claimRef:
+    namespace: scion-agents
+    name: scion-projects-pvc
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: scion-projects-pvc
+  namespace: scion-agents
+  annotations:
+    scion.io/gcsfuse: "true"
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: scion-gcsfuse
+  volumeName: scion-projects-pv-agents
+  resources:
+    requests:
+      storage: 100Gi

@@ -42,7 +42,36 @@ var (
 const (
 	claimEventProvisioningFailed   = "ProvisioningFailed"
 	claimEventWaitForFirstConsumer = "WaitForFirstConsumer"
+
+	// pvcGCSFuseAnnotation marks a PersistentVolumeClaim backed by the GKE
+	// GCS FUSE CSI driver so agent pods mounting it receive the required
+	// gke-gcsfuse/* sidecar annotations automatically.
+	pvcGCSFuseAnnotation = "scion.io/gcsfuse"
 )
+
+var defaultGCSFusePodAnnotations = [][2]string{
+	{"gke-gcsfuse/volumes", "true"},
+	{"gke-gcsfuse/cpu-request", "50m"},
+	{"gke-gcsfuse/memory-request", "128Mi"},
+	{"gke-gcsfuse/ephemeral-storage-request", "500Mi"},
+}
+
+func applyGCSFusePodAnnotations(pod *corev1.Pod, pvc *corev1.PersistentVolumeClaim) {
+	if pod == nil || pvc == nil {
+		return
+	}
+	if pvc.Annotations[pvcGCSFuseAnnotation] != "true" && claimStorageClass(pvc) != "gcsfuse" {
+		return
+	}
+	if pod.Annotations == nil {
+		pod.Annotations = make(map[string]string, len(defaultGCSFusePodAnnotations))
+	}
+	for _, kv := range defaultGCSFusePodAnnotations {
+		if _, exists := pod.Annotations[kv[0]]; !exists {
+			pod.Annotations[kv[0]] = kv[1]
+		}
+	}
+}
 
 // verifyPodClaims checks every PersistentVolumeClaim pod mounts before the
 // pod is created, so a start that can never run fails with a reason instead
@@ -79,7 +108,7 @@ func (r *KubernetesRuntime) verifyPodClaims(ctx context.Context, namespace strin
 		if !ok {
 			source = fmt.Sprintf("mounted by pod volume %q", v.Name)
 		}
-		skip, err := r.verifyClaim(ctx, namespace, name, source, deadline)
+		skip, err := r.verifyClaim(ctx, namespace, pod, name, source, deadline)
 		if err != nil {
 			return err
 		}
@@ -93,7 +122,7 @@ func (r *KubernetesRuntime) verifyPodClaims(ctx context.Context, namespace strin
 // verifyClaim checks one claim (see verifyPodClaims), waiting for it to
 // bind until deadline at most. skip reports that claims cannot be read at
 // all, so the rest of the check is skipped.
-func (r *KubernetesRuntime) verifyClaim(ctx context.Context, namespace, name, source string, deadline time.Time) (skip bool, err error) {
+func (r *KubernetesRuntime) verifyClaim(ctx context.Context, namespace string, pod *corev1.Pod, name, source string, deadline time.Time) (skip bool, err error) {
 	claims := r.Client.Clientset.CoreV1().PersistentVolumeClaims(namespace)
 	var lastEvent *corev1.Event
 	for {
@@ -111,6 +140,7 @@ func (r *KubernetesRuntime) verifyClaim(ctx context.Context, namespace, name, so
 		case err != nil:
 			return false, fmt.Errorf("checking claim %s/%s: %w", namespace, name, err)
 		}
+		applyGCSFusePodAnnotations(pod, pvc)
 		if pvc.Status.Phase == corev1.ClaimBound {
 			return false, nil
 		}

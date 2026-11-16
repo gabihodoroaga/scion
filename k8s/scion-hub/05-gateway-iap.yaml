@@ -1,0 +1,63 @@
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: scion-route-hub
+  namespace: scion-system
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: ap-gateway
+      namespace: default
+      sectionName: https
+  hostnames:
+    - scion.aparaturafiscala.ro
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - group: ""
+          kind: Service
+          name: scion-hub
+          port: 80
+---
+apiVersion: networking.gke.io/v1
+kind: GCPBackendPolicy
+metadata:
+  name: scion-bp-hub
+  namespace: scion-system
+spec:
+  default:
+    iap:
+      enabled: true
+      clientID: 32362200361-lld0bqto91v0pt6mo9llfo4lrgubva65.apps.googleusercontent.com
+      oauth2ClientSecret:
+        name: iap-oauth-credentials
+    timeoutSec: 3600
+  targetRef:
+    group: ""
+    kind: Service
+    name: scion-hub
+---
+apiVersion: networking.gke.io/v1
+kind: HealthCheckPolicy
+metadata:
+  name: scion-hcp-hub
+  namespace: scion-system
+spec:
+  default:
+    checkIntervalSec: 15
+    timeoutSec: 5
+    healthyThreshold: 1
+    unhealthyThreshold: 3
+    config:
+      type: HTTP
+      httpHealthCheck:
+        port: 8080
+        requestPath: /readyz
+  targetRef:
+    group: ""
+    kind: Service
+    name: scion-hub

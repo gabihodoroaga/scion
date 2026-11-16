@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: scion-hub-env
+  namespace: scion-system
+data:
+  HOME: "/home/scion"
+  KUBECONFIG: ""
+  SCION_SERVER_BASE_URL: "https://scion.aparaturafiscala.ro"
+  SCION_REQUIRE_STABLE_SIGNING_KEY: "true"

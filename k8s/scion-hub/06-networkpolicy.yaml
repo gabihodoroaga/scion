@@ -1,0 +1,26 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: scion-hub-ingress
+  namespace: scion-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: scion-hub
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 130.211.0.0/22
+        - ipBlock:
+            cidr: 35.191.0.0/16
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: scion-agents
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: scion-system
+      ports:
+        - protocol: TCP
+          port: 8080
