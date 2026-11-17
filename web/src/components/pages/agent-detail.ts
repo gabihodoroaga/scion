@@ -322,6 +322,7 @@ export class ScionPageAgentDetail extends LitElement {
   static override styles = css`
     :host {
       display: block;
+      min-inline-size: 0;
     }
 
     /* ---- Header (layout in scion-detail-header) ---- */
@@ -489,6 +490,16 @@ export class ScionPageAgentDetail extends LitElement {
     }
     sl-tab-group::part(body) {
       padding-top: 1.5rem;
+    }
+    /* Bound the embedded Chat thread in the Messages tab so its internal
+       .messages-scroll container has a definite height to scroll within. */
+    sl-tab-panel[name='messages'] {
+      min-inline-size: 0;
+    }
+    sl-tab-panel[name='messages'] scion-chat-thread {
+      block-size: clamp(320px, 62dvb, 720px);
+      inline-size: 100%;
+      min-inline-size: 0;
     }
 
     /* ---- Cards ---- */

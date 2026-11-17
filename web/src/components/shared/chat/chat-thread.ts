@@ -1323,6 +1323,7 @@ export class ScionChatThread extends LitElement {
         display: flex;
         flex-direction: column;
         flex: 1;
+        min-height: 0;
         overflow: hidden;
       }
 
@@ -1351,6 +1352,7 @@ export class ScionChatThread extends LitElement {
          * this container instead of bubbling up to an ancestor outside it. */
         position: relative;
         flex: 1;
+        min-height: 0;
         overflow-y: auto;
         overflow-x: hidden;
         overscroll-behavior: contain;

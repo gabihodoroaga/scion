@@ -45,6 +45,12 @@ describe('agent detail layout', () => {
     }
   });
 
+  it('bounds the embedded messages chat thread so its message list scrolls', () => {
+    const threadRule = rules.get("sl-tab-panel[name='messages'] scion-chat-thread") ?? '';
+    expect(threadRule).toMatch(/block-size:\s*clamp\(/);
+    expect(threadRule).toMatch(/min-inline-size:\s*0/);
+  });
+
   it('wraps the template, project and broker links under the name', () => {
     const meta = rules.get('.header-meta') ?? '';
     expect(meta).toMatch(/display:\s*flex/);
