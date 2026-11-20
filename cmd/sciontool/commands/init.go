@@ -1075,6 +1075,13 @@ func RunInit(args []string, opts InitRunOptions) int {
 		}
 	}
 
+	// Configure global ~/.gitconfig user.name and user.email from the owning
+	// Scion Hub user (when injected) so commits in manually cloned repos also
+	// carry the user's identity rather than a generic or SA identity.
+	if err := configureGlobalUserGitIdentity(agentHome, targetUID, targetGID, opts.RequirePrivilegeDrop); err != nil {
+		log.Warn("Skipping global git user identity configuration: %v", err)
+	}
+
 	// Write critical environment variables to a shell-sourceable file so that
 	// processes launched by harnesses (which may re-exec with a filtered env)
 	// can recover the full SCION environment. The file is sourced by .bashrc/.zshrc.
@@ -3508,12 +3515,19 @@ func gitCloneWorkspace(uid, gid int, agentHome string, requirePrivilegeDrop bool
 		return fmt.Errorf("git checkout failed: %s", sanitizeGitOutput(string(out), token))
 	}
 
-	// Configure git identity
+	// Configure git identity (preferring the owning Scion user's name/email when provided)
+	gitName, gitEmail := resolveAgentGitIdentity()
+	if gitName == "" {
+		gitName = fmt.Sprintf("Scion Agent (%s)", agentName)
+	}
+	if gitEmail == "" {
+		gitEmail = "agent@scion.dev"
+	}
 	gitConfigs := []struct {
 		key, value string
 	}{
-		{"user.name", fmt.Sprintf("Scion Agent (%s)", agentName)},
-		{"user.email", "agent@scion.dev"},
+		{"user.name", gitName},
+		{"user.email", gitEmail},
 	}
 	for _, cfg := range gitConfigs {
 		cfgCmd := exec.Command("git", "-C", workspacePath, "config", cfg.key, cfg.value)
@@ -3802,40 +3816,49 @@ var errSharedWorkspaceGitPrivilegeDropRequired = errors.New(
 // self-contained failure mode any of those cases can hit, not a
 // symlink-specific privilege question the uid separation above already
 // answers.
-func configureSharedWorkspaceGit(agentHome string, uid, gid int, requirePrivilegeDrop bool) error {
-	log.Info("Configuring git credentials for shared workspace")
-
-	gitconfigPath := filepath.Join(agentHome, ".gitconfig")
-
-	if fi, err := os.Stat(gitconfigPath); err == nil && !fi.Mode().IsRegular() {
-		log.Warn("Refusing existing %s: not a regular file (mode %v); leaving it untouched and skipping shared-workspace git configuration.", gitconfigPath, fi.Mode())
-		return nil
+func resolveAgentGitIdentity() (string, string) {
+	var email string
+	for _, key := range []string{"SCION_USER_EMAIL", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"} {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+			email = v
+			break
+		}
+	}
+	if email == "" {
+		if creator := strings.TrimSpace(os.Getenv("SCION_CREATOR")); strings.Contains(creator, "@") && !strings.ContainsAny(creator, " \t\n\r") {
+			email = creator
+		}
 	}
 
-	// This switch deliberately follows the supervisor's own privilege-drop
-	// decision (the Credential block in supervisor.Supervisor.Run: drop only
-	// when UID > 0 && GID > 0, refuse with ErrPrivilegeDropRequired when
-	// RequirePrivilegeDrop is set and it cannot drop), because the
-	// harness that later reads this .gitconfig runs under exactly that
-	// identity. A uid>0 with gid==0 in unenforced mode is therefore NOT a
-	// distinct workload: the supervisor skips the drop, the harness runs as
-	// this process (root), and root writing its own credential.helper and
-	// identity here is what lets it push. Skipping the write in that case
-	// would protect nothing and break git for the harness. See
-	// TestConfigureSharedWorkspaceGit_FollowsSupervisorDropDecision.
+	var name string
+	for _, key := range []string{"SCION_USER_NAME", "GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"} {
+		if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+			name = v
+			break
+		}
+	}
+	if name == "" && email != "" {
+		name = strings.SplitN(email, "@", 2)[0]
+	}
+	return name, email
+}
+
+func newGitFileConfigRunner(gitconfigPath string, uid, gid int, requirePrivilegeDrop bool) (func(absentOK bool, args ...string) error, bool, error) {
+	if fi, err := os.Stat(gitconfigPath); err == nil && !fi.Mode().IsRegular() {
+		log.Warn("Refusing existing %s: not a regular file (mode %v); leaving it untouched and skipping git configuration.", gitconfigPath, fi.Mode())
+		return nil, true, nil
+	}
+
 	var configureCmd func(cmd *exec.Cmd)
 	switch {
 	case uid > 0 && gid > 0:
 		configureCmd = func(cmd *exec.Cmd) { configureGitCommand(cmd, uid, gid) }
 	case requirePrivilegeDrop:
-		return errSharedWorkspaceGitPrivilegeDropRequired
+		return nil, false, errSharedWorkspaceGitPrivilegeDropRequired
 	default:
 		configureCmd = func(cmd *exec.Cmd) {}
 	}
 
-	// gitConfig runs `git config --file gitconfigPath args...` and returns its
-	// failure, after logging it. With absentOK, a run that exits 5
-	// (`--unset-all` of a key that is not set) is not a failure.
 	gitConfig := func(absentOK bool, args ...string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -3861,6 +3884,52 @@ func configureSharedWorkspaceGit(agentHome string, uid, gid int, requirePrivileg
 			return cerr
 		}
 		return nil
+	}
+	return gitConfig, false, nil
+}
+
+func configureGlobalUserGitIdentity(agentHome string, uid, gid int, requirePrivilegeDrop bool) error {
+	name, email := resolveAgentGitIdentity()
+	if name == "" && email == "" {
+		return nil
+	}
+	gitconfigPath := filepath.Join(agentHome, ".gitconfig")
+	gitConfig, skipped, err := newGitFileConfigRunner(gitconfigPath, uid, gid, requirePrivilegeDrop)
+	if err != nil || skipped {
+		return err
+	}
+	if name != "" {
+		if err := gitConfig(false, "user.name", name); err != nil {
+			return err
+		}
+	}
+	if email != "" {
+		if err := gitConfig(false, "user.email", email); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func configureSharedWorkspaceGit(agentHome string, uid, gid int, requirePrivilegeDrop bool) error {
+	log.Info("Configuring git credentials for shared workspace")
+
+	gitconfigPath := filepath.Join(agentHome, ".gitconfig")
+
+	// This switch deliberately follows the supervisor's own privilege-drop
+	// decision (the Credential block in supervisor.Supervisor.Run: drop only
+	// when UID > 0 && GID > 0, refuse with ErrPrivilegeDropRequired when
+	// RequirePrivilegeDrop is set and it cannot drop), because the
+	// harness that later reads this .gitconfig runs under exactly that
+	// identity. A uid>0 with gid==0 in unenforced mode is therefore NOT a
+	// distinct workload: the supervisor skips the drop, the harness runs as
+	// this process (root), and root writing its own credential.helper and
+	// identity here is what lets it push. Skipping the write in that case
+	// would protect nothing and break git for the harness. See
+	// TestConfigureSharedWorkspaceGit_FollowsSupervisorDropDecision.
+	gitConfig, skipped, err := newGitFileConfigRunner(gitconfigPath, uid, gid, requirePrivilegeDrop)
+	if err != nil || skipped {
+		return err
 	}
 	runGitConfig := func(args ...string) { _ = gitConfig(false, args...) }
 
@@ -3893,14 +3962,21 @@ func configureSharedWorkspaceGit(agentHome string, uid, gid int, requirePrivileg
 		log.Warn("No recorded git remote for the shared workspace; no git credential helper configured")
 	}
 
-	// Configure git identity for the agent
+	// Configure git identity for the agent (preferring owning Scion user when provided)
 	agentName := os.Getenv("SCION_AGENT_NAME")
 	if agentName == "" {
 		agentName = "unknown"
 	}
+	gitName, gitEmail := resolveAgentGitIdentity()
+	if gitName == "" {
+		gitName = fmt.Sprintf("Scion Agent (%s)", agentName)
+	}
+	if gitEmail == "" {
+		gitEmail = "agent@scion.dev"
+	}
 	configs := []struct{ key, value string }{
-		{"user.name", fmt.Sprintf("Scion Agent (%s)", agentName)},
-		{"user.email", "agent@scion.dev"},
+		{"user.name", gitName},
+		{"user.email", gitEmail},
 	}
 	for _, cfg := range configs {
 		runGitConfig(cfg.key, cfg.value)

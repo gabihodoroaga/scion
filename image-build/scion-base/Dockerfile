@@ -137,6 +137,14 @@ RUN set -eu; \
 RUN printf '#!/bin/sh\nif [ -n "${SCION_AGENT_SLUG:-}" ] || [ -n "${SCION_AGENT_NAME:-}" ]; then\n    exec scion whoami "$@"\nfi\nexec /usr/bin/whoami "$@"\n' > /usr/local/bin/whoami && \
     chmod +x /usr/local/bin/whoami
 
+# Install jynko CLI + git-remote-jynko helper and configure transport-only Git URL rewrites
+COPY --from=eu.gcr.io/aparaturafiscala-178410/jynko-git-server-prd:latest \
+  /app/web/dist/web/browser/downloads/jynko-linux-amd64 /usr/local/bin/jynko
+RUN chmod 0755 /usr/local/bin/jynko && \
+    ln -sf /usr/local/bin/jynko /usr/local/bin/git-remote-jynko && \
+    git config --system url."jynko::https://jynko-git-server-prd-d2lb6vh75a-ey.a.run.app/".insteadOf "https://jynko-git-server-prd-d2lb6vh75a-ey.a.run.app/" && \
+    git config --system url."jynko::https://jynko-git-server-prd-32362200361.europe-west3.run.app/".insteadOf "https://jynko-git-server-prd-32362200361.europe-west3.run.app/"
+
 # Create dev-override bin directory at highest PATH priority.
 # When SCION_DEV_BINARIES is set, this directory is bind-mounted with
 # locally-built binaries, allowing rapid iteration without image rebuilds.

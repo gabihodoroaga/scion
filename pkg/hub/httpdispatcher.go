@@ -1106,6 +1106,10 @@ func (d *HTTPAgentDispatcher) buildCreateRequestFor(ctx context.Context, agent *
 		classifyEnv(&req.EnvClassifications, "SCION_HUB_NAME", api.EnvKindPlain)
 	}
 
+	// Inject the owning Scion user's name and email for Git commit authorship
+	// (separate from Workload Identity / transport credentials).
+	d.injectOwnerGitIdentityEnv(ctx, agent, req.ResolvedEnv, &req.EnvClassifications)
+
 	// Resolve env vars from Hub storage (user/project/broker scopes) and merge.
 	// Storage env vars fill in keys not already set (with a non-empty value)
 	// by explicit config env vars. Empty-value config entries are passthrough
@@ -5415,6 +5419,58 @@ func applyHubGCPMetadataModeEnv(env map[string]string, cls *map[string]api.EnvKi
 	}
 	env["SCION_METADATA_MODE_SOURCE"] = "hub"
 	classifyEnv(cls, "SCION_METADATA_MODE_SOURCE", api.EnvKindPlain)
+}
+
+// injectOwnerGitIdentityEnv resolves the owning human Scion user's DisplayName
+// and Email and fills absent Git author/committer and SCION_USER_* env vars so
+// commits inside agent pods are attributed to the user rather than the pod's
+// Workload Identity service account or a generic agent identity.
+func (d *HTTPAgentDispatcher) injectOwnerGitIdentityEnv(
+	ctx context.Context,
+	agent *store.Agent,
+	env map[string]string,
+	cls *map[string]api.EnvKind,
+) {
+	if d == nil || d.store == nil || agent == nil || env == nil {
+		return
+	}
+	ownerID := strings.TrimSpace(agent.OwnerID)
+	if ownerID == "" && len(agent.Ancestry) > 0 {
+		ownerID = strings.TrimSpace(agent.Ancestry[0])
+	}
+	if ownerID == "" {
+		ownerID = strings.TrimSpace(agent.CreatedBy)
+	}
+	if ownerID == "" {
+		return
+	}
+
+	user, err := d.store.GetUser(ctx, ownerID)
+	if err != nil || user == nil {
+		return
+	}
+	email := strings.TrimSpace(user.Email)
+	if email == "" {
+		return
+	}
+	name := strings.TrimSpace(user.DisplayName)
+	if name == "" {
+		name = strings.SplitN(email, "@", 2)[0]
+	}
+
+	for _, kv := range []struct{ key, val string }{
+		{"SCION_USER_EMAIL", email},
+		{"SCION_USER_NAME", name},
+		{"GIT_AUTHOR_NAME", name},
+		{"GIT_AUTHOR_EMAIL", email},
+		{"GIT_COMMITTER_NAME", name},
+		{"GIT_COMMITTER_EMAIL", email},
+	} {
+		if existing, exists := env[kv.key]; !exists || existing == "" {
+			env[kv.key] = kv.val
+			classifyEnv(cls, kv.key, api.EnvKindPlain)
+		}
+	}
 }
 
 // classifyEnv sets the classification for an env key in the given map,
