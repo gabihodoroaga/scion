@@ -4368,7 +4368,7 @@ func (ws *WebServer) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 	// Check context first (set by devAuthMiddleware or sessionAuthMiddleware)
 	if sessUser := getWebSessionUser(r.Context()); sessUser != nil {
 		resp := *sessUser
-		resp.Preferences = loadUserPreferences(r.Context(), ws.store, sessUser.UserID)
+		enrichWebSessionUserFromStore(r.Context(), ws.store, &resp)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(resp)
 		return
@@ -4398,10 +4398,34 @@ func (ws *WebServer) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 		AvatarURL: sessionString(session, sessKeyUserAvatar),
 		Role:      sessionString(session, sessKeyUserRole),
 	}
-	user.Preferences = loadUserPreferences(r.Context(), ws.store, uid)
+	enrichWebSessionUserFromStore(r.Context(), ws.store, user)
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(user)
+}
+
+// enrichWebSessionUserFromStore populates live store fields (DisplayName and
+// Preferences) on a /auth/me response so profile edits take effect immediately
+// without waiting for a new login session.
+func enrichWebSessionUserFromStore(ctx context.Context, st store.Store, u *webSessionUser) {
+	if st == nil || u == nil || u.UserID == "" {
+		return
+	}
+	dbUser, err := st.GetUser(ctx, u.UserID)
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			slog.WarnContext(ctx, "enrichWebSessionUserFromStore: store error reading user; degrading to session fields",
+				"user_id", u.UserID, "error", err)
+		}
+		return
+	}
+	if dbUser == nil {
+		return
+	}
+	if dbUser.DisplayName != "" {
+		u.Name = dbUser.DisplayName
+	}
+	u.Preferences = dbUser.Preferences
 }
 
 // handleAuthProviders returns which OAuth providers are enabled for web login.

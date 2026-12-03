@@ -83,6 +83,24 @@ export class ScionPageProfileSettings extends LitElement {
   private _userId = '';
 
   @state()
+  private _userEmail = '';
+
+  @state()
+  private _displayName = '';
+
+  @state()
+  private _savedDisplayName = '';
+
+  @state()
+  private _displayNameSaving = false;
+
+  @state()
+  private _displayNameError: string | null = null;
+
+  @state()
+  private _displayNameSaved = false;
+
+  @state()
   private _displayTimezone = '';
 
   @state()
@@ -235,6 +253,23 @@ export class ScionPageProfileSettings extends LitElement {
       width: 18rem;
       max-width: 100%;
     }
+
+    .profile-form {
+      display: flex;
+      flex-direction: column;
+      gap: 1rem;
+    }
+
+    .profile-name-row {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    .profile-input {
+      width: 18rem;
+      max-width: 100%;
+    }
   `;
 
   private readonly _onPushPreferenceChanged = (): void => this._initNotificationState();
@@ -301,9 +336,16 @@ export class ScionPageProfileSettings extends LitElement {
       if (!res.ok) return;
       const data = (await res.json()) as {
         id?: string;
+        email?: string;
+        displayName?: string;
+        name?: string;
         preferences?: { timezone?: string };
       };
       this._userId = data.id ?? '';
+      this._userEmail = data.email ?? '';
+      const resolvedName = data.displayName ?? data.name ?? '';
+      this._displayName = resolvedName;
+      this._savedDisplayName = resolvedName;
       this._displayTimezone = data.preferences?.timezone ?? '';
     } catch {
       // Non-critical — the card still renders; saving just has nothing to
@@ -350,6 +392,35 @@ export class ScionPageProfileSettings extends LitElement {
       this._resetPickerDisplay();
     } finally {
       this._displayTimezoneSaving = false;
+    }
+  }
+
+  private async _handleDisplayNameSubmit(e: Event): Promise<void> {
+    e.preventDefault();
+    if (!this._userId || this._displayNameSaving) return;
+
+    const trimmed = this._displayName.trim();
+    this._displayNameSaving = true;
+    this._displayNameError = null;
+    this._displayNameSaved = false;
+
+    try {
+      const res = await apiFetch(`/api/v1/users/${encodeURIComponent(this._userId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ displayName: trimmed }),
+      });
+      if (!res.ok) {
+        this._displayNameError = await extractApiError(res, 'Failed to update display name');
+        return;
+      }
+      this._displayName = trimmed;
+      this._savedDisplayName = trimmed;
+      this._displayNameSaved = true;
+    } catch {
+      this._displayNameError = 'Failed to update display name';
+    } finally {
+      this._displayNameSaving = false;
     }
   }
 
@@ -462,8 +533,88 @@ export class ScionPageProfileSettings extends LitElement {
       <div class="page-header">
         <div class="page-header-info">
           <h1>Notifications & Settings</h1>
-          <p>Manage your notification subscriptions and preferences.</p>
+          <p>Manage your profile, notification subscriptions, and preferences.</p>
         </div>
+      </div>
+
+      <div class="settings-card">
+        <h2 class="section-title">
+          <sl-icon name="person"></sl-icon>
+          Profile
+        </h2>
+
+        <form class="profile-form" @submit=${this._handleDisplayNameSubmit}>
+          <div class="setting-row">
+            <div class="setting-info">
+              <p class="setting-label">Email</p>
+              <p class="setting-description">
+                Managed by your identity provider (IAP). Used as your Git author email.
+              </p>
+            </div>
+            <div class="setting-control">
+              <sl-input
+                class="profile-input"
+                aria-label="Email"
+                readonly
+                .value=${this._userEmail || '—'}
+              ></sl-input>
+            </div>
+          </div>
+
+          <div class="setting-row">
+            <div class="setting-info">
+              <p class="setting-label">Display name</p>
+              <p class="setting-description">
+                Shown in the Hub and used as your Git author name (`user.name`) inside agent
+                containers.
+              </p>
+            </div>
+            <div class="setting-control">
+              <div class="profile-name-row">
+                <sl-input
+                  class="profile-input"
+                  aria-label="Display name"
+                  placeholder="Your name"
+                  .value=${this._displayName}
+                  ?disabled=${!this._userId || this._displayNameSaving}
+                  @sl-input=${(e: Event): void => {
+                    this._displayName = (e.target as HTMLInputElement).value;
+                    this._displayNameSaved = false;
+                    this._displayNameError = null;
+                  }}
+                ></sl-input>
+                <sl-button
+                  type="submit"
+                  variant="primary"
+                  size="small"
+                  ?loading=${this._displayNameSaving}
+                  ?disabled=${!this._userId ||
+                  this._displayNameSaving ||
+                  this._displayName.trim() === this._savedDisplayName}
+                >
+                  Save
+                </sl-button>
+              </div>
+            </div>
+          </div>
+        </form>
+
+        ${this._displayNameError
+          ? html`
+              <div class="permission-status status-denied">
+                <sl-icon name="exclamation-triangle"></sl-icon>
+                ${this._displayNameError}
+              </div>
+            `
+          : nothing}
+        ${this._displayNameSaved
+          ? html`
+              <div class="permission-status status-granted">
+                <sl-icon name="check-circle"></sl-icon>
+                Display name updated.
+              </div>
+            `
+          : nothing}
       </div>
 
       <div class="settings-card">

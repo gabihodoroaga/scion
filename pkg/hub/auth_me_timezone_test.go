@@ -101,11 +101,21 @@ func TestWebAuthMe_IncludesPreferencesTimezone(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec2.Code, rec2.Body.String())
 
 	var resp2 struct {
+		DisplayName string                 `json:"displayName"`
 		Preferences *store.UserPreferences `json:"preferences"`
 	}
-	require.NoError(t, json.Unmarshal(rec2.Body.Bytes(), &resp2))
+	devStore.users[DevUserID].DisplayName = "Gabriel Updated"
+	req3 := httptest.NewRequest(http.MethodGet, "/auth/me", nil)
+	for _, c := range rec.Result().Cookies() {
+		req3.AddCookie(c)
+	}
+	rec3 := httptest.NewRecorder()
+	handler.ServeHTTP(rec3, req3)
+	require.Equal(t, http.StatusOK, rec3.Code, rec3.Body.String())
+	require.NoError(t, json.Unmarshal(rec3.Body.Bytes(), &resp2))
 	require.NotNil(t, resp2.Preferences)
 	assert.Equal(t, "America/New_York", resp2.Preferences.Timezone)
+	assert.Equal(t, "Gabriel Updated", resp2.DisplayName)
 }
 
 // TestWebAuthMe_SessionCookieFallback_IncludesPreferencesTimezone covers the

@@ -586,4 +586,51 @@ describe('scion-page-profile-settings — view mode shortcuts', () => {
       expect(removed(VIEW_MODE_SHORTCUTS_CHANGED_EVENT)).toContain(changedHandler);
     });
   });
+
+  describe('profile display name', () => {
+    it('loads email (readonly) and displayName from /auth/me and PATCHes displayName', async () => {
+      const userPatches: Array<Record<string, unknown>> = [];
+      element = await createComponent(
+        createFetchHandler(
+          {},
+          undefined,
+          {
+            body: {
+              id: 'u1',
+              email: 'gabriel@aparaturafiscala.ro',
+              displayName: 'Gabriel',
+              preferences: {},
+            },
+          },
+          (body) => {
+            userPatches.push(body);
+            return { status: 200, body: { id: 'u1', displayName: body.displayName } };
+          }
+        )
+      );
+
+      const emailInput = element.shadowRoot?.querySelector('sl-input[aria-label="Email"]') as AnyEl;
+      expect(emailInput).toBeTruthy();
+      expect(emailInput.hasAttribute('readonly')).toBe(true);
+      expect(emailInput.value).toBe('gabriel@aparaturafiscala.ro');
+
+      const nameInput = element.shadowRoot?.querySelector(
+        'sl-input[aria-label="Display name"]'
+      ) as AnyEl;
+      expect(nameInput).toBeTruthy();
+      expect(nameInput.value).toBe('Gabriel');
+
+      nameInput.value = '  Gabriel Hodoroaga  ';
+      nameInput.dispatchEvent(new Event('sl-input', { bubbles: true }));
+      await element.updateComplete;
+
+      const form = element.shadowRoot?.querySelector('form.profile-form') as HTMLFormElement;
+      expect(form).toBeTruthy();
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await settle(element);
+
+      expect(userPatches).toEqual([{ displayName: 'Gabriel Hodoroaga' }]);
+      expect(shadowText(element)).toContain('Display name updated.');
+    });
+  });
 });
