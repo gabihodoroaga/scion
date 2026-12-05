@@ -565,8 +565,8 @@ export class ScionPageProfileSettings extends LitElement {
             <div class="setting-info">
               <p class="setting-label">Display name</p>
               <p class="setting-description">
-                Shown in the Hub and used as your Git author name (`user.name`) inside agent
-                containers.
+                Shown in the Hub and used as your Git author name (<code>user.name</code>) inside
+                agent containers.
               </p>
             </div>
             <div class="setting-control">
