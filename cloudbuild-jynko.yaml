@@ -1,3 +1,4 @@
+# Scion build for Jynko suite
 # scion/cloudbuild-jynko.yaml
 # Manual upload requires: --ignore-file=image-build/gcloudignore-omni
 steps:
