@@ -9,10 +9,10 @@ The Hub is the authoritative **Skill Registry** for the Skill Bank: it stores pu
 
 The Hub persists two record types:
 
-- **Skill** — the logical skill: `name`, `slug`, `description`, `tags`, `scope` (`core`, `global`, `project`, `user`) and optional `scope_id`, ownership, and `status` (`active` or `archived`). Skills are unique per `(slug, scope, scope_id)`.
+- **Skill** — the logical skill: `name`, `slug`, `description`, `tags`, `scope` (`global`, `project`, `user`; the former `core` scope is retired) and optional `scope_id`, ownership, and `status` (`active` or `archived`). Skills are unique per `(slug, scope, scope_id)`.
 - **SkillVersion** — an immutable release of a skill: `version` (semver), `status` (`draft`, `published`, `deprecated`, `archived`), a `sha256:` `content_hash`, the file manifest, publisher, download count, and — for deprecated versions — a deprecation message and optional replacement URI.
 
-Resolving a version constraint or content hash considers only `published` and `deprecated` versions. Reading a file by version number, the versions list and a single version's details apply the same rule, except that the skill's owner, its creator and callers who can update the skill also see its `draft` and `archived` versions. A version outside that set is reported as not found, exactly like a version that does not exist. Signed file URLs that the Hub issues at dispatch serve the version they were issued for until they expire.
+Resolving a version constraint or content hash considers only `published` and `deprecated` versions. Reading a file by version number, the versions list and a single version's details apply the same rule, except that callers who can update the skill also see its `draft` and `archived` versions, and so do the skill's owner and creator unless it is a global skill (for a global skill, that takes `skill.update_global`). A version outside that set is reported as not found, exactly like a version that does not exist. Signed file URLs that the Hub issues at dispatch serve the version they were issued for until they expire.
 
 `scion skills delete` performs a **soft delete**: the skill's status becomes `archived` and its records are retained for audit and history.
 
@@ -77,7 +77,7 @@ The old `scion://` scheme is no longer supported and is rejected during validati
 :::
 
 :::note
-For private repository skills, the resolver preserves credentials end-to-end to prevent unauthenticated 404 errors during multi-step downloading. See [Secrets & Environment — Convention-based project secrets](/scion/hosted/user/secrets/#naming-convention) for configuring credentials for external private repositories.
+For private repository skills, the resolver preserves credentials end-to-end to prevent unauthenticated 404 errors during multi-step downloading. See [Secrets & Environment — Convention-based project secrets](/scion/hosted/user/secrets/#naming-convention) for configuring credentials for external private repositories, and [GitHub skill URIs — Private repository resolution](/scion/local/skills/#private-repository-resolution) for the metadata-visibility scope of project-level `GITHUB_TOKEN` PATs.
 :::
 
 ### GCP Vertex AI source (`gcp-skill://`)
@@ -146,7 +146,7 @@ Pins can also be managed from the [registry admin UI](#web-ui). Obtain the hash 
 A skill version has two `sha256:` content hashes:
 
 - **Content hash** (`contentHash`): covers the file contents only. Every hub records it and sends it, and every Runtime Broker verifies an installed skill against it. Existing pins hold this form.
-- **Content hash v2** (`contentHashV2`): covers each file's path and normalized mode (executable bit) as well as its contents, so a rename or a chmod-only change gives a different value. A hub sends it only while the `hub.skill_content_hash_v2` [experiment](/scion/reference/experiments/) is on (off by default); it is derived from the version's file list, so versions published before it existed have one too. `scion skills resolve <uri>` prints it as `Content Hash v2`.
+- **Content hash v2** (`contentHashV2`): covers each file's path and normalized mode (executable bit) as well as its contents, so a rename or a chmod-only change gives a different value. A hub sends it only while the `hub.skill_content_hash_v2` [experiment](/scion/reference/experiments/) is on (on by default); it is derived from the version's file list, so versions published before it existed have one too. `scion skills resolve <uri>` prints it as `Content Hash v2`.
 
 While the experiment is on, a pin, and an `@sha256:` version in a skill URI, match either form (the content hash first; when multiple versions of a skill share the same v1 `contentHash` because only paths or executable bits changed between them, an `@sha256:` lookup on that v1 hash resolves deterministically to the oldest matching version). An `@sha256:` lookup considers the same versions as the other version constraints: `published` and `deprecated` versions match, and `draft` and `archived` versions never do. For a federated skill the Hub also recomputes both hashes from the file list the registry returns and rejects the skill if the registry's claimed hash disagrees; a pinned registry must also list a hash for every file, and a skill with no content hash and no per-file hashes is rejected from any registry, since nothing could verify it. A Runtime Broker verifies the v2 hash whenever the Hub sends one, in addition to the content hash. While the experiment is off, a pin matches the content hash only, as before.
 
@@ -155,15 +155,15 @@ While the experiment is on, a pin, and an `@sha256:` version in a skill URI, mat
 The web dashboard includes both user-facing and admin surfaces for skills:
 
 - **Skills** (`/skills`) — browse and search skills by scope, view details and version history (`/skill-detail`), and create or publish skills (`/skill-create`) subject to your permissions.
-- **Skill Registries admin** (`/admin/skill-registries`) — list, create, edit, and remove external registries, toggle their status, and set their trust level. The registry detail page manages the registry's **pinned hashes** (add and remove pins) for pinned-trust registries.
+- **Integrations → Skill Registries** (`/admin/integrations/skill-registries`) — list, create, edit, and remove external registries, toggle their status, and set their trust level. The registry detail page (`/admin/integrations/skill-registries/<id>`) manages the registry's **pinned hashes** (add and remove pins) for pinned-trust registries.
 
 Registry administration is capability-gated; it is available to users with the appropriate admin permissions.
 
 ### Global catalog authoring
 
-Publishing skills to the `global` scope requires the `skill.create_global` permission. Hub administrators hold this permission by default. For non-admin users who need to author global skills, assign the system-scoped `global-catalog-author` role. This role grants only `skill.create_global`, decoupling global skill authoring from full Hub administration authority.
+Global skills have their own permissions: `skill.create_global` to create one, `skill.update_global` to publish new versions, change it or deprecate a version, and `skill.delete_global` to delete it. The plain `skill.update` and `skill.delete` permissions, and owning the skill, do not cover global skills. Hub administrators hold all three by default. For non-admin users who need to author global skills, assign the system-scoped `global-catalog-author` role, which grants these three and the matching global template permissions, and nothing on project- or user-scoped records.
 
-See [Permissions & Policy — Roles](/scion/hosted/ha/permissions/#roles) for the complete role listing.
+See [Global catalog authoring](/scion/hosted/ha/permissions/#global-catalog-authoring) for the full model, including the risk of putting a global skill on the Hub's injected list, and [Hub-boundary tokens for global catalog authoring](/scion/hosted/user/personal-access-tokens/#hub-boundary-tokens-for-global-catalog-authoring) for a CI token.
 
 ## See also
 

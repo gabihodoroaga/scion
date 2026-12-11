@@ -58,16 +58,20 @@ func (s *Server) startLegacyProvisionPromotion(ctx context.Context) {
 	if !s.workspaceBackendShared() {
 		return
 	}
-	go func() {
+	promote := s.promoteLegacyProvisionMarkers
+	if s.legacyProvisionPromoteFn != nil {
+		promote = s.legacyProvisionPromoteFn
+	}
+	s.startupStorageWork.goTracked(ctx, func(runCtx context.Context) {
 		defer func() {
 			if r := recover(); r != nil {
-				slog.Error("provisioning state promotion: recovered from panic", "panic", fmt.Sprint(r))
+				slog.Error("provisioning state promotion: recovered from panic", "panic_type", fmt.Sprintf("%T", r))
 			}
 		}()
-		ctx, cancel := context.WithTimeout(ctx, legacyProvisionPromotionTimeout)
+		runCtx, cancel := context.WithTimeout(runCtx, legacyProvisionPromotionTimeout)
 		defer cancel()
-		s.promoteLegacyProvisionMarkers(ctx)
-	}()
+		promote(runCtx)
+	})
 }
 
 // promoteLegacyProvisionMarkers runs the promotion over every project tree

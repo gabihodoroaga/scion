@@ -33,7 +33,7 @@ This command performs several actions simultaneously:
 
 To use the local Hub together with remote ones, see [Working with Several Hubs](/scion/hosted/user/multiple-hubs/).
 
-`scion server start` returns only after the started components answer their `/healthz` endpoints (the web port, which also serves the Hub API, and the broker port when the broker starts; without an image registry the server starts without the broker, and start waits only for the web port), so a command run right after it, such as `scion hub link`, can reach the server. If they do not answer within about 30 seconds, the command exits non-zero and says which component did not answer. The server is left running in that case; check the log and `scion server status`. If the server process exits during startup, the command says so at once. `scion server restart` waits the same way.
+`scion server start` returns only after the started components answer their `/healthz` endpoints (the web port, which also serves the Hub API, and the broker port when the broker starts), so a command run right after it, such as `scion hub link`, can reach the server. If they do not answer within about 30 seconds, the command exits non-zero and says which component did not answer. The server is left running in that case; check the log and `scion server status`. If the server process exits during startup, the command says so at once. `scion server restart` waits the same way.
 
 When the server is up, `scion server start` asks the Hub whether onboarding is complete. If it is not, it prints and opens the [onboarding wizard](/scion/getting-started/onboarding/) (`/onboarding`); otherwise it opens the Web Dashboard. If the Hub's onboarding status cannot be read, Scion opens the wizard only when no global settings file existed before this start.
 
@@ -44,9 +44,9 @@ scion server open          # opens a new sign-in link in your browser
 scion server open --print  # prints it instead (also when stdout is not a terminal)
 ```
 
-`scion server open` creates the link with the server's development token, so only someone who can read that token can sign in. Open a link directly (the browser `scion server start` opens, or paste it into the address bar): the session cookie is sent only to requests that start on the dashboard itself, so a sign-in link followed from another web page uses up the link but does not sign you in, and a dashboard link followed from another site shows the sign-in page while your session stays valid for the dashboard's own tabs.
+`scion server open` creates the link with the server's development token, so only someone who can read that token can sign in. Opening a sign-in link (directly or from another page, such as a chat app) shows a confirmation page without consuming the link; the link is used only when you press **Continue to sign in**. Because the session cookie is sent only to requests that start on the dashboard itself (`SameSite=Strict`), a regular dashboard link followed from another site shows the sign-in page while your session stays valid for the dashboard's own tabs.
 
-**No image registry yet.** The Runtime Broker needs `image_registry` to pull agent images. If it is not set, the Hub and Web Dashboard still start, so the wizard (which sets the registry) is reachable, and the Runtime Broker is skipped with a warning. Set the registry in the wizard or with `scion config set --global image_registry <registry>`, then run `scion server restart` to start the Runtime Broker; a registry saved in the wizard counts at restart. `SCION_MAINTENANCE_IMAGE_REGISTRY` applies only to maintenance builds and does not count. (A hosted server still refuses to start without it.)
+**No image registry yet.** The Runtime Broker needs `image_registry` to pull agent images. A co-located workstation server (with the Hub or Web Dashboard enabled) still starts the Runtime Broker without one so you can set the registry in the onboarding wizard; saving it in the wizard updates the running Runtime Broker immediately without a restart. You can also set it with `scion config set --global image_registry <registry>` or `SCION_IMAGE_REGISTRY` (file or environment changes take effect on the next start). `SCION_MAINTENANCE_IMAGE_REGISTRY` applies only to maintenance builds and does not count. A broker-only workstation server and a hosted server still refuse to start without an `image_registry`.
 
 **Development token.** The CLI reaches this server with its development token, by design. It sends that token only to a Hub on a loopback address (`localhost`, `127.0.0.1` or `::1`). For any other Hub the token is not sent. When the token was set explicitly with `SCION_DEV_TOKEN` or `SCION_DEV_TOKEN_FILE` and would be the CLI's credential for such a Hub, the CLI prints one note on stderr saying so. The default `~/.scion/dev-token` file, which this server writes, is not sent to such a Hub either, and gives no note.
 
@@ -81,6 +81,53 @@ scion server start --foreground
 ```
 
 A foreground server does not open a browser: run `scion server open` in another terminal to sign in to the Web Dashboard.
+
+## HTTP Request Logging
+
+HTTP request logging is **off by default** on a workstation server. Both `scion server start` (which spawns the server process with `--foreground` behind the daemon) and `scion server start --foreground` suppress request logs unless an output target is configured, and log a single notice at startup:
+
+```text
+HTTP request logging is off; set SCION_SERVER_REQUEST_LOG_PATH=<path> to write JSON request logs to a file
+```
+
+To record HTTP requests to a local file, set `SCION_SERVER_REQUEST_LOG_PATH` before starting the server (this setting is environment-variable only; there is no `settings.yaml` key for it):
+
+```bash
+SCION_SERVER_REQUEST_LOG_PATH=~/.scion/requests.log scion server start
+```
+
+Scion opens the file in append mode (`0644`) and writes one JSON object per completed HTTP request. The file is not automatically rotated.
+
+### What Each Log Line Contains
+
+Each line is a structured JSON log entry (`time`, `level` — `INFO` for `< 400`, `WARN` for `4xx`, `ERROR` for `5xx` — and `msg` as `""`) with:
+
+- **`request_id`**: Generated UUID for the request. The server also echoes this value in the `X-Request-ID` HTTP response header so browser requests and CLI calls can be correlated with server log lines.
+- **`httpRequest`**:
+  - `requestMethod`: HTTP method (`GET`, `POST`, `DELETE`, etc.).
+  - `requestUrl`: Request path and query string (with sensitive paths and parameters redacted).
+  - `requestSize`: `Content-Length` in bytes (`-1` if unknown).
+  - `status`: HTTP status code.
+  - `responseSize`: Response body bytes written.
+  - `userAgent`: Client `User-Agent` header.
+  - `remoteIp`: Client address (`host:port`).
+  - `referer`: `Referer` header (redacted).
+  - `latency`: Request duration in seconds (for example `"0.045s"`).
+  - `protocol`: HTTP protocol version (for example `"HTTP/1.1"`).
+- **Routing and identity fields**:
+  - `component`: Which server component handled the request (`hub`, `broker`, or `web`).
+  - `project_id`, `agent_id`, `broker_id`: Resource IDs extracted from the route or set by the handler (empty when not applicable).
+  - `auth_type`: Authentication mechanism classified for the request (for example `dev`, `session`, `uat`, `agent`, or `jwt`; empty if unauthenticated).
+  - Optional fields emitted only when present: `trace_id` (from `X-Cloud-Trace-Context`, `traceparent`, or `X-Trace-ID`), `client` (sanitized `X-Scion-Client` header, capped at 64 characters), `user_id`, `principal_kind`, `credential` (non-secret token metadata), `session_mode`, and `aborted` (`true` if a handler aborted mid-response).
+
+See [HTTP Request Logging](/scion/contributing/logging/#http-request-logging) for example entries, `jq` queries, and Cloud Logging routing.
+
+### Privacy Notes
+
+- **No request or response bodies**: Only byte counts (`requestSize` and `responseSize`) are recorded.
+- **No bearer tokens or cookies**: `Authorization` and `Cookie` headers are not logged. Only authentication metadata (`auth_type`, `user_id`, `principal_kind`, and non-secret token decoration) is written.
+- **Redacted URLs and referrers**: Credential-bearing query parameters (`sig` and `code`, including dev sign-in links and OAuth callbacks) are replaced with `REDACTED`. Paths that carry capability tokens (`/api/v1/artifacts/...`, `/api/v1/portview/...`, `/api/v1/attachment-deliveries/...`, or paths that remain percent-encoded after decoding) are replaced with redacted placeholders in both `requestUrl` and `referer`.
+- **Other metadata**: Non-credential query parameters, `User-Agent`, `remoteIp`, and redacted `Referer` values are logged as received.
 
 ## Network Configuration and Bridges
 

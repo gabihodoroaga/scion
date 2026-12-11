@@ -7,12 +7,15 @@ package hooks
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/envpolicy"
+	"github.com/GoogleCloudPlatform/scion/pkg/scionfs"
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/procreap"
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/rootexec"
 )
@@ -86,6 +89,16 @@ type LifecycleManager struct {
 	// runs after it has been set. Ignored when EnforcePrivilegeDrop is
 	// false.
 	WorkloadWorkingDir string
+
+	// Withheld is the set of environment variable names withheld from
+	// lifecycle hooks (static denylist plus any per-start names reported by
+	// the broker). Its zero value enforces the static denylist.
+	Withheld envpolicy.Set
+
+	// preStartRanAsRoot records whether the most recent RunPreStart call
+	// launched at least one script hook without dropping privileges to a
+	// non-root UID. Reset at the start of every RunPreStart call.
+	preStartRanAsRoot bool
 }
 
 // NewLifecycleManager creates a new lifecycle manager.
@@ -140,10 +153,21 @@ func (m *LifecycleManager) RegisterHandler(eventName string, handler Handler) {
 // RunPreStart executes pre-start lifecycle hooks.
 // Called after container setup but before the child process starts.
 func (m *LifecycleManager) RunPreStart() error {
+	m.preStartRanAsRoot = false
 	event := &Event{
 		Name: EventPreStart,
 	}
 	return m.runHooks(event)
+}
+
+// PreStartRanAsRoot reports whether the most recent RunPreStart call launched
+// at least one script hook without dropping privileges to a non-root UID.
+// Returns true conservatively for a nil receiver.
+func (m *LifecycleManager) PreStartRanAsRoot() bool {
+	if m == nil {
+		return true
+	}
+	return m.preStartRanAsRoot
 }
 
 // RunPostStart executes post-start lifecycle hooks.
@@ -204,56 +228,86 @@ func (m *LifecycleManager) runHooks(event *Event) error {
 // directory entries (sorted alphabetically).
 func (m *LifecycleManager) runScriptHooks(eventName string) error {
 	for _, dir := range m.HooksDirs {
-		if _, err := os.Stat(dir); os.IsNotExist(err) {
+		if err := m.runScriptHooksInDir(dir, eventName); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *LifecycleManager) runScriptHooksInDir(dir, eventName string) error {
+	hooksRoot, err := scionfs.Open(dir, scionfs.Options{
+		Policy: scionfs.PolicyProjectReadOnly,
+	})
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("hooks dir %s: %w", dir, err)
+	}
+	defer func() { _ = hooksRoot.Close() }()
+
+	// Single-file hooks (legacy form)
+	singleNames := []string{
+		eventName,
+		eventName + ".sh",
+	}
+	for _, name := range singleNames {
+		info, err := hooksRoot.Lstat(name)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return fmt.Errorf("inspecting hook %s: %w", filepath.Join(dir, name), err)
+		}
+		if info.IsDir() {
 			continue
 		}
-
-		// Single-file hooks (legacy form)
-		patterns := []string{
-			filepath.Join(dir, eventName),
-			filepath.Join(dir, eventName+".sh"),
+		pattern := filepath.Join(dir, name)
+		if err := m.executeScript(pattern, eventName); err != nil {
+			err = m.annotateHarnessProvisionError(eventName, pattern, err)
+			if m.skipRefusedEntry(dir, pattern, err) {
+				continue
+			}
+			return fmt.Errorf("script %s: %w", pattern, err)
 		}
-		for _, pattern := range patterns {
-			if info, err := os.Stat(pattern); err == nil && !info.IsDir() {
-				if err := m.executeScript(pattern, eventName); err != nil {
-					err = m.annotateHarnessProvisionError(eventName, pattern, err)
-					if m.skipRefusedEntry(dir, pattern, err) {
-						continue
-					}
-					return fmt.Errorf("script %s: %w", pattern, err)
-				}
-			}
-		}
+	}
 
-		// .d directory with multiple scripts
-		dirPath := filepath.Join(dir, eventName+".d")
-		if info, err := os.Stat(dirPath); err == nil && info.IsDir() {
-			entries, err := os.ReadDir(dirPath)
-			if err != nil {
-				return fmt.Errorf("reading hooks dir %s: %w", dirPath, err)
+	// .d directory with multiple scripts
+	dirName := eventName + ".d"
+	dirPath := filepath.Join(dir, dirName)
+	subDir, err := hooksRoot.OpenDir(dirName)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, scionfs.ErrNotDirectory) {
+			return nil
+		}
+		return fmt.Errorf("opening hooks dir %s: %w", dirPath, err)
+	}
+	entries, err := subDir.ReadDir(".")
+	_ = subDir.Close()
+	if err != nil {
+		return fmt.Errorf("reading hooks dir %s: %w", dirPath, err)
+	}
+	// ReadDir already returns entries sorted by name, but be explicit: stable
+	// lexical order matters because scripts use the numeric prefix convention
+	// (10-foo, 20-harness-provision).
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Name() < entries[j].Name()
+	})
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		scriptPath := filepath.Join(dirPath, entry.Name())
+		if err := m.executeScript(scriptPath, eventName); err != nil {
+			// A failed harness provisioner's recorded (scrubbed)
+			// error is appended so the pre-start failure message
+			// says why, not just "exit status 1".
+			err = m.annotateHarnessProvisionError(eventName, scriptPath, err)
+			if m.skipRefusedEntry(dir, scriptPath, err) {
+				continue
 			}
-			// os.ReadDir already returns entries sorted by name, but be
-			// explicit: stable lexical order matters because scripts use the
-			// numeric prefix convention (10-foo, 20-harness-provision).
-			sort.Slice(entries, func(i, j int) bool {
-				return entries[i].Name() < entries[j].Name()
-			})
-			for _, entry := range entries {
-				if entry.IsDir() {
-					continue
-				}
-				scriptPath := filepath.Join(dirPath, entry.Name())
-				if err := m.executeScript(scriptPath, eventName); err != nil {
-					// A failed harness provisioner's recorded (scrubbed)
-					// error is appended so the pre-start failure message
-					// says why, not just "exit status 1".
-					err = m.annotateHarnessProvisionError(eventName, scriptPath, err)
-					if m.skipRefusedEntry(dir, scriptPath, err) {
-						continue
-					}
-					return fmt.Errorf("script %s: %w", scriptPath, err)
-				}
-			}
+			return fmt.Errorf("script %s: %w", scriptPath, err)
 		}
 	}
 
@@ -301,11 +355,23 @@ func (m *LifecycleManager) executeScript(path, eventName string) error {
 		return m.executeScriptEnforced(path, eventName)
 	}
 
-	// Check if executable
-	info, err := os.Stat(path)
+	// Validate the script without following symlinks and verify it is a
+	// single-link regular file before executing.
+	parentDir, err := scionfs.Open(filepath.Dir(path), scionfs.Options{
+		Policy: scionfs.PolicyProjectReadOnly,
+	})
 	if err != nil {
 		return err
 	}
+	f, info, err := parentDir.OpenRead(filepath.Base(path))
+	_ = parentDir.Close()
+	if err != nil {
+		if errors.Is(err, scionfs.ErrSymlink) || errors.Is(err, scionfs.ErrNotRegular) || errors.Is(err, scionfs.ErrHardLinked) {
+			return fmt.Errorf("%w: %v", ErrScriptRefused, err)
+		}
+		return err
+	}
+	_ = f.Close()
 	if info.Mode()&0111 == 0 {
 		// Not executable, skip with warning
 		fmt.Fprintf(os.Stderr, "[sciontool] Warning: hook script %s is not executable, skipping\n", path)
@@ -316,6 +382,10 @@ func (m *LifecycleManager) executeScript(path, eventName string) error {
 	cmd.Stdout = os.Stderr // Redirect hook output to stderr
 	cmd.Stderr = os.Stderr
 	cmd.Env = m.hookEnv()
+
+	if eventName == EventPreStart && cmdRunsAsRoot(cmd) {
+		m.preStartRanAsRoot = true
+	}
 
 	// Hook scripts run inside sciontool init's PID-1 process while its
 	// zombie reaper is active; RunManaged registers this child's PID so the
@@ -397,6 +467,9 @@ func (m *LifecycleManager) executeScriptEnforced(path, eventName string) error {
 	if err != nil {
 		return err
 	}
+	if eventName == EventPreStart && cmdRunsAsRoot(cmd) {
+		m.preStartRanAsRoot = true
+	}
 	return runEnforcedCmd(cmd)
 }
 
@@ -418,25 +491,37 @@ func runEnforcedCmd(cmd *exec.Cmd) error {
 	return nil
 }
 
-// hookEnv builds the environment for hook scripts. When AgentHome is set,
-// HOME is overridden so that $HOME in hook scripts resolves to the scion
-// user's home directory rather than root's. PYTHONDONTWRITEBYTECODE is set
-// to prevent root-owned __pycache__ artifacts from being created during
-// pre-start hooks (which run before privilege drop).
+// hookEnv builds the environment for hook scripts. Entries withheld by
+// m.Withheld (the static denylist plus any per-start harness-config keys) are
+// omitted. If PATH was withheld or is empty, it is set to rootexec.SearchPath.
+// When AgentHome is set, HOME is overridden so that $HOME in hook scripts
+// resolves to the scion user's home directory rather than root's.
+// PYTHONDONTWRITEBYTECODE is set to prevent root-owned __pycache__ artifacts
+// from being created during pre-start hooks.
 func (m *LifecycleManager) hookEnv() []string {
-	env := os.Environ()
-	env = append(env, "PYTHONDONTWRITEBYTECODE=1")
-	if m.AgentHome == "" {
-		return env
-	}
-	override := "HOME=" + m.AgentHome
-	for i, e := range env {
-		if strings.HasPrefix(e, "HOME=") {
-			env[i] = override
-			return env
+	var env []string
+	hasPath := false
+	for _, e := range os.Environ() {
+		key, val, ok := strings.Cut(e, "=")
+		if !ok {
+			continue
 		}
+		if m.Withheld.Withholds(key) {
+			continue
+		}
+		if key == "PATH" && val != "" {
+			hasPath = true
+		}
+		env = append(env, e)
 	}
-	return append(env, override)
+	if !hasPath {
+		env = setEnvVar(env, "PATH", strings.Join(rootexec.SearchPath, ":"))
+	}
+	env = setEnvVar(env, "PYTHONDONTWRITEBYTECODE", "1")
+	if m.AgentHome != "" {
+		env = setEnvVar(env, "HOME", m.AgentHome)
+	}
+	return env
 }
 
 // droppedHookEnv builds the environment for a hook script that
@@ -504,8 +589,8 @@ var rootHookEnvAllowlist = map[string]bool{
 // interpreter/loader redirector variable (see that var's own doc comment) —
 // including NODE_OPTIONS, PERL5OPT, RUBYOPT, and XDG_CONFIG_HOME — never
 // reaches a root-eligible hook regardless of where it came from. The dropped
-// branch (droppedHookEnv) is unaffected by any of this — a dropped hook gets
-// the same environment the harness child process itself gets, unfiltered.
+// branch (droppedHookEnv) inherits hookEnv's filtering (static denylist plus
+// per-start withheld keys) rather than hardenedRootHookEnv's allowlist.
 //
 // SCION_AGENT_HOME is set explicitly (never via HOME) so a pre-start
 // project/hub hook — which runs once, before the workload exists at all,

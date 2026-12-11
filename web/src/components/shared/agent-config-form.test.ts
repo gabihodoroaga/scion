@@ -430,25 +430,40 @@ describe('scion-agent-config-form mutability display', () => {
 });
 
 describe('scion-agent-config-form stored Unlimited', () => {
-  it('shows a stored "0" duration as Unlimited, untouched', async () => {
-    const el = await mount({ values: { max_duration: '0', max_turns: 5 } });
+  it.each(['0', '0s', '0m', '0h', '0ms', '0us', '0µs', '0ns', '0h0m0s'])(
+    'shows a stored %j duration as Unlimited, untouched',
+    async (maxDuration) => {
+      const el = await mount({ values: { max_duration: maxDuration, max_turns: 5 } });
+      const f = field(el, 'config.max_duration');
+      const input = f.querySelector('sl-input') as HTMLInputElement;
+      expect(input.value).toBe('');
+      expect(input.getAttribute('placeholder')).toBe('Unlimited');
+      expect(input.hasAttribute('disabled')).toBe(true);
+      expect(f.querySelector('sl-checkbox')!.hasAttribute('checked')).toBe(true);
+      expect(f.querySelector('[data-testid="edited"]')).toBeNull();
+      expect(el.collectConfigPatch()).toEqual({});
+      expect(el.validate()).toEqual([]);
+    }
+  );
+
+  it.each(['0', '0s', '0h0m0s'])(
+    'unchecking a stored Unlimited (%j) clears it (inherit)',
+    async (maxDuration) => {
+      const el = await mount({ values: { max_duration: maxDuration } });
+      await setUnlimited(el, 'config.max_duration', false);
+      expect(el.collectConfigPatch()).toEqual({ max_duration: null });
+      const input = field(el, 'config.max_duration').querySelector('sl-input') as HTMLInputElement;
+      expect(input.hasAttribute('disabled')).toBe(false);
+    }
+  );
+
+  it('shows a positive duration as stored text rather than Unlimited', async () => {
+    const el = await mount({ values: { max_duration: '0h1m' } });
     const f = field(el, 'config.max_duration');
     const input = f.querySelector('sl-input') as HTMLInputElement;
-    expect(input.value).toBe('');
-    expect(input.getAttribute('placeholder')).toBe('Unlimited');
-    expect(input.hasAttribute('disabled')).toBe(true);
-    expect(f.querySelector('sl-checkbox')!.hasAttribute('checked')).toBe(true);
-    expect(f.querySelector('[data-testid="edited"]')).toBeNull();
-    expect(el.collectConfigPatch()).toEqual({});
-    expect(el.validate()).toEqual([]);
-  });
-
-  it('unchecking a stored Unlimited clears it (inherit)', async () => {
-    const el = await mount({ values: { max_duration: '0' } });
-    await setUnlimited(el, 'config.max_duration', false);
-    expect(el.collectConfigPatch()).toEqual({ max_duration: null });
-    const input = field(el, 'config.max_duration').querySelector('sl-input') as HTMLInputElement;
+    expect(input.value).toBe('0h1m');
     expect(input.hasAttribute('disabled')).toBe(false);
+    expect(f.querySelector('sl-checkbox')!.hasAttribute('checked')).toBe(false);
   });
 
   it('a stored count limit is shown as its number', async () => {
@@ -558,5 +573,36 @@ describe('scion-agent-config-form does not echo an untouched auth type (ptone/sc
     select.dispatchEvent(new Event('sl-change'));
     await el.updateComplete;
     expect(el.collectConfigPatch()).toEqual({ auth_selectedType: 'api-key' });
+  });
+});
+
+describe('scion-agent-config-form limitCeilings', () => {
+  it('sets max, hides Unlimited, and shows Hub ceiling helper when ceilings are active', async () => {
+    const el = await mount({
+      mode: 'create',
+      fieldKeys: null,
+      limitCeilings: { max_turns: 50, max_duration: '2h' },
+    });
+
+    const turnsField = field(el, 'config.max_turns');
+    const turnsInput = turnsField.querySelector('sl-input')!;
+    expect(turnsInput.getAttribute('max')).toBe('50');
+    expect(turnsField.querySelector('sl-checkbox.unlimited')).toBeNull();
+    expect(turnsField.querySelector('[data-testid="limit-ceiling"]')?.textContent).toContain(
+      'Hub ceiling: 50.'
+    );
+    expect(turnsField.textContent).toContain('cooperative budget guardrail');
+
+    // No ceiling on max_model_calls -> Unlimited checkbox stays visible.
+    const callsField = field(el, 'config.max_model_calls');
+    expect(callsField.querySelector('sl-checkbox.unlimited')).not.toBeNull();
+    expect(callsField.querySelector('[data-testid="limit-ceiling"]')).toBeNull();
+
+    // Ceiling on max_duration -> Unlimited hidden and helper shown.
+    const durField = field(el, 'config.max_duration');
+    expect(durField.querySelector('sl-checkbox.unlimited')).toBeNull();
+    expect(durField.querySelector('[data-testid="limit-ceiling"]')?.textContent).toContain(
+      'Hub ceiling: 2h.'
+    );
   });
 });

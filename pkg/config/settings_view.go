@@ -82,6 +82,9 @@ func loadSingleDirSettingsView(dir string, projectTier bool) (*Settings, error) 
 	if _, err := loadSettingsFileConverting(k, dir, legacy, projectTier); err != nil {
 		return nil, err
 	}
+	if projectTier {
+		stripDeniedProjectRoots(k, settingsHierarchySources(dir))
+	}
 	res := &versionedLoadResult{
 		k:                         k,
 		fileHubProjectID:          k.String(projectkeys.ConfigHubProjectIDKey),
@@ -116,7 +119,8 @@ type viewOptions struct {
 // a file) are left empty.
 //
 // The two project IDs keep their legacy meaning:
-//   - ProjectID is the project's own ID: SCION_HUB_PROJECT_ID, then the
+//   - ProjectID is the project's own ID: SCION_HUB_PROJECT_ID, then (in
+//     agent/container mode, see ptone/scion#8302) SCION_PROJECT_ID, then the
 //     project-id file, then hub.project_id in the settings files (not when
 //     it comes from a legacy file's hub.projectId, which named the hub
 //     project only), then SCION_PROJECT_ID, then a top-level project_id in
@@ -138,9 +142,16 @@ func settingsViewOf(vs *VersionedSettings, res *versionedLoadResult, opts viewOp
 	}
 
 	s.ProjectID = vs.ProjectID
+	envProjectID := ""
+	if !ignoreEnvProjectID {
+		envProjectID = projectkeys.ProjectIDFromEnv(os.Getenv)
+	}
+	inAgentContainer := !ignoreEnvProjectID && (IsAgentContainerContext() || (vs.CLI != nil && vs.CLI.Mode == "agent"))
 	switch {
 	case res.hubEnvProjectID != "":
 		s.ProjectID = res.hubEnvProjectID
+	case inAgentContainer && envProjectID != "":
+		s.ProjectID = envProjectID
 	case res.idFileProjectID != "":
 		s.ProjectID = res.idFileProjectID
 	case res.fileHubProjectID != "" && !res.fileHubProjectIDFromCamel:
@@ -216,10 +227,18 @@ var legacyOnlyHubKeys = []string{"brokerId", "brokerToken", "brokerNickname", "p
 // A legacy-format file the legacy shape cannot decode (a value of the wrong
 // type) is an error, as it was for the legacy loader.
 func loadLegacySettingsLayer(k *koanf.Koanf, path string, parser koanf.Parser, st *legacyLayerState) error {
+	// Non-project layers (global ~/.scion and server --config directories, such
+	// as mounted Kubernetes Secrets/ConfigMaps) intentionally support symlinked
+	// settings.yaml files; project-tier layers are read via
+	// readProjectSettingsFileNoFollow and passed to loadLegacySettingsLayerBytes.
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
+	return loadLegacySettingsLayerBytes(k, path, data, parser, st)
+}
+
+func loadLegacySettingsLayerBytes(k *koanf.Koanf, path string, data []byte, parser koanf.Parser, st *legacyLayerState) error {
 	fk := koanf.New(".")
 	if err := fk.Load(rawbytes.Provider(data), parser); err != nil {
 		return err
@@ -500,6 +519,11 @@ func loadVersionedSettings(projectPath string, opts versionedLoadOptions) (*Vers
 	}
 	if settings.Telemetry != nil && settings.Telemetry.Cloud != nil && settings.Telemetry.Cloud.TLS != nil {
 		if err := ValidateV1TelemetryTLS(settings.Telemetry.Cloud.TLS); err != nil {
+			return nil, nil, err
+		}
+	}
+	if settings.Telemetry != nil && settings.Telemetry.Retention != nil {
+		if err := ValidateV1TelemetryRetention(settings.Telemetry.Retention); err != nil {
 			return nil, nil, err
 		}
 	}

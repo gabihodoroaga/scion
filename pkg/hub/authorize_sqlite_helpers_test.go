@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/hubstorefakes"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/stretchr/testify/require"
@@ -131,11 +132,35 @@ func decodeKeysError(t *testing.T, body []byte) keysErrorEnvelope {
 // both methods return a generic (non-ErrNotFound) error instead of
 // delegating, simulating a store outage (round-2 review finding 4).
 type agentKeysLookupSpyStore struct {
-	store.Store
+	hook                *hubstorefakes.HookStore
 	getAgentCalls       int32
 	getAgentBySlugCalls int32
 	failLookups         bool
 }
+
+func newAgentKeysLookupSpyStore(inner store.Store, failLookups bool) *agentKeysLookupSpyStore {
+	s := &agentKeysLookupSpyStore{failLookups: failLookups}
+	s.hook = &hubstorefakes.HookStore{
+		Store: inner,
+		OnGetAgent: func(ctx context.Context, id string) (*store.Agent, error) {
+			atomic.AddInt32(&s.getAgentCalls, 1)
+			if s.failLookups {
+				return nil, errAgentKeysSpyStoreFailure
+			}
+			return inner.GetAgent(ctx, id)
+		},
+		OnGetAgentBySlug: func(ctx context.Context, projectID, slug string) (*store.Agent, error) {
+			atomic.AddInt32(&s.getAgentBySlugCalls, 1)
+			if s.failLookups {
+				return nil, errAgentKeysSpyStoreFailure
+			}
+			return inner.GetAgentBySlug(ctx, projectID, slug)
+		},
+	}
+	return s
+}
+
+func (s *agentKeysLookupSpyStore) asStore() store.Store { return s.hook }
 
 // assertKeysDenialOutcome asserts rec matches (wantStatus, wantCode), that
 // the message is the exact fixed string for that outcome (never
@@ -273,7 +298,7 @@ func msgAuthzSetup(t *testing.T) (*Server, store.Store, *store.User, *store.User
 // (seedProjectCreatorMembership emits a mutation audit whose goroutine
 // reads srv.store). Tests call fault.Arm() where they used to assign
 // srv.store, which would race that goroutine (ptone/scion#3184).
-func msgAuthzSetupWithFault[W store.Store](t *testing.T, wrap func(inner store.Store, fault *storeFaultSwitch) W) (*Server, store.Store, *store.User, *store.User, string, W, *storeFaultSwitch) {
+func msgAuthzSetupWithFault[W any](t *testing.T, wrap func(inner store.Store, fault *storeFaultSwitch) W) (*Server, store.Store, *store.User, *store.User, string, W, *storeFaultSwitch) {
 	t.Helper()
 	srv, s, wrapped, fault := testServerWithStoreFault(t, wrap)
 	owner, member, projectID := msgAuthzSetupOn(t, srv, s)
@@ -402,12 +427,11 @@ func msgAuthzAdminIdentity() UserIdentity {
 	return NewAuthenticatedUser(tid("msg-superadmin"), "admin@test.com", "Super Admin", store.UserRoleAdmin, "api")
 }
 
-const (
-	authzHelperProjectA = "authz-project-a"
-	authzHelperProjectB = "authz-project-b"
+var (
+	authzHelperProjectA = tid("authz-project-a")
+	authzHelperProjectB = tid("authz-project-b")
+	authzHelperAgentID  = tid("authz-caller-agent")
 )
-
-var authzHelperAgentID = tid("authz-caller-agent")
 
 // authzHelperCaptureLogs redirects the default slog logger into a buffer for the
 // duration of the test and returns the buffer. The denial log line is a
@@ -453,6 +477,25 @@ func authzHelperAdmin() UserIdentity {
 	return NewAuthenticatedUser(authzHelperAdminID, "admin@test.com", "Admin", store.UserRoleAdmin, "api")
 }
 
+// authzHelperSeedCallerAgent seeds the synthetic authzHelperAgentID row in
+// authzHelperProjectA so authorizeAgentTargetAction's caller-preference lookup
+// resolves a real non-installation agent row.
+func authzHelperSeedCallerAgent(t *testing.T, s store.Store) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := s.GetProject(ctx, authzHelperProjectA); err != nil {
+		require.NoError(t, s.CreateProject(ctx, &store.Project{
+			ID: authzHelperProjectA, Name: "Authz Project A", Slug: authzHelperProjectA,
+		}))
+	}
+	if _, err := s.GetAgent(ctx, authzHelperAgentID); err != nil {
+		require.NoError(t, s.CreateAgent(ctx, &store.Agent{
+			ID: authzHelperAgentID, Slug: authzHelperAgentID, Name: "Authz Caller Agent",
+			ProjectID: authzHelperProjectA, Phase: string(state.PhaseRunning),
+		}))
+	}
+}
+
 // authzHelperSeedAdmin creates the admin user in the store with a super-admin
 // role binding so that the AK1 kernel grants access. Call once per testServer.
 func authzHelperSeedAdmin(t *testing.T, s store.Store) {
@@ -475,19 +518,26 @@ func authzHelperTargetAgent() *store.Agent {
 	}
 }
 
-// agentToken mints a real, signed agent JWT for a synthetic caller "agent"
-// in callerProjectID with the given scopes. The credential-status gate in
-// the shared auth middleware (auth.go's evaluateAgentCredentialStatus) only
-// consults a credential-ID-keyed store, not store.Agent by ID -- a token
-// with no matching credential row authenticates via the documented legacy
-// compatibility path -- so the caller does not need its own store.Agent row
-// for these routing tests, unlike authorizeAgentKeys' *target*, which must
-// be a real row.
+// agentToken mints a recorded agent JWT for a caller agent in callerProjectID
+// with the given scopes, seeding a minimal store.Agent row when callerProjectID
+// exists so authorizeAgentTargetAction's caller-preference lookup succeeds.
 func (f *agentKeysRouteFixture) agentToken(t *testing.T, callerAgentID, callerProjectID string, scopes ...AgentTokenScope) string {
 	t.Helper()
-	tok, err := f.srv.GetAgentTokenService().GenerateAgentToken(callerAgentID, callerProjectID, scopes, nil)
-	require.NoError(t, err)
-	return tok
+	ctx := context.Background()
+	if callerAgentID != "" && callerProjectID != "" {
+		if _, err := f.store.GetProject(ctx, callerProjectID); err == nil {
+			if _, err := f.store.GetAgent(ctx, callerAgentID); errors.Is(err, store.ErrNotFound) {
+				require.NoError(t, f.store.CreateAgent(ctx, &store.Agent{
+					ID:        callerAgentID,
+					Slug:      callerAgentID,
+					Name:      callerAgentID,
+					ProjectID: callerProjectID,
+					Phase:     string(state.PhaseRunning),
+				}))
+			}
+		}
+	}
+	return f.srv.generateRecordedAgentToken(t, callerAgentID, callerProjectID, scopes, nil)
 }
 
 // keysErrorEnvelope decodes a Hub error envelope response body, including
@@ -496,22 +546,6 @@ type keysErrorEnvelope struct {
 	Code    string                 `json:"code"`
 	Message string                 `json:"message"`
 	Details map[string]interface{} `json:"details"`
-}
-
-func (s *agentKeysLookupSpyStore) GetAgent(ctx context.Context, id string) (*store.Agent, error) {
-	atomic.AddInt32(&s.getAgentCalls, 1)
-	if s.failLookups {
-		return nil, errAgentKeysSpyStoreFailure
-	}
-	return s.Store.GetAgent(ctx, id)
-}
-
-func (s *agentKeysLookupSpyStore) GetAgentBySlug(ctx context.Context, projectID, slug string) (*store.Agent, error) {
-	atomic.AddInt32(&s.getAgentBySlugCalls, 1)
-	if s.failLookups {
-		return nil, errAgentKeysSpyStoreFailure
-	}
-	return s.Store.GetAgentBySlug(ctx, projectID, slug)
 }
 
 func (s *agentKeysLookupSpyStore) lookupCount() int32 {

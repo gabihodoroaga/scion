@@ -181,6 +181,9 @@ func (s *Server) handleAdminAllowListByEmail(w http.ResponseWriter, r *http.Requ
 		}
 		return nil
 	})
+	if err == nil {
+		s.InvalidatePooledGroupCacheForUser(existingUser.ID)
+	}
 	if err != nil {
 		var lastOwnerErr *lastProjectOwnerDeleteError
 		var blockedErr *userDeleteBlockedError
@@ -366,7 +369,8 @@ func (s *Server) handleAdminAllowListImport(w http.ResponseWriter, r *http.Reque
 
 	if strings.HasPrefix(contentType, "multipart/form-data") {
 		// CSV file upload
-		cleanup, err := parseMultipartUpload(r, 2<<20) // 2MB in memory
+		r.Body = http.MaxBytesReader(w, r.Body, inviteBulkMaxMultipartBytes)
+		cleanup, err := parseMultipartUpload(r, inviteBulkMaxMultipartBytes)
 		defer cleanup()
 		if err != nil {
 			writeError(w, http.StatusBadRequest, ErrCodeInvalidRequest, "failed to parse multipart form", nil)

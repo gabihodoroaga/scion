@@ -30,7 +30,6 @@ import (
 // profiles; a heartbeat that omits the field leaves them unchanged.
 func TestBrokerHeartbeat_ProfileAttachRefresh(t *testing.T) {
 	srv, s := testServer(t)
-	grantDevUserRuntimeBrokerAccess(t, s)
 	ctx := context.Background()
 
 	broker := &store.RuntimeBroker{
@@ -85,7 +84,6 @@ func TestBrokerHeartbeat_ProfileAttachRefresh(t *testing.T) {
 // write: the handler persists the row only when something changed.
 func TestBrokerHeartbeat_ProfileAttachUnchangedNoWrite(t *testing.T) {
 	srv, s := testServer(t)
-	grantDevUserRuntimeBrokerAccess(t, s)
 	ctx := context.Background()
 
 	broker := &store.RuntimeBroker{
@@ -99,8 +97,8 @@ func TestBrokerHeartbeat_ProfileAttachUnchangedNoWrite(t *testing.T) {
 	}
 	require.NoError(t, s.CreateRuntimeBroker(ctx, broker))
 
-	counting := &countingBrokerLoadStore{Store: s}
-	srv.store = counting
+	counting := newCountingBrokerLoadStore(s, nil)
+	srv.store = counting.asStore()
 	defer func() { srv.store = s }()
 
 	path := "/api/v1/runtime-brokers/" + broker.ID + "/heartbeat"

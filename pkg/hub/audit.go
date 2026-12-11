@@ -20,11 +20,15 @@ import (
 	"log/slog"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/auditevent"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/rebuildpreflight"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/systemone"
+	systemoneprovider "github.com/GoogleCloudPlatform/scion/pkg/systemone/provider"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/logging"
 )
 
@@ -54,27 +58,6 @@ const (
 	// broker's name, labels or GCP host fields.
 	BrokerAuthEventUpdateSettings BrokerAuthEventType = "update_settings"
 )
-
-// GCPTokenEventType defines the type of GCP token event.
-type GCPTokenEventType string
-
-const (
-	GCPTokenEventAccessToken   GCPTokenEventType = "gcp_access_token"
-	GCPTokenEventIdentityToken GCPTokenEventType = "gcp_identity_token"
-	GCPTokenEventMintSA        GCPTokenEventType = "gcp_mint_service_account"
-)
-
-// GCPTokenEvent represents an auditable GCP token generation event.
-type GCPTokenEvent struct {
-	EventType           GCPTokenEventType `json:"eventType"`
-	AgentID             string            `json:"agentId"`
-	ProjectID           string            `json:"projectId"`
-	ServiceAccountEmail string            `json:"serviceAccountEmail"`
-	ServiceAccountID    string            `json:"serviceAccountId"`
-	Success             bool              `json:"success"`
-	FailReason          string            `json:"failReason,omitempty"`
-	Timestamp           time.Time         `json:"timestamp"`
-}
 
 // BrokerAuthEvent represents an auditable event related to broker authentication.
 type BrokerAuthEvent struct {
@@ -214,6 +197,7 @@ type AgentSecretReadEvent struct {
 	Scope     string `json:"scope,omitempty"`
 	ScopeID   string `json:"scopeId,omitempty"`
 	SecretKey string `json:"secretKey"`
+	Version   int    `json:"version,omitempty"`
 	Success   bool   `json:"success"`
 	// Derived is true when this event has a partner MaterialSelectionEvent
 	// with the same CorrelationID.
@@ -223,50 +207,22 @@ type AgentSecretReadEvent struct {
 	Timestamp     time.Time `json:"timestamp"`
 }
 
-// GCSLinkFetchReason enumerates why a gs:// link fetch was allowed or denied.
-// Exactly one is recorded per request, alongside Decision.
-type GCSLinkFetchReason string
-
-const (
-	GCSLinkReasonFeatureOff         GCSLinkFetchReason = "feature_off"
-	GCSLinkReasonNotUser            GCSLinkFetchReason = "not_user"
-	GCSLinkReasonBadRequest         GCSLinkFetchReason = "bad_request"
-	GCSLinkReasonRateLimited        GCSLinkFetchReason = "rate_limited"
-	GCSLinkReasonMessageNotFound    GCSLinkFetchReason = "message_not_found"
-	GCSLinkReasonMessageNotReadable GCSLinkFetchReason = "message_not_readable"
-	GCSLinkReasonURINotInBody       GCSLinkFetchReason = "uri_not_in_body"
-	GCSLinkReasonSenderNotAgent     GCSLinkFetchReason = "sender_not_agent"
-	GCSLinkReasonNoSA               GCSLinkFetchReason = "no_sa"
-	GCSLinkReasonSANotAdmissible    GCSLinkFetchReason = "sa_not_admissible"
-	GCSLinkReasonSALookupFailed     GCSLinkFetchReason = "sa_lookup_failed"
-	GCSLinkReasonSAUseNotAuthorized GCSLinkFetchReason = "sa_use_not_authorized"
-	GCSLinkReasonNativeIdentity     GCSLinkFetchReason = "native_identity"
-	GCSLinkReasonMintFailed         GCSLinkFetchReason = "mint_failed"
-	GCSLinkReasonGCSNotFound        GCSLinkFetchReason = "gcs_not_found"
-	GCSLinkReasonGCSDenied          GCSLinkFetchReason = "gcs_denied"
-	GCSLinkReasonTooLarge           GCSLinkFetchReason = "too_large"
-	GCSLinkReasonUpstreamError      GCSLinkFetchReason = "upstream_error"
-	GCSLinkReasonOK                 GCSLinkFetchReason = "ok"
-)
-
-// GCSLinkFetchEvent is the single auditable event emitted for every
-// GET /api/v1/gcs/object request, allow or deny. Fields not resolved by the time the request was
-// denied (e.g. SAEmail before step 9) are left at their zero value.
-type GCSLinkFetchEvent struct {
-	ViewerUserID   string             `json:"viewerUserId"`
-	MessageID      string             `json:"messageId"`
-	ConversationID string             `json:"conversationId,omitempty"`
-	SenderAgentID  string             `json:"senderAgentId,omitempty"`
-	SAEmail        string             `json:"saEmail,omitempty"`
-	Bucket         string             `json:"bucket,omitempty"`
-	Object         string             `json:"object,omitempty"`
-	Decision       string             `json:"decision"` // "allow" or "deny"
-	Reason         GCSLinkFetchReason `json:"reason"`
-	Status         int                `json:"status"`
-	Bytes          int64              `json:"bytes,omitempty"`
-	Generation     int64              `json:"generation,omitempty"`
-	DurationMS     int64              `json:"durationMs"`
-	Timestamp      time.Time          `json:"timestamp"`
+// AgentSecretWriteEvent represents an auditable agent secret write (set or delete) event.
+// It covers write attempts that reached the secret backend; pre-backend refusals
+// (validation, auth, standing, policy) are not recorded.
+// Security: this event MUST NEVER contain secret values.
+type AgentSecretWriteEvent struct {
+	Operation  string    `json:"operation"` // "set" or "delete"
+	AgentID    string    `json:"agentId"`
+	ProjectID  string    `json:"projectId"`
+	Scope      string    `json:"scope"`
+	ScopeID    string    `json:"scopeId"`
+	SecretKey  string    `json:"secretKey"`
+	Version    int       `json:"version,omitempty"`
+	Created    bool      `json:"created,omitempty"`
+	Success    bool      `json:"success"`
+	FailReason string    `json:"failReason,omitempty"`
+	Timestamp  time.Time `json:"timestamp"`
 }
 
 // AuditLogger defines the interface for logging audit events.
@@ -285,19 +241,69 @@ type AuditLogger interface {
 	LogLifecycleHookExecutionEvent(ctx context.Context, event *LifecycleHookExecutionEvent) error
 	// LogAgentSecretReadEvent logs an agent secret read event.
 	LogAgentSecretReadEvent(ctx context.Context, event *AgentSecretReadEvent) error
+	// LogAgentSecretWriteEvent logs an agent secret write (set or delete) event.
+	LogAgentSecretWriteEvent(ctx context.Context, event *AgentSecretWriteEvent) error
 	// LogPendingSecretEvent logs a pending secret event.
 	LogPendingSecretEvent(ctx context.Context, event *PendingSecretEvent) error
+	// LogMessageActionEvent logs a message-action lifecycle or refusal audit event.
+	LogMessageActionEvent(ctx context.Context, event *MessageActionEvent) error
 	// RecordSAAssignment logs a service-account assignment decision or binding
 	// (svc-accnt design §7). Named to match store.SAAssignmentAuditSink, which
 	// this method exists to satisfy: pkg/lifecyclehooks emits these too and
 	// cannot import pkg/hub.
 	RecordSAAssignment(ctx context.Context, event *store.SAAssignmentEvent) error
+	// LogMaintenanceOverrideEvent logs a forced rebuild-server preflight
+	// override to the hub.audit stream (S4-S6). The audit stream is an index
+	// and may be incomplete; the maintenance run rows are authoritative.
+	LogMaintenanceOverrideEvent(ctx context.Context, event *rebuildpreflight.MaintenanceOverrideEvent) error
+	// LogMaintenanceAutoUpdateEvent logs a daily auto-update setting change or
+	// scheduled run lifecycle event to the hub.audit stream.
+	LogMaintenanceAutoUpdateEvent(ctx context.Context, event *MaintenanceAutoUpdateEvent) error
+}
+
+// ---------------------------------------------------------------------------
+// Maintenance auto-update audit events
+// ---------------------------------------------------------------------------
+
+// MaintenanceAutoUpdateEventKind defines the kind of maintenance auto-update audit event.
+type MaintenanceAutoUpdateEventKind string
+
+const (
+	// MaintenanceAutoUpdateKindSettingChanged is emitted when an admin changes
+	// the daily auto-update setting via PUT /api/v1/admin/maintenance/auto-update.
+	MaintenanceAutoUpdateKindSettingChanged MaintenanceAutoUpdateEventKind = "setting_changed"
+	// MaintenanceAutoUpdateKindRunStarted is emitted when the release-auto-update
+	// job starts an update-binary run.
+	MaintenanceAutoUpdateKindRunStarted MaintenanceAutoUpdateEventKind = "run_started"
+	// MaintenanceAutoUpdateKindRunOutcome is emitted when the release-auto-update
+	// job reconciles a terminal outcome (verified, failed, rolled_back) for a
+	// previously started run.
+	MaintenanceAutoUpdateKindRunOutcome MaintenanceAutoUpdateEventKind = "run_outcome"
+)
+
+// MaintenanceAutoUpdateEvent represents an auditable daily auto-update event.
+type MaintenanceAutoUpdateEvent struct {
+	Kind       MaintenanceAutoUpdateEventKind `json:"kind"`
+	Actor      string                         `json:"actor"`
+	ActorID    string                         `json:"actorId,omitempty"`
+	OldEnabled bool                           `json:"oldEnabled"`
+	NewEnabled bool                           `json:"newEnabled"`
+	OldHourUTC int                            `json:"oldHourUtc"`
+	NewHourUTC int                            `json:"newHourUtc"`
+	From       string                         `json:"from,omitempty"`
+	Target     string                         `json:"target,omitempty"`
+	RunID      string                         `json:"runId,omitempty"`
+	Outcome    string                         `json:"outcome,omitempty"`
+	Timestamp  time.Time                      `json:"timestamp"`
 }
 
 // Compile-time assertion that an AuditLogger is usable as the store-side sink.
 // If these drift, the lifecycle-hook surface silently loses its audit trail —
 // it would fall back to the nil-sink warning path rather than fail to build.
 var _ store.SAAssignmentAuditSink = AuditLogger(nil)
+
+// Compile-time assertion that AuditLogger satisfies rebuildpreflight.OverrideSink.
+var _ rebuildpreflight.OverrideSink = AuditLogger(nil)
 
 // ---------------------------------------------------------------------------
 // Pending secret audit events
@@ -351,14 +357,36 @@ type LogAuditLogger struct {
 	log    *slog.Logger
 
 	// brokerEnvelopes receives the converted broker family events
-	// (auth_failure, register, join, rotate, deregister). The server sets
-	// it to a SlogSink over the shared async audit writer
+	// (register, successful join, rotate, deregister), and unauthenticated
+	// broker events (auth_failure, failed join) when no dedicated
+	// brokerUnauthenticatedEnvelopes sink is configured. The server sets it
+	// to a SlogSink over the shared async audit writer
 	// (setBrokerEnvelopeSink). Without one, a converted event is dropped
 	// with the rate-limited warning.
 	brokerEnvelopes auditevent.Sink
+	// brokerUnauthenticatedEnvelopes receives unauthenticated broker
+	// envelopes (broker/auth_failure and failed broker/join) through a
+	// reserved-headroom view of the shared async audit writer
+	// (setBrokerUnauthenticatedEnvelopeSink) so unauthenticated floods
+	// cannot starve other audit records. When nil, those events fall back
+	// to brokerEnvelopes.
+	brokerUnauthenticatedEnvelopes auditevent.Sink
 	// brokerDropWarn rate-limits the operational warning for a converted
 	// event that could not be built; nil uses defaultBrokerAuditDropWarner.
 	brokerDropWarn *auditDropWarner
+
+	// scimEnvelopes receives authenticated scim family events (config_update,
+	// token_create, token_revoke, token_delete, user_*, group_sync), and
+	// scim/auth_failure when no dedicated scimUnauthenticatedEnvelopes sink is
+	// configured.
+	scimEnvelopes auditevent.Sink
+	// scimUnauthenticatedEnvelopes receives unauthenticated scim/auth_failure
+	// envelopes through a reserved-headroom view of the shared async audit
+	// writer so unauthenticated floods cannot starve other audit records.
+	scimUnauthenticatedEnvelopes auditevent.Sink
+	// scimDropWarn rate-limits operational warnings for dropped scim events;
+	// nil uses defaultSCIMAuditDropWarner.
+	scimDropWarn *auditDropWarner
 }
 
 // NewLogAuditLogger creates a new log-based audit logger.
@@ -371,6 +399,7 @@ func NewLogAuditLogger(prefix string, debug bool) *LogAuditLogger {
 		debug:          debug,
 		log:            logging.Subsystem("hub.audit"),
 		brokerDropWarn: newAuditDropWarner(),
+		scimDropWarn:   newAuditDropWarner(),
 	}
 }
 
@@ -561,6 +590,14 @@ func (l *LogAuditLogger) LogGCPTokenEvent(ctx context.Context, event *GCPTokenEv
 		slog.String("sa_id", event.ServiceAccountID),
 	}
 
+	if event.Audience != "" {
+		attrs = append(attrs, slog.String("audience", event.Audience))
+	}
+
+	if event.Member != "" {
+		attrs = append(attrs, slog.String("member", event.Member))
+	}
+
 	if event.FailReason != "" {
 		attrs = append(attrs, slog.String("fail_reason", event.FailReason))
 	}
@@ -597,6 +634,98 @@ func (l *LogAuditLogger) LogGCSLinkFetchEvent(ctx context.Context, event *GCSLin
 
 	l.logger().LogAttrs(ctx, level, "gcs link fetch audit event", attrs...)
 
+	return nil
+}
+
+// LogMaintenanceOverrideEvent logs a forced rebuild-server preflight override
+// to the hub.audit slog stream (S4-S6). The record and authoritative fields
+// are always emitted from event.Authority() (never call-site literals).
+func (l *LogAuditLogger) LogMaintenanceOverrideEvent(ctx context.Context, event *rebuildpreflight.MaintenanceOverrideEvent) error {
+	if l == nil || event == nil {
+		return nil
+	}
+	record, authoritative := event.Authority()
+	eventType := event.EventType
+	if eventType == "" {
+		eventType = rebuildpreflight.MaintenanceOverrideEventType
+	}
+	op := event.Operation
+	if op == "" {
+		op = rebuildpreflight.RebuildServerKey
+	}
+	attrs := []slog.Attr{
+		slog.String("event_type", eventType),
+		slog.String("actor_id", event.ActorID),
+		slog.String("actor_email", event.ActorEmail),
+		slog.String("timestamp", event.Timestamp.UTC().Format(time.RFC3339)),
+		slog.String("run_id", event.RunID),
+		slog.String("rerun_of", event.RerunOf),
+		slog.String("operation", op),
+		slog.String("commit", event.Commit),
+		slog.String("branch", event.Branch),
+		slog.Int("blocking", event.Blocking),
+		slog.String("record", record),
+		slog.String("authoritative", authoritative),
+	}
+	if event.CouldNotRunKind != "" {
+		attrs = append(attrs, slog.String("could_not_run_kind", event.CouldNotRunKind))
+	}
+	if event.CouldNotRunClass != "" {
+		attrs = append(attrs, slog.String("could_not_run_class", event.CouldNotRunClass))
+	}
+	l.logger().LogAttrs(ctx, slog.LevelWarn, "maintenance preflight override audit event", attrs...)
+	return nil
+}
+
+// LogMaintenanceAutoUpdateEvent logs a daily auto-update setting change or
+// scheduled run lifecycle event to the hub.audit slog stream.
+func (l *LogAuditLogger) LogMaintenanceAutoUpdateEvent(ctx context.Context, event *MaintenanceAutoUpdateEvent) error {
+	if l == nil || event == nil {
+		return nil
+	}
+	ts := event.Timestamp
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+
+	level := slog.LevelInfo
+	if event.Kind == MaintenanceAutoUpdateKindRunOutcome &&
+		(event.Outcome == AutoUpdateOutcomeFailed || event.Outcome == AutoUpdateOutcomeRolledBack) {
+		level = slog.LevelWarn
+	}
+
+	attrs := []slog.Attr{
+		slog.String("event_type", "maintenance_auto_update"),
+		slog.String("kind", string(event.Kind)),
+		slog.String("actor", event.Actor),
+		slog.String("timestamp", ts.UTC().Format(time.RFC3339)),
+	}
+	if event.ActorID != "" {
+		attrs = append(attrs, slog.String("actor_id", event.ActorID))
+	}
+	switch event.Kind {
+	case MaintenanceAutoUpdateKindSettingChanged:
+		attrs = append(attrs,
+			slog.Bool("old_enabled", event.OldEnabled),
+			slog.Bool("new_enabled", event.NewEnabled),
+			slog.Int("old_hour_utc", event.OldHourUTC),
+			slog.Int("new_hour_utc", event.NewHourUTC),
+		)
+	case MaintenanceAutoUpdateKindRunStarted, MaintenanceAutoUpdateKindRunOutcome:
+		attrs = append(attrs,
+			slog.String("run_id", event.RunID),
+			slog.String("from", event.From),
+			slog.String("target", event.Target),
+		)
+		if event.Outcome != "" {
+			attrs = append(attrs, slog.String("outcome", event.Outcome))
+		}
+	}
+	if credAttr, ok := credentialLogAttr(ctx); ok {
+		attrs = append(attrs, credAttr)
+	}
+
+	l.logger().LogAttrs(ctx, level, "maintenance auto-update audit event", attrs...)
 	return nil
 }
 
@@ -677,6 +806,9 @@ func (l *LogAuditLogger) LogAgentSecretReadEvent(ctx context.Context, event *Age
 	if event.ScopeID != "" {
 		attrs = append(attrs, slog.String("scope_id", event.ScopeID))
 	}
+	if event.Version > 0 {
+		attrs = append(attrs, slog.Int("version", event.Version))
+	}
 	if event.Derived {
 		attrs = append(attrs, slog.Bool("derived", event.Derived))
 	}
@@ -691,6 +823,49 @@ func (l *LogAuditLogger) LogAgentSecretReadEvent(ctx context.Context, event *Age
 	}
 
 	l.logger().LogAttrs(ctx, level, "agent secret read event", attrs...)
+
+	return nil
+}
+
+// LogAgentSecretWriteEvent logs an agent secret write (set or delete) event to the standard logger.
+// Security: this method never logs secret values.
+func (l *LogAuditLogger) LogAgentSecretWriteEvent(ctx context.Context, event *AgentSecretWriteEvent) error {
+	if event == nil {
+		return nil
+	}
+	level := slog.LevelInfo
+	if !event.Success {
+		level = slog.LevelWarn
+	}
+
+	attrs := []slog.Attr{
+		slog.String("event_type", "agent_secret_write"),
+		slog.String("operation", event.Operation),
+		slog.String("agent_id", event.AgentID),
+		slog.String("project_id", event.ProjectID),
+		slog.String("secret_key", event.SecretKey),
+		slog.Bool("success", event.Success),
+	}
+	if event.Scope != "" {
+		attrs = append(attrs, slog.String("scope", event.Scope))
+	}
+	if event.ScopeID != "" {
+		attrs = append(attrs, slog.String("scope_id", event.ScopeID))
+	}
+	if event.Version > 0 {
+		attrs = append(attrs, slog.Int("version", event.Version))
+	}
+	if event.Operation == "set" {
+		attrs = append(attrs, slog.Bool("created", event.Created))
+	}
+	if event.FailReason != "" {
+		attrs = append(attrs, slog.String("fail_reason", event.FailReason))
+	}
+	if credAttr, ok := credentialLogAttr(ctx); ok {
+		attrs = append(attrs, credAttr)
+	}
+
+	l.logger().LogAttrs(ctx, level, "agent secret write event", attrs...)
 
 	return nil
 }
@@ -802,17 +977,34 @@ func (l *LogAuditLogger) RecordSAAssignment(ctx context.Context, event *store.SA
 }
 
 // AuditableBrokerAuthMiddleware creates middleware that logs authentication events.
-// This wraps BrokerAuthMiddleware with audit logging.
-func AuditableBrokerAuthMiddleware(svc *BrokerAuthService, logger AuditLogger) func(http.Handler) http.Handler {
+// This wraps BrokerAuthMiddleware with audit logging. clientIP resolves the
+// request's client address (typically Server.clientIP); when nil, the peer
+// host from RemoteAddr is used.
+func AuditableBrokerAuthMiddleware(svc *BrokerAuthService, logger AuditLogger, clientIP func(*http.Request) string) func(http.Handler) http.Handler {
+	if clientIP == nil {
+		clientIP = func(r *http.Request) string { return trustedClientIP(r, nil) }
+	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Layer 4 hard-stop (ptone/scion#11037): never execute broker HMAC
+			// authentication on public-ingress requests.
+			if IsPublicIngressRequest(r.Context()) {
+				next.ServeHTTP(w, r)
+				return
+			}
+
 			// Skip if broker auth service is not configured
 			if svc == nil || !svc.config.Enabled {
 				next.ServeHTTP(w, r)
 				return
 			}
 
-			// Skip if not a broker-authenticated request
+			// Skip if not a broker-authenticated request, or if targeting SCIM 2.0
+			// (which is authenticated exclusively by UnifiedAuthMiddleware Step 0).
+			if isSCIMPath(r.URL.Path) {
+				next.ServeHTTP(w, r)
+				return
+			}
 			brokerID := r.Header.Get(HeaderBrokerID)
 			if brokerID == "" {
 				next.ServeHTTP(w, r)
@@ -822,7 +1014,7 @@ func AuditableBrokerAuthMiddleware(svc *BrokerAuthService, logger AuditLogger) f
 			// Create base event
 			event := &BrokerAuthEvent{
 				BrokerID:  brokerID,
-				IPAddress: getClientIP(r),
+				IPAddress: clientIP(r),
 				UserAgent: r.UserAgent(),
 				Timestamp: time.Now(),
 			}
@@ -880,28 +1072,6 @@ func AuditableBrokerAuthMiddleware(svc *BrokerAuthService, logger AuditLogger) f
 			serveAfterAuth(w, next, r.WithContext(ctx))
 		})
 	}
-}
-
-// getClientIP extracts the client IP address from the request.
-func getClientIP(r *http.Request) string {
-	// Check X-Forwarded-For first
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		// Take the first IP in the chain
-		for i := 0; i < len(xff); i++ {
-			if xff[i] == ',' {
-				return xff[:i]
-			}
-		}
-		return xff
-	}
-
-	// Check X-Real-IP
-	if xri := r.Header.Get("X-Real-IP"); xri != "" {
-		return xri
-	}
-
-	// Fall back to RemoteAddr
-	return r.RemoteAddr
 }
 
 // brokerAuditCredentialDetails returns the credential attribution recorded
@@ -1075,6 +1245,12 @@ func brokerSettingsChangeDetails(before, after *store.RuntimeBroker) []string {
 	if before.GCPHostSource != after.GCPHostSource {
 		kv = append(kv, "gcp_host_source.old", before.GCPHostSource, "gcp_host_source.new", after.GCPHostSource)
 	}
+	if before.AdminManaged != after.AdminManaged {
+		kv = append(kv,
+			"admin_managed.old", strconv.FormatBool(before.AdminManaged),
+			"admin_managed.new", strconv.FormatBool(after.AdminManaged),
+		)
+	}
 	return kv
 }
 
@@ -1185,26 +1361,6 @@ func LogUnlinkEvent(ctx context.Context, logger AuditLogger, brokerID, projectID
 	_ = logger.LogBrokerAuthEvent(ctx, event)
 }
 
-// LogGCPTokenGeneration logs a GCP token generation event.
-func LogGCPTokenGeneration(ctx context.Context, logger AuditLogger, eventType GCPTokenEventType, agentID, projectID, saEmail, saID string, success bool, failReason string) {
-	if logger == nil {
-		return
-	}
-
-	event := &GCPTokenEvent{
-		EventType:           eventType,
-		AgentID:             agentID,
-		ProjectID:           projectID,
-		ServiceAccountEmail: saEmail,
-		ServiceAccountID:    saID,
-		Success:             success,
-		FailReason:          failReason,
-		Timestamp:           time.Now(),
-	}
-
-	_ = logger.LogGCPTokenEvent(ctx, event)
-}
-
 // LogInviteAudit logs an invite/allow-list audit event.
 func LogInviteAudit(ctx context.Context, logger AuditLogger, eventType InviteAuditEventType, email, inviteID, actorID, actorEmail string, details map[string]string) {
 	if logger == nil {
@@ -1269,4 +1425,133 @@ func LogLifecycleHookExecutionEvent(ctx context.Context, logger AuditLogger, eve
 		return
 	}
 	_ = logger.LogLifecycleHookExecutionEvent(ctx, event)
+}
+
+// ---------------------------------------------------------------------------
+// Standalone System One evaluation audit events (ptone/scion#10138, design §4.10)
+// ---------------------------------------------------------------------------
+
+// SystemOneEvaluationEvent is the typed, content-free audit record emitted for
+// every executed standalone System One evaluation (design §§4.8, 4.10, D5).
+//
+// Security invariants:
+//   - Never carries rule text, instructions, input text/JSON, or answers.
+//   - ContentHash (in Rule.ContentHash) is the only content-derived value
+//     (seam condition 3(c)).
+//   - CallerKind and CallerID record the attributed/egress principal (seam 3(b)).
+//   - Auth provenance is server-side only and stripped from the HTTP response.
+type SystemOneEvaluationEvent struct {
+	EvalID           string                     `json:"eval_id"`
+	ProjectID        string                     `json:"project_id"`
+	Consumer         string                     `json:"consumer"`
+	CallerKind       string                     `json:"caller_kind"`
+	CallerID         string                     `json:"caller_id"`
+	CredentialKind   string                     `json:"credential_kind,omitempty"`
+	CredentialID     string                     `json:"credential_id,omitempty"`
+	InstanceName     string                     `json:"instance_name,omitempty"`
+	InstanceRevision int64                      `json:"instance_revision,omitempty"`
+	Adapter          string                     `json:"adapter,omitempty"`
+	ConfiguredModel  string                     `json:"configured_model,omitempty"`
+	ResolvedModel    string                     `json:"resolved_model,omitempty"`
+	Rule             systemone.RuleRef          `json:"rule"`
+	Input            systemone.InputFingerprint `json:"input"`
+	Class            string                     `json:"class"`
+	Reason           string                     `json:"reason,omitempty"`
+	Usage            *systemoneprovider.Usage   `json:"usage,omitempty"`
+	ElapsedMS        int64                      `json:"elapsed_ms"`
+	Auth             *systemone.AuthProvenance  `json:"auth,omitempty"`
+	RequestID        string                     `json:"request_id,omitempty"`
+	Timestamp        time.Time                  `json:"timestamp"`
+}
+
+// systemOneEvaluationAuditor is implemented by audit loggers that record
+// standalone System One evaluation events (LogAuditLogger does). It is
+// separate from AuditLogger so unrelated mock loggers need no change.
+type systemOneEvaluationAuditor interface {
+	LogSystemOneEvaluationEvent(ctx context.Context, event *SystemOneEvaluationEvent) error
+}
+
+// LogSystemOneEvaluationEvent logs a content-free standalone System One
+// evaluation audit record to the structured audit logger.
+func (l *LogAuditLogger) LogSystemOneEvaluationEvent(ctx context.Context, event *SystemOneEvaluationEvent) error {
+	if l == nil || event == nil {
+		return nil
+	}
+	ts := event.Timestamp
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+
+	level := slog.LevelInfo
+	if event.Class == string(systemone.ClassFailed) {
+		level = slog.LevelWarn
+	}
+
+	attrs := []slog.Attr{
+		slog.String("event_type", "system_one_evaluation"),
+		slog.String("audit_action", "system_one.evaluate"),
+		slog.String("eval_id", event.EvalID),
+		slog.String("project_id", event.ProjectID),
+		slog.String("consumer", event.Consumer),
+		slog.String("caller_kind", event.CallerKind),
+		slog.String("caller_id", event.CallerID),
+		slog.String("rule_content_hash", event.Rule.ContentHash),
+		slog.String("class", event.Class),
+		slog.Int64("elapsed_ms", event.ElapsedMS),
+		slog.String("timestamp", ts.UTC().Format(time.RFC3339)),
+	}
+	add := func(key, val string) {
+		if val != "" {
+			attrs = append(attrs, slog.String(key, val))
+		}
+	}
+	add("credential_kind", event.CredentialKind)
+	add("credential_id", event.CredentialID)
+	add("instance_name", event.InstanceName)
+	if event.InstanceRevision > 0 {
+		attrs = append(attrs, slog.Int64("instance_revision", event.InstanceRevision))
+	}
+	add("adapter", event.Adapter)
+	add("configured_model", event.ConfiguredModel)
+	add("resolved_model", event.ResolvedModel)
+	add("reason", event.Reason)
+	add("input_sha256", event.Input.SHA256)
+	if len(event.Input.Fields) > 0 {
+		attrs = append(attrs, slog.Int("input_field_count", len(event.Input.Fields)))
+	}
+	if event.Usage != nil {
+		attrs = append(attrs,
+			slog.Int("input_tokens", event.Usage.InputTokens),
+			slog.Int("output_tokens", event.Usage.OutputTokens),
+		)
+	}
+	if event.Auth != nil {
+		add("auth_kind", event.Auth.AuthKind)
+		if event.Auth.SecretRef != nil {
+			add("auth_secret_ref_name", event.Auth.SecretRef.Name)
+			add("auth_secret_ref_scope", event.Auth.SecretRef.Scope)
+			add("auth_secret_ref_scope_used", event.Auth.SecretRef.ScopeUsed)
+		}
+		if event.Auth.SecretVersion > 0 {
+			attrs = append(attrs, slog.Int("auth_secret_version", event.Auth.SecretVersion))
+		}
+		add("auth_service_account_email", event.Auth.ServiceAccountEmail)
+		add("auth_quota_project", event.Auth.QuotaProject)
+		add("auth_credential_type", event.Auth.CredentialType)
+	}
+	add("request_id", event.RequestID)
+
+	l.logger().LogAttrs(ctx, level, "system_one evaluation", attrs...)
+	return nil
+}
+
+// LogSystemOneEvaluationEvent emits event through logger when logger supports
+// standalone System One evaluation audit events.
+func LogSystemOneEvaluationEvent(ctx context.Context, logger AuditLogger, event *SystemOneEvaluationEvent) {
+	if logger == nil || event == nil {
+		return
+	}
+	if a, ok := logger.(systemOneEvaluationAuditor); ok {
+		_ = a.LogSystemOneEvaluationEvent(ctx, event)
+	}
 }

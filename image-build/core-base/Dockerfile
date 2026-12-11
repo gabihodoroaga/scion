@@ -44,8 +44,8 @@ ARG HELM_SHA256_ARM64=7944e3defd386c76fd92d9e6fec5c2d65a323f6fadc19bfb5e704e3eee
 # GO_VERSION is what gets installed when the base does not already meet the
 # floor. A base that ships something newer keeps it — these images serve many
 # consumers besides scion, so we do not downgrade one to suit the other.
-ARG GO_MIN_VERSION=1.26.1
-ARG GO_VERSION=1.26.1
+ARG GO_MIN_VERSION=1.26.11
+ARG GO_VERSION=1.26.11
 
 # Git is vendored from the Chainguard git image rather than compiled from
 # source. Chainguard tracks upstream closely (currently 2.55.0) and rebuilds on
@@ -65,9 +65,11 @@ ARG GO_VERSION=1.26.1
 # reproducible, and refresh that digest on a schedule — a vendored binary stops
 # receiving Chainguard's rebuild cadence the moment it is copied out.
 ARG GIT_IMAGE=chainguard/git:latest
+ARG BUN_IMAGE=oven/bun:latest
+ARG NODE_IMAGE=node:24-trixie-slim
 
 # Bun runtime source
-FROM oven/bun:latest AS bun-source
+FROM ${BUN_IMAGE} AS bun-source
 
 # Git source (vendored binary + helpers)
 FROM ${GIT_IMAGE} AS git-source
@@ -76,7 +78,7 @@ FROM ${GIT_IMAGE} AS git-source
 # See ../lib/stage-vendored-git.sh for why the libpcre2 override is a RUNPATH
 # on five binaries rather than an image-wide LD_LIBRARY_PATH. patchelf and
 # binutils are confined to this stage and never reach the final image.
-FROM node:24-trixie-slim AS git-patched
+FROM ${NODE_IMAGE} AS git-patched
 RUN apt-get update && apt-get install -y --no-install-recommends \
     patchelf \
     binutils \
@@ -88,7 +90,7 @@ COPY --from=git-source /usr/share/git-core   /staged/usr/share/git-core
 COPY --from=git-source /usr/lib/libpcre2-8.so.0 /staged/usr/local/lib/scion-git/libpcre2-8.so.0
 RUN bash /tmp/stage-vendored-git.sh /staged
 
-FROM node:24-trixie-slim
+FROM ${NODE_IMAGE}
 USER root
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -157,7 +159,13 @@ ARG HELM_SHA256_ARM64
 RUN /opt/scion-image-build/lib/install-core-toolchain.sh helm \
     "${HELM_VERSION}" "${HELM_SHA256_AMD64}" "${HELM_SHA256_ARM64}"
 
+ARG KUBECTL_VERSION
+ARG KUBECTL_SHA256_AMD64
+ARG KUBECTL_SHA256_ARM64
 RUN /opt/scion-image-build/lib/install-core-toolchain.sh kubectl
+ARG GOLANGCI_LINT_VERSION
+ARG GOLANGCI_LINT_SHA256_AMD64
+ARG GOLANGCI_LINT_SHA256_ARM64
 RUN /opt/scion-image-build/lib/install-core-toolchain.sh golangci-lint
 
 # Copy Bun from bun-source
@@ -186,9 +194,11 @@ ENV LC_ALL=C.UTF-8
 ENV EDITOR=nano
 ENV VISUAL=nano
 
-# Chrome DevTools MCP server and the playwright CLI, installed globally.
+# Chrome DevTools MCP server and the playwright CLI, installed globally, plus
+# Playwright's ffmpeg registry symlinks to system /usr/bin/ffmpeg.
 RUN --mount=type=secret,id=npmrc,target=/root/.npmrc,required=false \
-    /opt/scion-image-build/lib/install-core-toolchain.sh npm-tools
+    /opt/scion-image-build/lib/install-core-toolchain.sh npm-tools \
+    && /opt/scion-image-build/lib/install-core-toolchain.sh playwright-ffmpeg
 
 # Fail the build, not the agent, when this image does not satisfy what
 # scion-base needs from the layer beneath it. thick-prep ends with the exact

@@ -22,9 +22,9 @@ import (
 	"os"
 )
 
-// isJSONOutput returns true if the output format is set to JSON.
+// isJSONOutput returns true if the output format is set to JSON (via --format json or --json).
 func isJSONOutput() bool {
-	return outputFormat == "json"
+	return outputFormat == "json" || outputJSONFlag
 }
 
 // statusf prints an informational/progress message to stderr.
@@ -57,6 +57,20 @@ func writeJSONTo(out io.Writer, v any) error {
 	enc := json.NewEncoder(out)
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
+}
+
+// outputNDJSON writes v to out as a single compact JSON line (NDJSON)
+// without HTML escaping, and flushes out if it implements Flush() error.
+func outputNDJSON(out io.Writer, v any) error {
+	enc := json.NewEncoder(out)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return err
+	}
+	if flusher, ok := out.(interface{ Flush() error }); ok {
+		return flusher.Flush()
+	}
+	return nil
 }
 
 // jsonReportedError is returned by a command that has already written its
@@ -135,9 +149,6 @@ var interactiveOnlyCommands = map[string]string{
 	"scion broker withdraw":           "it requires interactive prompts",
 	"scion server start":              "it runs a long-running server process",
 	"scion server stop":               "it manages a server process",
-	"scion server status":             "it manages a server process",
-	"scion message":                   "it is used for internal agent messaging",
-	"scion msg":                       "it is used for internal agent messaging",
 	"scion cdw":                       "it is a shell integration command",
 	"scion hub auth login":            "it requires interactive browser authentication",
 	"scion hub auth logout":           "it manages authentication state",

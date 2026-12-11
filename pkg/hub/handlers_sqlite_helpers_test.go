@@ -30,6 +30,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -44,12 +45,15 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/eventbus"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/hubstorefakes"
 	"github.com/GoogleCloudPlatform/scion/pkg/managedagent"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/messaging"
 	"github.com/GoogleCloudPlatform/scion/pkg/plugin"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/transfer/bundle"
 	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/google/uuid"
 	"github.com/knadh/koanf/v2"
@@ -77,6 +81,10 @@ func b7TestServer(t *testing.T) (*Server, store.Store) {
 	if srv.previewService == nil {
 		srv.initBoundaryServices()
 	}
+
+	// Enable the hub.access_constraints experiment so handler tests exercise
+	// the management routes by default.
+	setExperimentOverrides(t, srv, map[string]bool{experiments.AccessConstraints: true})
 
 	return srv, s
 }
@@ -217,12 +225,25 @@ type deleteCountingEventPublisher struct {
 // releaseAgentQuotas calls and returns the counter.
 func countQuotaReleases(t *testing.T, srv *Server) func() int {
 	t.Helper()
-	cs := &quotaReleaseCountingStore{Store: srv.store}
+	var mu sync.Mutex
+	var count int
+	inner := srv.store
+	cs := &hubstorefakes.HookStore{
+		Store: inner,
+		OnGetLimitDefinitionByName: func(ctx context.Context, name string) (*store.LimitDefinition, error) {
+			if name == "max_agents_per_project" {
+				mu.Lock()
+				count++
+				mu.Unlock()
+			}
+			return inner.GetLimitDefinitionByName(ctx, name)
+		},
+	}
 	srv.quotaService = &QuotaService{store: cs, logger: slog.Default()}
 	return func() int {
-		cs.mu.Lock()
-		defer cs.mu.Unlock()
-		return cs.count
+		mu.Lock()
+		defer mu.Unlock()
+		return count
 	}
 }
 
@@ -539,6 +560,13 @@ type reincarnateTestDispatcher struct {
 	lastStartTask    string
 	lastStartResume  *bool
 
+	// reprovisionGatheredEnvHolders, moveProvisionGatheredEnvHolders and
+	// startGatheredEnvHolders record, per call, the reprovisionGatheredEnv
+	// holder in the dispatch ctx (nil when none).
+	reprovisionGatheredEnvHolders   []*reprovisionGatheredEnv
+	moveProvisionGatheredEnvHolders []*reprovisionGatheredEnv
+	startGatheredEnvHolders         []*reprovisionGatheredEnv
+
 	stopErr        error
 	reprovisionErr error
 	startErr       error
@@ -609,6 +637,17 @@ type reincarnateTestDispatcher struct {
 	moveProvisionFailsBeforeF4 bool
 	moveProvisionIDs           []string
 	recreatedDeleteIDs         []string
+	// bundleProvisionCalls records DispatchAgentProvisionForBundleMove calls
+	// separately so Part D tests can distinguish a bundle provision
+	// (WorkspaceSource="move-bundle") from a recreate provision (N1).
+	bundleProvisionCalls []bundleProvisionRecord
+
+	// Move-bundle hooks for Part D worker tests (T11).
+	moveBundlePrecheckFn     func(ctx context.Context, agent *store.Agent, limits api.MoveBundleLimits, secretFileTargets []string) (*api.MoveBundlePrecheckResponse, error)
+	moveBundleExportFn       func(ctx context.Context, agent *store.Agent, rid string, limits api.MoveBundleLimits, secretFileTargets []string) (*api.MoveBundleJobStatus, error)
+	moveBundleExportStatusFn func(ctx context.Context, agent *store.Agent, rid string) (*api.MoveBundleJobStatus, error)
+	moveBundleImportFn       func(ctx context.Context, agent *store.Agent, rid string, manifest bundle.Manifest, manifestHash string, limits api.MoveBundleLimits) (*api.MoveBundleJobStatus, error)
+	moveBundleImportStatusFn func(ctx context.Context, agent *store.Agent, rid string) (*api.MoveBundleJobStatus, error)
 
 	startBrokers []string
 	// runStore, when set, makes DispatchAgentStart mint and record a run
@@ -626,6 +665,8 @@ type reincarnateTestDispatcher struct {
 	// reprovisionConfigs snapshots the AppliedConfig of every reprovision
 	// dispatch, in call order, as the worker sent it.
 	reprovisionConfigs []store.AgentAppliedConfig
+	// reprovisionOpts records the options of every reprovision dispatch.
+	reprovisionOpts []ReprovisionOptions
 }
 
 func newReincarnateTestDispatcher() *reincarnateTestDispatcher {
@@ -880,10 +921,7 @@ func setupAgentSecretTest(t *testing.T) (*Server, store.Store, string, string, s
 		t.Fatalf("failed to create agent: %v", err)
 	}
 
-	agentToken, err := srv.agentTokenService.GenerateAgentToken(agentID, projectID, nil, nil)
-	if err != nil {
-		t.Fatalf("failed to generate agent token: %v", err)
-	}
+	agentToken := srv.generateRecordedAgentToken(t, agentID, projectID, nil, nil)
 
 	return srv, s, agentID, projectID, agentToken
 }
@@ -1066,10 +1104,7 @@ func clearCreateAgentProviderPath(t *testing.T, s store.Store, project *store.Pr
 // token with ScopeAgentStatusUpdate, the way sciontool does.
 func postAgentStatusAsAgent(t *testing.T, srv *Server, agent *store.Agent, body string) *httptest.ResponseRecorder {
 	t.Helper()
-	tokenSvc := srv.GetAgentTokenService()
-	require.NotNil(t, tokenSvc)
-	token, err := tokenSvc.GenerateAgentToken(agent.ID, agent.ProjectID, []AgentTokenScope{ScopeAgentStatusUpdate}, nil)
-	require.NoError(t, err)
+	token := srv.generateRecordedAgentToken(t, agent.ID, agent.ProjectID, []AgentTokenScope{ScopeAgentStatusUpdate}, nil)
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/agents/"+agent.ID+"/status", bytes.NewReader([]byte(body)))
 	req.Header.Set("X-Scion-Agent-Token", token)
 	req.Header.Set("Content-Type", "application/json")
@@ -1409,10 +1444,49 @@ func grantUserActionOnResource(t *testing.T, s store.Store, userID, resourceType
 	t.Helper()
 	ctx := context.Background()
 
-	// CO1: Policies no longer work. Use system-scoped role bindings instead.
-	// This grants the permission hub-wide (not per-resource); callers that need
-	// per-resource isolation should use project-scoped bindings instead.
+	// CO1: Policies no longer work. Use role bindings instead.
+	// Catalog resource types (skill, template, harness_config) are contained
+	// to the global catalog for non-admin system roles (ptone/scion#10374), so
+	// project-scoped catalog grants must use a project-scoped role binding.
+	// Upsert a single per-(user, project) role definition so repeated calls
+	// for the same user and project (e.g. ActionCreate + ActionRead) do not
+	// collide on the D4 single-membership-binding-per-project index.
 	permissionID := resourceType + "." + string(action)
+	switch resourceType {
+	case "skill", "template", "harness_config":
+		if resourceID == "" {
+			t.Fatalf("grantUserActionOnResource: catalog resourceType %q requires a non-empty project resourceID", resourceType)
+		}
+		roleName := "test-grant-proj-" + userID + "-" + resourceID
+		existing, err := s.GetRoleDefinitionByName(ctx, roleName, store.RoleScopeProject)
+		if err == nil && existing != nil {
+			for _, p := range existing.Permissions {
+				if p == permissionID {
+					return
+				}
+			}
+			existing.Permissions = append(existing.Permissions, permissionID)
+			_, err = s.UpdateRoleDefinition(ctx, existing)
+			require.NoError(t, err)
+			return
+		}
+		rd, err := s.CreateRoleDefinition(ctx, &store.RoleDefinition{
+			Name:        roleName,
+			ScopeType:   store.RoleScopeProject,
+			Permissions: []string{permissionID},
+		})
+		require.NoError(t, err)
+		_, err = s.CreateRoleBinding(ctx, &store.RoleBinding{
+			RoleDefinitionID: rd.ID,
+			PrincipalType:    store.RoleBindingPrincipalUser,
+			PrincipalID:      userID,
+			ScopeType:        store.RoleScopeProject,
+			ScopeID:          resourceID,
+			CreatedBy:        "test",
+		})
+		require.NoError(t, err)
+		return
+	}
 	roleName := "test-grant-" + userID + "-" + resourceType + "-" + resourceID + "-" + string(action)
 	rd, err := s.CreateRoleDefinition(ctx, &store.RoleDefinition{
 		Name:        roleName,
@@ -2128,18 +2202,26 @@ func noRecipientSetupProject(t *testing.T) (*Server, store.Store, string, *store
 // so a later reply can reference it via reply_to_id. Returns the message ID.
 func seedAgentMessage(t *testing.T, s store.Store, proj *store.Project, topicID string, agent *store.Agent, content string) string {
 	t.Helper()
+	var convID string
+	extRef := fmt.Sprintf("thread:%s:%s", proj.ID, topicID)
+	if strings.HasPrefix(topicID, "dm:") {
+		extRef = topicID
+	}
+	if conv, err := s.GetConversationByExternalRef(t.Context(), "native", extRef); err == nil && conv != nil {
+		convID = conv.ID
+	}
 	id := api.NewUUID()
 	if err := s.CreateMessage(t.Context(), &store.Message{
-		ID:        id,
-		ProjectID: proj.ID,
-		Sender:    "agent:" + agent.Slug,
-		SenderID:  agent.ID,
-		Recipient: "thread:" + topicID,
-		Msg:       content,
-		Type:      "chat",
-		AgentID:   agent.ID,
-		ThreadID:  topicID,
-		CreatedAt: time.Now().UTC(),
+		ID:             id,
+		ProjectID:      proj.ID,
+		Sender:         "agent:" + agent.Slug,
+		SenderID:       agent.ID,
+		Recipient:      "thread:" + topicID,
+		Msg:            content,
+		Type:           "chat",
+		AgentID:        agent.ID,
+		ConversationID: convID,
+		CreatedAt:      time.Now().UTC(),
 	}); err != nil {
 		t.Fatalf("seedAgentMessage: %v", err)
 	}
@@ -2150,17 +2232,25 @@ func seedAgentMessage(t *testing.T, s store.Store, proj *store.Project, topicID 
 // topicID, for the "reply to a human message" case.
 func seedHumanMessage(t *testing.T, s store.Store, proj *store.Project, topicID, senderID, content string) string {
 	t.Helper()
+	var convID string
+	extRef := fmt.Sprintf("thread:%s:%s", proj.ID, topicID)
+	if strings.HasPrefix(topicID, "dm:") {
+		extRef = topicID
+	}
+	if conv, err := s.GetConversationByExternalRef(t.Context(), "native", extRef); err == nil && conv != nil {
+		convID = conv.ID
+	}
 	id := api.NewUUID()
 	if err := s.CreateMessage(t.Context(), &store.Message{
-		ID:        id,
-		ProjectID: proj.ID,
-		Sender:    "user:" + senderID,
-		SenderID:  senderID,
-		Recipient: "thread:" + topicID,
-		Msg:       content,
-		Type:      "chat",
-		ThreadID:  topicID,
-		CreatedAt: time.Now().UTC(),
+		ID:             id,
+		ProjectID:      proj.ID,
+		Sender:         "user:" + senderID,
+		SenderID:       senderID,
+		Recipient:      "thread:" + topicID,
+		Msg:            content,
+		Type:           "chat",
+		ConversationID: convID,
+		CreatedAt:      time.Now().UTC(),
 	}); err != nil {
 		t.Fatalf("seedHumanMessage: %v", err)
 	}
@@ -2170,13 +2260,15 @@ func seedHumanMessage(t *testing.T, s store.Store, proj *store.Project, topicID,
 // spaceMembersStore wraps a real store to count ListAgents calls and to
 // inject failures and hooks into the members endpoint's store reads.
 type spaceMembersStore struct {
-	store.Store
-	// fault gates every override below; nil means always active.
-	fault           *storeFaultSwitch
-	listAgentsCalls int
+	hook               *hubstorefakes.HookStore
+	listAgentsCalls    int
+	getUserCalls       int
+	getUsersByIDsCalls int
+	lastProjectMembers []*store.ProjectMembership
 	// failListAgentsOnCall makes the Nth ListAgents call (1-based) fail.
 	failListAgentsOnCall int
 	failProjectMembers   bool
+	failGetUsersByIDs    bool
 	// onAgentPage, when set, runs after each successful ListAgents call with
 	// the 1-based call number and whether that page was the last one.
 	onAgentPage func(call int, last bool)
@@ -2186,10 +2278,57 @@ type spaceMembersStore struct {
 	onEffectiveGroups func()
 }
 
+func (s *spaceMembersStore) asStore() store.Store { return s.hook }
+
 // newSpaceMembersStore is the installStoreFault wrap func for
 // spaceMembersStore. Set its knobs and hooks before arming.
 func newSpaceMembersStore(inner store.Store, fault *storeFaultSwitch) *spaceMembersStore {
-	return &spaceMembersStore{Store: inner, fault: fault}
+	s := &spaceMembersStore{}
+	s.hook = &hubstorefakes.HookStore{
+		Store: inner,
+		Fault: fault,
+		OnListAgents: func(ctx context.Context, filter store.AgentFilter, opts store.ListOptions) (*store.ListResult[store.Agent], error) {
+			s.listAgentsCalls++
+			if s.failListAgentsOnCall == s.listAgentsCalls {
+				return nil, errors.New("injected list agents failure")
+			}
+			page, err := inner.ListAgents(ctx, filter, opts)
+			if err == nil && s.onAgentPage != nil {
+				s.onAgentPage(s.listAgentsCalls, page.NextCursor == "")
+			}
+			return page, err
+		},
+		OnGetEffectiveGroups: func(ctx context.Context, userID string) ([]string, error) {
+			if s.onEffectiveGroups != nil {
+				s.onEffectiveGroups()
+			}
+			return inner.GetEffectiveGroups(ctx, userID)
+		},
+		OnListProjectMembers: func(ctx context.Context, projectID string) ([]*store.ProjectMembership, error) {
+			if s.failProjectMembers {
+				return nil, errors.New("injected list project members failure")
+			}
+			members, err := inner.ListProjectMembers(ctx, projectID)
+			if err == nil {
+				s.lastProjectMembers = members
+			}
+			return members, err
+		},
+		OnGetUser: func(ctx context.Context, id string) (*store.User, error) {
+			if s.lastProjectMembers != nil {
+				s.getUserCalls++
+			}
+			return inner.GetUser(ctx, id)
+		},
+		OnGetUsersByIDs: func(ctx context.Context, ids []string) (map[string]*store.User, error) {
+			s.getUsersByIDsCalls++
+			if s.failGetUsersByIDs {
+				return nil, errors.New("injected get users by IDs failure")
+			}
+			return inner.GetUsersByIDs(ctx, ids)
+		},
+	}
+	return s
 }
 
 // createSpaceMembersAgents creates n agents in projectID owned by ownerID.
@@ -2311,6 +2450,27 @@ func newTestWebChatStoreWithMessages(t *testing.T) (WebChatStore, *sql.DB) {
 	t.Helper()
 	db := openTestMemorySQLite(t, "sqlite")
 
+	// Create the Ent conversations table so SearchChatMessages can join it.
+	if _, err := db.Exec(`
+CREATE TABLE IF NOT EXISTS conversations (
+    id TEXT PRIMARY KEY,
+    project_id TEXT,
+    kind TEXT NOT NULL DEFAULT 'group',
+    surface TEXT NOT NULL DEFAULT 'native',
+    external_ref TEXT NOT NULL DEFAULT '',
+    parent_ref TEXT NOT NULL DEFAULT '',
+    display_name TEXT NOT NULL DEFAULT '',
+    default_agent_id TEXT,
+    drift_state TEXT NOT NULL DEFAULT 'active',
+    last_activity_at DATETIME,
+    last_message_seq INTEGER NOT NULL DEFAULT 0,
+    created_at DATETIME,
+    deleted_at DATETIME
+);
+`); err != nil {
+		t.Fatalf("create conversations table: %v", err)
+	}
+
 	store := NewWebChatStore(db, "sqlite")
 	if err := store.Init(); err != nil {
 		t.Fatalf("init store: %v", err)
@@ -2330,6 +2490,7 @@ CREATE TABLE IF NOT EXISTS messages (
     type TEXT NOT NULL DEFAULT 'instruction',
     channel TEXT,
     thread_id TEXT,
+    conversation_id TEXT,
     created DATETIME NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_created ON messages (created);
@@ -2341,31 +2502,61 @@ CREATE INDEX IF NOT EXISTS idx_messages_created ON messages (created);
 	return store, db
 }
 
+// seedSearchConversation ensures a conversation (and webchat_topic for non-DM
+// keys) exists for threadID and returns its deterministic conversation UUID.
+func seedSearchConversation(t *testing.T, db *sql.DB, projectID, threadID string) string {
+	t.Helper()
+	if threadID == "" {
+		return ""
+	}
+	convID := uuid.NewSHA1(uuid.NameSpaceOID, []byte("search-test:"+threadID)).String()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if strings.HasPrefix(threadID, "dm:") {
+		_, err := db.Exec(`INSERT INTO conversations (id, project_id, kind, surface, external_ref, created_at)
+			VALUES (?, ?, 'direct', 'native', ?, ?) ON CONFLICT (id) DO NOTHING`,
+			convID, projectID, threadID, now)
+		if err != nil {
+			t.Fatalf("seed search dm conversation: %v", err)
+		}
+		return convID
+	}
+	extRef := "thread:" + projectID + ":" + threadID
+	_, err := db.Exec(`INSERT INTO conversations (id, project_id, kind, surface, external_ref, created_at)
+		VALUES (?, ?, 'group', 'native', ?, ?) ON CONFLICT (id) DO NOTHING`,
+		convID, projectID, extRef, now)
+	if err != nil {
+		t.Fatalf("seed search group conversation: %v", err)
+	}
+	_, err = db.Exec(`INSERT INTO webchat_topic (id, project_id, name, created_by, created_at, conversation_id)
+		VALUES (?, ?, ?, 'test', ?, ?) ON CONFLICT (id) DO UPDATE SET conversation_id = COALESCE(webchat_topic.conversation_id, excluded.conversation_id)`,
+		threadID, projectID, "topic-"+threadID, now, convID)
+	if err != nil {
+		t.Fatalf("seed search topic: %v", err)
+	}
+	return convID
+}
+
 // insertTestMessage is a helper to insert a message row for search testing.
 func insertTestMessage(t *testing.T, db *sql.DB, id, projectID, threadID, sender, msg string, created time.Time) {
 	t.Helper()
-	const query = `INSERT INTO messages (id, project_id, thread_id, sender, msg, channel, created) VALUES (?, ?, ?, ?, ?, 'web', ?)`
-	_, err := db.Exec(query, id, projectID, threadID, sender, msg, created.UTC())
+	convID := seedSearchConversation(t, db, projectID, threadID)
+	const query = `INSERT INTO messages (id, project_id, conversation_id, sender, msg, channel, created) VALUES (?, ?, ?, ?, ?, 'web', ?)`
+	_, err := db.Exec(query, id, projectID, nullableString(convID), sender, msg, created.UTC())
 	if err != nil {
 		t.Fatalf("insert test message: %v", err)
 	}
 }
 
-// enableWriteDenySwitch configures OperationalSettings on the server with the
-// consolidated ConversationEnvelopeSwitch ON. After this call, handlers that
-// check s.writeDenyEnabled() will deny writes when conversation resolution fails.
+// enableWriteDenySwitch attaches an empty OperationalSettings to srv.
+// The conversation envelope switch has been removed (always active).
 func enableWriteDenySwitch(t *testing.T, srv *Server) {
 	t.Helper()
 	fakeStore := newFakeHubSettingStore()
 	ops := NewOperationalSettings(fakeStore, emptyKoanf(), emptyKoanf())
-	fakeStore.seed("messaging", json.RawMessage(`{"conversation_envelope_switch":true}`))
 	if _, err := ops.Refresh(context.Background()); err != nil {
 		t.Fatalf("ops.Refresh failed: %v", err)
 	}
 	srv.SetOperationalSettings(ops)
-	if !srv.GetOperationalSettings().ConversationEnvelopeSwitch() {
-		t.Fatalf("enableWriteDenySwitch: ConversationEnvelopeSwitch() is still false after setup")
-	}
 }
 
 // readStateAtPublishSpy wraps noopEventPublisher and, on PublishUserMessage,
@@ -2381,13 +2572,18 @@ func enableWriteDenySwitch(t *testing.T, srv *Server) {
 // rather than narrowing it.
 type readStateAtPublishSpy struct {
 	noopEventPublisher
-	wcs WebChatStore
+	wcs         WebChatStore
+	resolveConv func(ctx context.Context, conversationID string) (string, string)
 
 	called                 bool
 	messageID              string
 	readStateAtPublish     *WebChatReadState
 	lastMessageIDAtPublish string
 	hasUnreadAtPublish     bool
+}
+
+func (p *readStateAtPublishSpy) SetConversationResolver(fn func(ctx context.Context, conversationID string) (string, string)) {
+	p.resolveConv = fn
 }
 
 // unreachableTestSetup creates a project and a topic whose default agent has
@@ -2404,10 +2600,7 @@ func unreachableTestSetup(t *testing.T, phase string, deleted bool, disp AgentDi
 		t.Fatal(err)
 	}
 	if deleted {
-		a.DeletedAt = time.Now()
-		if err := s.UpdateAgent(ctx, a); err != nil {
-			t.Fatal(err)
-		}
+		markAgentSoftDeletedAt(t, ctx, s, a.ID, time.Now())
 	}
 	topicID := tid("unreachable-topic-" + phase)
 	if err := wcs.CreateTopic(ctx, WebChatTopic{ID: topicID, ProjectID: proj.ID, Name: "unreachable-" + phase,
@@ -2438,24 +2631,34 @@ func unreachableSend(t *testing.T, srv *Server, s store.Store, topicID, content 
 	return rec.Code, resp, m
 }
 
-// transientAgentLookupStore wraps a store and injects a non-ErrNotFound error
+// newTransientAgentLookupStore wraps a store and injects a non-ErrNotFound error
 // from GetAgentBySlug for a specific slug, to exercise the nit-1 fix: a
 // transient store error resolving a topic's default agent must not be
 // classified the same as "deleted".
-type transientAgentLookupStore struct {
-	store.Store
-	failSlug string
-	err      error
+func newTransientAgentLookupStore(inner store.Store, failSlug string, err error) *hubstorefakes.HookStore {
+	return &hubstorefakes.HookStore{
+		Store: inner,
+		OnGetAgentBySlug: func(ctx context.Context, projectID, slug string) (*store.Agent, error) {
+			if slug == failSlug {
+				return nil, err
+			}
+			return inner.GetAgentBySlug(ctx, projectID, slug)
+		},
+	}
 }
 
-// errListAgentsStore wraps a store and forces ListAgents to fail, which is
+// newErrListAgentsStore wraps a store and forces ListAgents to fail, which is
 // the seam resolveRoutingAgents (via listAllProjectAgents) uses to list
 // project agents for mention resolution. Injecting a failure there is the
 // cleanest way to force resolveRoutingAgents to return a non-nil error
 // without adding a hacky new seam to production code.
-type errListAgentsStore struct {
-	store.Store
-	err error
+func newErrListAgentsStore(inner store.Store, err error) *hubstorefakes.HookStore {
+	return &hubstorefakes.HookStore{
+		Store: inner,
+		OnListAgents: func(_ context.Context, _ store.AgentFilter, _ store.ListOptions) (*store.ListResult[store.Agent], error) {
+			return nil, err
+		},
+	}
 }
 
 func userIdentityFor(u *store.User) UserIdentity {
@@ -2986,6 +3189,29 @@ type mockGCPServiceAccountAdmin struct {
 
 	// Track IAM mutations for assertions.
 	iamPolicies []mockIAMPolicyCall // SA-level SetIAMPolicy calls
+
+	// addMembersCalls records each AddRoleMembers call; addMembersErr,
+	// when set, returns the error of a call (nil succeeds).
+	addMembersCalls []mockAddRoleMembersCall
+	addMembersErr   func(call int, members []string) error
+
+	// roleMembers holds unconditional role members keyed by
+	// strings.ToLower(saEmail)+"\x00"+role; roleMembersCalls records each
+	// RoleMembers call, and roleMembersErr injects read errors.
+	roleMembers      map[string][]string
+	roleMembersCalls []mockRoleMembersCall
+	roleMembersErr   func(call int, saEmail, role string) error
+}
+
+type mockAddRoleMembersCall struct {
+	SAEmail string
+	Role    string
+	Members []string
+}
+
+type mockRoleMembersCall struct {
+	SAEmail string
+	Role    string
 }
 
 func testServerWithMinting(t *testing.T) (*Server, store.Store, *mockGCPServiceAccountAdmin) {
@@ -3109,11 +3335,19 @@ func mustJSON(t *testing.T, v interface{}) []byte {
 	return data
 }
 
-// failingParticipantStore wraps a real store.Store and makes both
+// newFailingParticipantStore wraps a real store.Store and makes both
 // AddParticipant and EnsureParticipant always fail, to exercise AC-12: a
 // participant-row insert failure must never fail or alter the send response.
-type failingParticipantStore struct {
-	store.Store
+func newFailingParticipantStore(inner store.Store) *hubstorefakes.HookStore {
+	return &hubstorefakes.HookStore{
+		Store: inner,
+		OnAddParticipant: func(_ context.Context, _ *store.ConversationParticipant) error {
+			return errors.New("injected AddParticipant failure")
+		},
+		OnEnsureParticipant: func(_ context.Context, _ *store.ConversationParticipant) error {
+			return errors.New("injected EnsureParticipant failure")
+		},
+	}
 }
 
 // getHealthSummaryBrokers fetches the health summary and returns both the
@@ -3152,11 +3386,16 @@ func createSummaryBroker(t *testing.T, s store.Store, b *store.RuntimeBroker) {
 	require.NoError(t, s.CreateRuntimeBroker(context.Background(), b))
 }
 
-// pingFailStore wraps a real store but reports the database as unreachable,
+// newPingFailStore wraps a real store but reports the database as unreachable,
 // so GetHealthInfo's critical database check fails while everything else
 // (stats queries, summary aggregation) still works.
-type pingFailStore struct {
-	store.Store
+func newPingFailStore(inner store.Store) *hubstorefakes.HookStore {
+	return &hubstorefakes.HookStore{
+		Store: inner,
+		OnPing: func(_ context.Context) error {
+			return errors.New("database is down")
+		},
+	}
 }
 
 type mockIntegrationManager struct {
@@ -3168,6 +3407,7 @@ type mockIntegrationManager struct {
 	configureErr       error
 	replaceConfigErr   error
 	reconnectErr       error
+	updateResult       plugin.UpdateResult
 	updateErr          error
 	installErr         error
 	configureCalls     []string
@@ -3469,9 +3709,6 @@ func testOIDCServerWithRoutes(t *testing.T) *Server {
 	t.Helper()
 	s, err := newTestStore(t, ":memory:")
 	if err != nil {
-		if strings.Contains(err.Error(), "sqlite driver not registered") {
-			t.Skip("Skipping test because sqlite driver is not registered (build with -tags sqlite to enable)")
-		}
 		t.Fatalf("failed to create test store: %v", err)
 	}
 
@@ -3494,10 +3731,36 @@ func testOIDCServerWithRoutes(t *testing.T) *Server {
 // Shared by the raw conversation_id and conversation_ref with-thread cases
 // below (they differ only in which fields of OutboundMessageRequest are
 // set), so the two paths can't drift apart in how the request is built.
-func postOutboundRequest(t *testing.T, srv *Server, projectID, agentID string, r OutboundMessageRequest) *httptest.ResponseRecorder {
+// marshalTestOutboundRequest marshals r for HTTP outbound-message tests,
+// preserving any test-populated Channel or ThreadID on the wire even though
+// production OutboundMessageRequest marks both json:"-" (P5d R1).
+// legacyOutboundWireRequest mirrors OutboundMessageRequest plus the removed
+// legacy wire fields (channel, thread_id) so tests can still post legacy JSON
+// payloads and verify ErrCodeLegacyMessageField rejection.
+type legacyOutboundWireRequest struct {
+	Recipient       string                        `json:"recipient,omitempty"`
+	RecipientID     string                        `json:"recipient_id,omitempty"`
+	Msg             string                        `json:"msg"`
+	Type            string                        `json:"type,omitempty"`
+	Urgent          bool                          `json:"urgent,omitempty"`
+	Broadcasted     bool                          `json:"broadcasted,omitempty"`
+	Channel         string                        `json:"channel,omitempty"`
+	ThreadID        string                        `json:"thread_id,omitempty"`
+	ConversationID  string                        `json:"conversation_id,omitempty"`
+	ConversationRef string                        `json:"conversation_ref,omitempty"`
+	Metadata        map[string]string             `json:"metadata,omitempty"`
+	Attachments     []string                      `json:"attachments,omitempty"`
+	Decisions       []messages.DecisionInput      `json:"decisions,omitempty"`
+	SecretRequests  []messages.SecretRequestInput `json:"secret_requests,omitempty"`
+	CommandRequest  *messages.CommandRequestInput `json:"command_request,omitempty"`
+}
+
+func marshalTestOutboundRequest(r OutboundMessageRequest) ([]byte, error) {
+	return json.Marshal(r)
+}
+
+func postOutboundRawJSON(t *testing.T, srv *Server, projectID, agentID string, body []byte) *httptest.ResponseRecorder {
 	t.Helper()
-	body, err := json.Marshal(r)
-	require.NoError(t, err)
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/agents/"+agentID+"/outbound-message", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req = req.WithContext(contextWithIdentity(req.Context(), &agentIdentityWrapper{&AgentTokenClaims{
@@ -3508,6 +3771,20 @@ func postOutboundRequest(t *testing.T, srv *Server, projectID, agentID string, r
 	rr := httptest.NewRecorder()
 	srv.handleAgentOutboundMessage(rr, req, agentID)
 	return rr
+}
+
+func postLegacyOutboundRequest(t *testing.T, srv *Server, projectID, agentID string, r legacyOutboundWireRequest) *httptest.ResponseRecorder {
+	t.Helper()
+	body, err := json.Marshal(r)
+	require.NoError(t, err)
+	return postOutboundRawJSON(t, srv, projectID, agentID, body)
+}
+
+func postOutboundRequest(t *testing.T, srv *Server, projectID, agentID string, r OutboundMessageRequest) *httptest.ResponseRecorder {
+	t.Helper()
+	body, err := marshalTestOutboundRequest(r)
+	require.NoError(t, err)
+	return postOutboundRawJSON(t, srv, projectID, agentID, body)
 }
 
 // setupWebChannelBroker registers a "web" channel on srv so requests carrying
@@ -3922,7 +4199,6 @@ func assertOnlyControlMessage(t *testing.T, srv *Server, s store.Store, project 
 	rr := postOutboundRequest(t, srv, project.ID, agent.ID, OutboundMessageRequest{
 		Recipient: "user:" + user.Email,
 		Msg:       control,
-		Channel:   "web",
 	})
 	require.Equal(t, http.StatusOK, rr.Code, "control send: %s", rr.Body.String())
 	waitForSenderMessage(t, s, agent.ID, control)
@@ -4240,26 +4516,16 @@ func seedHubMemberNoProjects(t *testing.T, s store.Store, name string) *store.Us
 	return user
 }
 
-// enableReadSwitch configures OperationalSettings on the server with the
-// ConversationReadSwitch flag ON. After this call, handlers that check
-// s.GetOperationalSettings().ConversationReadSwitch() will enter the
-// Phase 8 conversation-resolution branch.
+// enableReadSwitch attaches an empty OperationalSettings to srv.
+// The conversation envelope switch has been removed (always active).
 func enableReadSwitch(t *testing.T, srv *Server) {
 	t.Helper()
 	fakeStore := newFakeHubSettingStore()
 	ops := NewOperationalSettings(fakeStore, emptyKoanf(), emptyKoanf())
-	fakeStore.seed("messaging", json.RawMessage(`{"conversation_envelope_switch":true}`))
 	if _, err := ops.Refresh(context.Background()); err != nil {
 		t.Fatalf("ops.Refresh failed: %v", err)
 	}
 	srv.SetOperationalSettings(ops)
-	// Canary: verify the switch is actually on. Without this, a silent
-	// failure in enableReadSwitch makes every delta==0 assertion pass
-	// trivially — the handler never enters the read-switch block at all.
-	if !srv.GetOperationalSettings().ConversationEnvelopeSwitch() {
-		t.Fatalf("enableReadSwitch: ConversationEnvelopeSwitch() is still false after setup — " +
-			"every FlagOn test in this file is vacuous without this guard")
-	}
 }
 
 // seedConversation creates a conversation in the store with the given
@@ -4494,10 +4760,26 @@ func brokerAuthSetup(t *testing.T) *brokerAuthFixture {
 // getBrokerProjects' handling of a provider record whose project lookup
 // fails, without needing a real deleted-row or connection-failure fixture.
 type getProjectErrStore struct {
-	store.Store
-	fault     *storeFaultSwitch // nil: always active
+	hook      *hubstorefakes.HookStore
 	projectID string
 	err       error
+}
+
+func (g *getProjectErrStore) asStore() store.Store { return g.hook }
+
+func newGetProjectErrStore(inner store.Store, fault *storeFaultSwitch, projectID string, err error) *getProjectErrStore {
+	g := &getProjectErrStore{projectID: projectID, err: err}
+	g.hook = &hubstorefakes.HookStore{
+		Store: inner,
+		Fault: fault,
+		OnGetProject: func(ctx context.Context, id string) (*store.Project, error) {
+			if id == g.projectID {
+				return nil, g.err
+			}
+			return inner.GetProject(ctx, id)
+		},
+	}
+	return g
 }
 
 // countingBrokerLoadStore wraps a store.Store and counts calls to
@@ -4510,10 +4792,42 @@ type getProjectErrStore struct {
 // updateRuntimeBrokerCalls counts broker row writes, so a test can prove the
 // heartbeat handler writes the row only when the refreshed state changed.
 type countingBrokerLoadStore struct {
-	store.Store
+	hook                     *hubstorefakes.HookStore
 	getRuntimeBrokerCalls    int
 	getRuntimeBrokerErr      error
 	updateRuntimeBrokerCalls int
+}
+
+func (s *countingBrokerLoadStore) asStore() store.Store { return s.hook }
+
+func newCountingBrokerLoadStore(inner store.Store, getErr error) *countingBrokerLoadStore {
+	s := &countingBrokerLoadStore{getRuntimeBrokerErr: getErr}
+	s.hook = &hubstorefakes.HookStore{
+		Store: inner,
+		OnUpdateRuntimeBroker: func(ctx context.Context, broker *store.RuntimeBroker) error {
+			s.updateRuntimeBrokerCalls++
+			return inner.UpdateRuntimeBroker(ctx, broker)
+		},
+		OnRefreshRuntimeBrokerState: func(ctx context.Context, id string, refresh func(*store.RuntimeBroker) bool) error {
+			wrote := false
+			err := inner.RefreshRuntimeBrokerState(ctx, id, func(b *store.RuntimeBroker) bool {
+				wrote = refresh(b)
+				return wrote
+			})
+			if err == nil && wrote {
+				s.updateRuntimeBrokerCalls++
+			}
+			return err
+		},
+		OnGetRuntimeBroker: func(ctx context.Context, id string) (*store.RuntimeBroker, error) {
+			s.getRuntimeBrokerCalls++
+			if s.getRuntimeBrokerErr != nil {
+				return nil, s.getRuntimeBrokerErr
+			}
+			return inner.GetRuntimeBroker(ctx, id)
+		},
+	}
+	return s
 }
 
 func setupScheduledEventTest(t *testing.T) (*Server, store.Store, string) {
@@ -4523,7 +4837,8 @@ func setupScheduledEventTest(t *testing.T) (*Server, store.Store, string) {
 
 	// Initialize the scheduler (normally done by Server.Start)
 	srv.scheduler = NewScheduler(s, slog.Default())
-	srv.scheduler.RegisterEventHandler("message", srv.messageEventHandler())
+	srv.scheduler.srv = srv
+	srv.RegisterAction(&messageAction{srv: srv})
 
 	project := &store.Project{
 		ID:   tid("project-sched-test"),
@@ -4532,6 +4847,7 @@ func setupScheduledEventTest(t *testing.T) (*Server, store.Store, string) {
 	}
 	require.NoError(t, s.CreateProject(ctx, project))
 	seedScheduleAuthorAgent(t, s, project.ID)
+	seedScheduleTargetAgents(t, s, project.ID)
 
 	return srv, s, project.ID
 }
@@ -4574,7 +4890,8 @@ func initScheduleTest(t *testing.T, srv *Server, s store.Store) (*Server, store.
 	ctx := context.Background()
 
 	srv.scheduler = NewScheduler(s, slog.Default())
-	srv.scheduler.RegisterEventHandler("message", srv.messageEventHandler())
+	srv.scheduler.srv = srv
+	srv.RegisterAction(&messageAction{srv: srv})
 
 	project := &store.Project{
 		ID:   tid("project-sched-recurring"),
@@ -4583,6 +4900,7 @@ func initScheduleTest(t *testing.T, srv *Server, s store.Store) (*Server, store.
 	}
 	require.NoError(t, s.CreateProject(ctx, project))
 	seedScheduleAuthorAgent(t, s, project.ID)
+	seedScheduleTargetAgents(t, s, project.ID)
 
 	return srv, s, project.ID
 }
@@ -4667,7 +4985,6 @@ func setupProjectSecretTest(t *testing.T) (*Server, string) {
 func setupBrokerSecretTest(t *testing.T) (*Server, string) {
 	t.Helper()
 	srv, s := testServer(t)
-	grantDevUserRuntimeBrokerAccess(t, s)
 	srv.SetSecretBackend(secret.NewLocalBackend(s, "test-hub-id", "test-secret"))
 	ctx := context.Background()
 
@@ -4775,8 +5092,15 @@ func unwrapTestFixtureClamp(s store.Store) store.Store {
 	return s
 }
 
-// kindErrStore fails every user lookup with a store error.
-type kindErrStore struct{ store.Store }
+// newKindErrStore fails every user lookup with a store error.
+func newKindErrStore(inner store.Store) *hubstorefakes.HookStore {
+	return &hubstorefakes.HookStore{
+		Store: inner,
+		OnGetUser: func(_ context.Context, _ string) (*store.User, error) {
+			return nil, errors.New("store unavailable")
+		},
+	}
+}
 
 // enableTestIdentitiesForTest turns the feature on for a server built by a
 // shared helper (the effect of --test-mode=member).
@@ -4958,9 +5282,6 @@ func testServerNoDevAuth(t *testing.T) (*Server, store.Store) {
 	t.Helper()
 	s, err := newTestStore(t, ":memory:")
 	if err != nil {
-		if strings.Contains(err.Error(), "sqlite driver not registered") {
-			t.Skip("Skipping test because sqlite driver is not registered (build with -tags sqlite to enable)")
-		}
 		t.Fatalf("failed to create test store: %v", err)
 	}
 	_ = s.DeleteHubSetting(context.Background(), "migration_delegation_edge_backfill_v1")
@@ -5227,9 +5548,11 @@ func (d *reincarnateTestDispatcher) DispatchAgentCreate(context.Context, *store.
 func (d *reincarnateTestDispatcher) DispatchAgentProvision(context.Context, *store.Agent) error {
 	return nil
 }
-func (d *reincarnateTestDispatcher) DispatchAgentReprovision(_ context.Context, agent *store.Agent) error {
+func (d *reincarnateTestDispatcher) DispatchAgentReprovision(ctx context.Context, agent *store.Agent, opts ReprovisionOptions) error {
 	d.mu.Lock()
 	d.reprovisionCalls++
+	d.reprovisionGatheredEnvHolders = append(d.reprovisionGatheredEnvHolders, reprovisionGatheredEnvFrom(ctx))
+	d.reprovisionOpts = append(d.reprovisionOpts, opts)
 	if agent.AppliedConfig != nil {
 		d.reprovisionConfigs = append(d.reprovisionConfigs, *agent.AppliedConfig)
 	}
@@ -5248,9 +5571,10 @@ func (d *reincarnateTestDispatcher) DispatchAgentReprovision(_ context.Context, 
 	}
 	return err
 }
-func (d *reincarnateTestDispatcher) DispatchAgentProvisionForMove(_ context.Context, agent *store.Agent, expect, moveID string) error {
+func (d *reincarnateTestDispatcher) DispatchAgentProvisionForMove(ctx context.Context, agent *store.Agent, expect, moveID string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.moveProvisionGatheredEnvHolders = append(d.moveProvisionGatheredEnvHolders, reprovisionGatheredEnvFrom(ctx))
 	d.moveProvisionCalls = append(d.moveProvisionCalls, agent.RuntimeBrokerID+"|"+expect)
 	d.moveProvisionIDs = append(d.moveProvisionIDs, moveID)
 	if d.moveProvisionErr != nil && (!errors.Is(d.moveProvisionErr, errProvisionSent) || d.moveProvisionFailsBeforeF4) {
@@ -5304,6 +5628,74 @@ func (d *reincarnateTestDispatcher) DispatchAgentDeleteRecreated(_ context.Conte
 	}
 	return nil
 }
+
+type bundleProvisionRecord struct {
+	BrokerID        string
+	WorkspaceSource string
+	ReincarnationID string
+}
+
+func (d *reincarnateTestDispatcher) DispatchAgentProvisionForBundleMove(ctx context.Context, agent *store.Agent, moveID string) error {
+	d.mu.Lock()
+	d.bundleProvisionCalls = append(d.bundleProvisionCalls, bundleProvisionRecord{
+		BrokerID:        agent.RuntimeBrokerID,
+		WorkspaceSource: api.WorkspaceSourceMoveBundle,
+		ReincarnationID: moveID,
+	})
+	d.mu.Unlock()
+	return d.DispatchAgentProvisionForMove(ctx, agent, "fresh-agent-dir", moveID)
+}
+
+func (d *reincarnateTestDispatcher) DispatchMoveBundlePrecheck(ctx context.Context, agent *store.Agent, limits api.MoveBundleLimits, secretFileTargets []string) (*api.MoveBundlePrecheckResponse, error) {
+	d.mu.Lock()
+	fn := d.moveBundlePrecheckFn
+	d.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, agent, limits, secretFileTargets)
+	}
+	return &api.MoveBundlePrecheckResponse{Durable: true}, nil
+}
+
+func (d *reincarnateTestDispatcher) DispatchMoveBundleExport(ctx context.Context, agent *store.Agent, rid string, limits api.MoveBundleLimits, secretFileTargets []string) (*api.MoveBundleJobStatus, error) {
+	d.mu.Lock()
+	fn := d.moveBundleExportFn
+	d.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, agent, rid, limits, secretFileTargets)
+	}
+	return &api.MoveBundleJobStatus{ReincarnationID: rid, Kind: api.MoveBundleJobKindExport, State: api.MoveBundleJobStateRunning}, nil
+}
+
+func (d *reincarnateTestDispatcher) DispatchMoveBundleExportStatus(ctx context.Context, agent *store.Agent, rid string) (*api.MoveBundleJobStatus, error) {
+	d.mu.Lock()
+	fn := d.moveBundleExportStatusFn
+	d.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, agent, rid)
+	}
+	return &api.MoveBundleJobStatus{ReincarnationID: rid, Kind: api.MoveBundleJobKindExport, State: api.MoveBundleJobStateSucceeded}, nil
+}
+
+func (d *reincarnateTestDispatcher) DispatchMoveBundleImport(ctx context.Context, agent *store.Agent, rid string, manifest bundle.Manifest, manifestHash string, limits api.MoveBundleLimits) (*api.MoveBundleJobStatus, error) {
+	d.mu.Lock()
+	fn := d.moveBundleImportFn
+	d.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, agent, rid, manifest, manifestHash, limits)
+	}
+	return &api.MoveBundleJobStatus{ReincarnationID: rid, Kind: api.MoveBundleJobKindImport, State: api.MoveBundleJobStateRunning}, nil
+}
+
+func (d *reincarnateTestDispatcher) DispatchMoveBundleImportStatus(ctx context.Context, agent *store.Agent, rid string) (*api.MoveBundleJobStatus, error) {
+	d.mu.Lock()
+	fn := d.moveBundleImportStatusFn
+	d.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, agent, rid)
+	}
+	return &api.MoveBundleJobStatus{ReincarnationID: rid, Kind: api.MoveBundleJobKindImport, State: api.MoveBundleJobStateSucceeded}, nil
+}
+
 func (d *reincarnateTestDispatcher) recreatedDeletes() []string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -5331,6 +5723,7 @@ func (d *reincarnateTestDispatcher) DispatchAgentStart(ctx context.Context, agen
 	}
 	d.startBrokers = append(d.startBrokers, agent.RuntimeBrokerID)
 	d.startCalls++
+	d.startGatheredEnvHolders = append(d.startGatheredEnvHolders, reprovisionGatheredEnvFrom(ctx))
 	d.lastStartTask = task
 	d.lastStartResume = &resume
 	err := d.startErr
@@ -5396,6 +5789,7 @@ func (d *reincarnateTestDispatcher) resetReprovisions(reprovisionErr error) {
 	defer d.mu.Unlock()
 	d.reprovisionCalls = 0
 	d.reprovisionConfigs = nil
+	d.reprovisionOpts = nil
 	d.reprovisionErr = reprovisionErr
 }
 
@@ -5434,7 +5828,7 @@ func (d *createAgentDispatcher) DispatchAgentProvision(_ context.Context, agent 
 	return nil
 }
 
-func (d *createAgentDispatcher) DispatchAgentReprovision(_ context.Context, agent *store.Agent) error {
+func (d *createAgentDispatcher) DispatchAgentReprovision(_ context.Context, agent *store.Agent, _ ReprovisionOptions) error {
 	agent.Phase = string(state.PhaseCreated)
 	return nil
 }
@@ -5602,6 +5996,13 @@ func (f *brokerAssocFixture) link(t *testing.T, broker *store.RuntimeBroker) {
 
 func (f def135Fixture) sendBrokerInbound(t *testing.T, msg *messages.StructuredMessage, surface, externalRef, parentRef string) *httptest.ResponseRecorder {
 	t.Helper()
+	if surface == "" {
+		if msg != nil && msg.Channel != "" && msg.Channel != "web" && msg.Channel != "native" {
+			surface = msg.Channel
+		} else {
+			surface = "slack"
+		}
+	}
 	payload := inboundMessageRequest{
 		Topic:       f.topic,
 		Message:     msg,
@@ -5614,21 +6015,66 @@ func (f def135Fixture) sendBrokerInbound(t *testing.T, msg *messages.StructuredM
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/broker/inbound", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req = req.WithContext(contextWithBrokerIdentity(req.Context(), NewBrokerIdentity("test-broker")))
+	req = req.WithContext(contextWithBrokerIdentity(req.Context(), testPluginBrokerIdentity(t, f.srv, surface)))
 
 	rec := httptest.NewRecorder()
 	f.srv.mux.ServeHTTP(rec, req)
 	return rec
 }
 
+// testPluginBrokerIdentity ensures a plugin-labelled RuntimeBroker row exists
+// in srv.store for surface (with Labels[pluginBrokerLabel] = surface) and
+// returns its BrokerIdentity. Used by broker-inbound tests under P5d C1(b).
+func testPluginBrokerIdentity(t testing.TB, srv *Server, surface string) BrokerIdentity {
+	t.Helper()
+	if surface == "" || surface == "web" || surface == "native" {
+		surface = "slack"
+	}
+	brokerID := tid("test-plugin-broker-" + surface)
+	if srv != nil && srv.store != nil {
+		ctx := context.Background()
+		if _, err := srv.store.GetRuntimeBroker(ctx, brokerID); errors.Is(err, store.ErrNotFound) {
+			err = srv.store.CreateRuntimeBroker(ctx, &store.RuntimeBroker{
+				ID:      brokerID,
+				Name:    "test-plugin-" + surface,
+				Slug:    "test-plugin-" + surface,
+				Status:  store.BrokerStatusOnline,
+				Labels:  map[string]string{pluginBrokerLabel: surface},
+				Created: time.Now(),
+				Updated: time.Now(),
+			})
+			if err != nil && !errors.Is(err, store.ErrAlreadyExists) {
+				require.NoError(t, err)
+			}
+		}
+	}
+	return NewBrokerIdentity(brokerID)
+}
+
+func testPluginBrokerIdentityForJSON(t testing.TB, srv *Server, raw []byte) BrokerIdentity {
+	t.Helper()
+	var surf struct {
+		Surface string `json:"surface"`
+	}
+	_ = json.Unmarshal(raw, &surf)
+	return testPluginBrokerIdentity(t, srv, surf.Surface)
+}
+
 func (e routedTestEnv) doRoutedRequest(t *testing.T, req routedInboundRequest) *httptest.ResponseRecorder {
 	t.Helper()
+	if req.Surface == "" {
+		if req.Message != nil && req.Message.Channel != "" && req.Message.Channel != "web" && req.Message.Channel != "native" {
+			req.Surface = req.Message.Channel
+		} else {
+			req.Surface = "slack"
+		}
+	}
 	body, err := json.Marshal(req)
 	require.NoError(t, err)
 
 	httpReq := httptest.NewRequest(http.MethodPost, "/api/v1/broker/inbound/routed", bytes.NewReader(body))
 	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq = httpReq.WithContext(contextWithBrokerIdentity(httpReq.Context(), NewBrokerIdentity("test-broker")))
+	httpReq = httpReq.WithContext(contextWithBrokerIdentity(httpReq.Context(), testPluginBrokerIdentity(t, e.srv, req.Surface)))
 
 	rec := httptest.NewRecorder()
 	e.srv.mux.ServeHTTP(rec, httpReq)
@@ -5680,7 +6126,7 @@ func (f *unreadFixture) dmWith(userID, peerKind, peer string) (key, msgID string
 	m := &store.Message{
 		ID: api.NewUUID(), ProjectID: f.proj.ID, Sender: peerKind + ":peer", SenderID: peer,
 		Recipient: "user:me", RecipientID: userID, Msg: "hello",
-		Type: messages.TypeInstruction, Channel: "web", ThreadID: key, ConversationID: convID,
+		Type: messages.TypeInstruction, Channel: "web", ConversationID: convID,
 		CreatedAt: time.Now().UTC().Add(time.Duration(f.seq) * time.Second),
 	}
 	require.NoError(f.t, f.s.CreateMessage(ctx, m))
@@ -5703,49 +6149,24 @@ func sortedTo(to []string) []string {
 	return c
 }
 
-func (s *spaceMembersStore) ListAgents(ctx context.Context, filter store.AgentFilter, opts store.ListOptions) (*store.ListResult[store.Agent], error) {
-	if !s.fault.Active() {
-		return s.Store.ListAgents(ctx, filter, opts)
-	}
-	s.listAgentsCalls++
-	if s.failListAgentsOnCall == s.listAgentsCalls {
-		return nil, errors.New("injected list agents failure")
-	}
-	page, err := s.Store.ListAgents(ctx, filter, opts)
-	if err == nil && s.onAgentPage != nil {
-		s.onAgentPage(s.listAgentsCalls, page.NextCursor == "")
-	}
-	return page, err
-}
-
-func (s *spaceMembersStore) GetEffectiveGroups(ctx context.Context, userID string) ([]string, error) {
-	if s.onEffectiveGroups != nil && s.fault.Active() {
-		s.onEffectiveGroups()
-	}
-	return s.Store.GetEffectiveGroups(ctx, userID)
-}
-
-func (s *spaceMembersStore) ListProjectMembers(ctx context.Context, projectID string) ([]*store.ProjectMembership, error) {
-	if s.failProjectMembers && s.fault.Active() {
-		return nil, errors.New("injected list project members failure")
-	}
-	return s.Store.ListProjectMembers(ctx, projectID)
-}
-
-func (p *readStateAtPublishSpy) PublishUserMessage(ctx context.Context, msg *store.Message, _ []AttachmentRef, _ []artifacts.MessageRef, _ ...ChatEventOption) {
+func (p *readStateAtPublishSpy) PublishUserMessage(ctx context.Context, msg *store.Message, _ []AttachmentRef, _ []artifacts.MessageRef, opts ...ChatEventOption) {
 	p.called = true
 	p.messageID = msg.ID
-	p.readStateAtPublish, _ = p.wcs.GetReadState(ctx, msg.SenderID, msg.ThreadID)
+	var chatKey string
+	if p.resolveConv != nil && msg.ConversationID != "" {
+		_, chatKey = p.resolveConv(ctx, msg.ConversationID)
+	}
+	p.readStateAtPublish, _ = p.wcs.GetReadState(ctx, msg.SenderID, chatKey)
 
-	if strings.HasPrefix(msg.ThreadID, "dm:") {
+	if strings.HasPrefix(chatKey, "dm:") {
 		dms, _ := p.wcs.ListDMs(ctx, msg.SenderID)
 		for _, dm := range dms {
-			if dm.ConversationKey == msg.ThreadID {
+			if dm.ConversationKey == chatKey {
 				p.lastMessageIDAtPublish = dm.LastMessageID
 				break
 			}
 		}
-	} else if topic, _ := p.wcs.GetTopic(ctx, msg.ThreadID); topic != nil {
+	} else if topic, _ := p.wcs.GetTopic(ctx, chatKey); topic != nil {
 		p.lastMessageIDAtPublish = topic.LastMessageID
 	}
 
@@ -5754,17 +6175,6 @@ func (p *readStateAtPublishSpy) PublishUserMessage(ctx context.Context, msg *sto
 		lastRead = p.readStateAtPublish.LastReadMessageID
 	}
 	p.hasUnreadAtPublish = p.lastMessageIDAtPublish != "" && p.lastMessageIDAtPublish != lastRead
-}
-
-func (t *transientAgentLookupStore) GetAgentBySlug(ctx context.Context, projectID, slug string) (*store.Agent, error) {
-	if slug == t.failSlug {
-		return nil, t.err
-	}
-	return t.Store.GetAgentBySlug(ctx, projectID, slug)
-}
-
-func (e *errListAgentsStore) ListAgents(ctx context.Context, filter store.AgentFilter, opts store.ListOptions) (*store.ListResult[store.Agent], error) {
-	return nil, e.err
 }
 
 func (r *deadlineRecorder) SetWriteDeadline(t time.Time) error {
@@ -5837,6 +6247,48 @@ func (m *mockGCPServiceAccountAdmin) SetIAMPolicy(_ context.Context, saEmail, me
 	return m.policyErr
 }
 
+func (m *mockGCPServiceAccountAdmin) AddRoleMembers(_ context.Context, saEmail, role string, members []string) error {
+	m.addMembersCalls = append(m.addMembersCalls, mockAddRoleMembersCall{
+		SAEmail: saEmail, Role: role, Members: append([]string(nil), members...),
+	})
+	if m.addMembersErr != nil {
+		if err := m.addMembersErr(len(m.addMembersCalls), members); err != nil {
+			return err
+		}
+	}
+	if m.roleMembers == nil {
+		m.roleMembers = map[string][]string{}
+	}
+	key := strings.ToLower(saEmail) + "\x00" + role
+	cur := m.roleMembers[key]
+	for _, mem := range members {
+		if !slices.Contains(cur, mem) {
+			cur = append(cur, mem)
+		}
+	}
+	m.roleMembers[key] = cur
+	return nil
+}
+
+func (m *mockGCPServiceAccountAdmin) RoleMembers(_ context.Context, saEmail, role string) ([]string, error) {
+	m.roleMembersCalls = append(m.roleMembersCalls, mockRoleMembersCall{SAEmail: saEmail, Role: role})
+	if m.roleMembersErr != nil {
+		if err := m.roleMembersErr(len(m.roleMembersCalls), saEmail, role); err != nil {
+			return nil, err
+		}
+	}
+	key := strings.ToLower(saEmail) + "\x00" + role
+	return append([]string(nil), m.roleMembers[key]...), nil
+}
+
+func (m *mockGCPServiceAccountAdmin) setRoleMembers(saEmail, role string, members []string) {
+	if m.roleMembers == nil {
+		m.roleMembers = map[string][]string{}
+	}
+	key := strings.ToLower(saEmail) + "\x00" + role
+	m.roleMembers[key] = append([]string(nil), members...)
+}
+
 type mockIAMPolicyCall struct {
 	SAEmail string
 	Member  string
@@ -5874,16 +6326,6 @@ func (m *mockGCPTokenGeneratorVerifyFail) VerifyImpersonation(_ context.Context,
 func (m *mockGCPTokenGeneratorVerifyFail) ServiceAccountEmail() string {
 	return m.email
 }
-
-func (s *failingParticipantStore) AddParticipant(_ context.Context, _ *store.ConversationParticipant) error {
-	return errors.New("injected AddParticipant failure")
-}
-
-func (s *failingParticipantStore) EnsureParticipant(_ context.Context, _ *store.ConversationParticipant) error {
-	return errors.New("injected EnsureParticipant failure")
-}
-
-func (pingFailStore) Ping(context.Context) error { return errors.New("database is down") }
 
 func (m *mockIntegrationManager) ListPlugins() []string {
 	keys := make([]string, 0, len(m.plugins))
@@ -5985,9 +6427,13 @@ func (m *mockIntegrationManager) BrokerInfo(name string) (string, string, []stri
 	return "v0.8.2", "telegram", []string{"send", "receive"}, nil
 }
 
-func (m *mockIntegrationManager) UpdatePlugin(name string, repoPath string) error {
+func (m *mockIntegrationManager) GetPluginSurface(_, _ string) string {
+	return ""
+}
+
+func (m *mockIntegrationManager) UpdatePlugin(name string, repoPath string) (plugin.UpdateResult, error) {
 	m.updateCalls = append(m.updateCalls, name)
-	return m.updateErr
+	return m.updateResult, m.updateErr
 }
 
 func (m *mockIntegrationManager) InstallPlugin(name, repoPath, pluginsDir, configFile string) error {
@@ -6058,36 +6504,24 @@ func (d *errorDispatcher) DispatchAgentMessage(_ context.Context, agent *store.A
 // "an agent reads its own project-scoped record" self-read path.
 func (f *projectAgentAuthzFixture) selfToken(t *testing.T, scopes ...AgentTokenScope) string {
 	t.Helper()
-	svc := f.srv.GetAgentTokenService()
-	require.NotNil(t, svc)
 	allScopes := append([]AgentTokenScope{ScopeProjectRead}, scopes...)
-	tok, err := svc.GenerateAgentToken(f.target.ID, f.target.ProjectID, allScopes, nil)
-	require.NoError(t, err)
-	return tok
+	return f.srv.generateRecordedAgentToken(t, f.target.ID, f.target.ProjectID, allScopes, nil)
 }
 
 // callerToken mints an agent JWT for f.caller -- a different agent from
 // f.target, in the same project.
 func (f *projectAgentAuthzFixture) callerToken(t *testing.T, scopes ...AgentTokenScope) string {
 	t.Helper()
-	svc := f.srv.GetAgentTokenService()
-	require.NotNil(t, svc)
 	allScopes := append([]AgentTokenScope{ScopeProjectRead}, scopes...)
-	tok, err := svc.GenerateAgentToken(f.caller.ID, f.caller.ProjectID, allScopes, nil)
-	require.NoError(t, err)
-	return tok
+	return f.srv.generateRecordedAgentToken(t, f.caller.ID, f.caller.ProjectID, allScopes, nil)
 }
 
 // strangerToken mints an agent JWT for f.stranger -- an agent in a different
 // project from f.target.
 func (f *projectAgentAuthzFixture) strangerToken(t *testing.T, scopes ...AgentTokenScope) string {
 	t.Helper()
-	svc := f.srv.GetAgentTokenService()
-	require.NotNil(t, svc)
 	allScopes := append([]AgentTokenScope{ScopeProjectRead}, scopes...)
-	tok, err := svc.GenerateAgentToken(f.stranger.ID, f.stranger.ProjectID, allScopes, nil)
-	require.NoError(t, err)
-	return tok
+	return f.srv.generateRecordedAgentToken(t, f.stranger.ID, f.stranger.ProjectID, allScopes, nil)
 }
 
 func (f *projectAgentAuthzFixture) targetPath() string {
@@ -6101,40 +6535,6 @@ const (
 	nonAdminUserID    = "11111111-1111-1111-1111-111111111111"
 	nonAdminUserEmail = "scoped-admin@test.local"
 )
-
-func (g *getProjectErrStore) GetProject(ctx context.Context, id string) (*store.Project, error) {
-	if g.fault.Active() && id == g.projectID {
-		return nil, g.err
-	}
-	return g.Store.GetProject(ctx, id)
-}
-
-func (s *countingBrokerLoadStore) UpdateRuntimeBroker(ctx context.Context, broker *store.RuntimeBroker) error {
-	s.updateRuntimeBrokerCalls++
-	return s.Store.UpdateRuntimeBroker(ctx, broker)
-}
-
-// RefreshRuntimeBrokerState is the heartbeat's broker write; a refresh that
-// reports a change and is stored counts as one broker row write.
-func (s *countingBrokerLoadStore) RefreshRuntimeBrokerState(ctx context.Context, id string, refresh func(*store.RuntimeBroker) bool) error {
-	wrote := false
-	err := s.Store.RefreshRuntimeBrokerState(ctx, id, func(b *store.RuntimeBroker) bool {
-		wrote = refresh(b)
-		return wrote
-	})
-	if err == nil && wrote {
-		s.updateRuntimeBrokerCalls++
-	}
-	return err
-}
-
-func (s *countingBrokerLoadStore) GetRuntimeBroker(ctx context.Context, id string) (*store.RuntimeBroker, error) {
-	s.getRuntimeBrokerCalls++
-	if s.getRuntimeBrokerErr != nil {
-		return nil, s.getRuntimeBrokerErr
-	}
-	return s.Store.GetRuntimeBroker(ctx, id)
-}
 
 // seedScheduleAuthorAgent stores the agent that authzHelperAgent names, in
 // projectID, so the agent can author schedules: a schedule revision records
@@ -6151,6 +6551,24 @@ func seedScheduleAuthorAgent(t *testing.T, s store.Store, projectID string) {
 		Phase:         "running",
 		AppliedConfig: &store.AgentAppliedConfig{AgentRole: string(AgentRoleFull)},
 	}))
+}
+
+// seedScheduleTargetAgents creates the conventional target agents referenced by
+// schedule and scheduled-event handler tests so strict message target
+// resolution (ptone/scion#8588) resolves them cleanly.
+func seedScheduleTargetAgents(t *testing.T, s store.Store, projectID string) {
+	t.Helper()
+	ctx := context.Background()
+	for _, slug := range []string{"all", "worker", "worker-1", "test-agent", "some-agent"} {
+		require.NoError(t, s.CreateAgent(ctx, &store.Agent{
+			ID:          tid("sched-target-" + projectID + "-" + slug),
+			Slug:        slug,
+			Name:        slug,
+			ProjectID:   projectID,
+			Phase:       "running",
+			MessageMode: store.MessageModeProject,
+		}))
+	}
 }
 
 func (f *federatedTestIdentity) ID() string          { return f.id }
@@ -6171,10 +6589,6 @@ func (f *federatedTestIdentity) authzClassification() (PrincipalKind, Credential
 	return PrincipalKindFederatedUser, CredentialKindFederation
 }
 
-func (kindErrStore) GetUser(context.Context, string) (*store.User, error) {
-	return nil, errors.New("store unavailable")
-}
-
 // brokerLinkAuthzFixture extends the shared bypassAgents fixture with a
 // broker that is not yet a provider of f.proj, and a project member bound
 // via project-member (agent.create, but no project.update).
@@ -6185,14 +6599,6 @@ type brokerLinkAuthzFixture struct {
 	// member holds project-member on f.proj: can create agents, cannot
 	// update the project.
 	member *store.User
-}
-
-// quotaReleaseCountingStore counts project quota releases: every
-// releaseAgentQuotas call looks up max_agents_per_project once.
-type quotaReleaseCountingStore struct {
-	store.Store
-	mu    sync.Mutex
-	count int
 }
 
 const testSkillRef = "gh://owner/repo/my-skill@main"
@@ -6221,7 +6627,7 @@ type spyNoopSub struct{}
 // postAgentOutboundRequest sends an agent outbound message request as agentID.
 func postAgentOutboundRequest(t *testing.T, srv *Server, projectID, agentID string, outbound OutboundMessageRequest) *httptest.ResponseRecorder {
 	t.Helper()
-	body, _ := json.Marshal(outbound)
+	body, _ := marshalTestOutboundRequest(outbound)
 	req := httptest.NewRequest(http.MethodPost,
 		"/api/v1/agents/"+agentID+"/outbound-message", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
@@ -6388,15 +6794,6 @@ func (f *brokerLinkAuthzFixture) defaultBroker(t *testing.T, projectID string) s
 	return p.DefaultRuntimeBrokerID
 }
 
-func (c *quotaReleaseCountingStore) GetLimitDefinitionByName(ctx context.Context, name string) (*store.LimitDefinition, error) {
-	if name == "max_agents_per_project" {
-		c.mu.Lock()
-		c.count++
-		c.mu.Unlock()
-	}
-	return c.Store.GetLimitDefinitionByName(ctx, name)
-}
-
 func (d *def135Dispatcher) DispatchAgentMessage(_ context.Context, agent *store.Agent, message string, interrupt bool, structuredMsg *messages.StructuredMessage) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -6425,7 +6822,7 @@ func (d *def135Dispatcher) DispatchAgentProvision(_ context.Context, _ *store.Ag
 	return nil
 }
 
-func (d *def135Dispatcher) DispatchAgentReprovision(_ context.Context, _ *store.Agent) error {
+func (d *def135Dispatcher) DispatchAgentReprovision(_ context.Context, _ *store.Agent, _ ReprovisionOptions) error {
 	return nil
 }
 func (d *def135Dispatcher) DispatchAgentStart(_ context.Context, _ *store.Agent, _ string, _ bool) error {
@@ -6581,11 +6978,8 @@ func (f *brokerAuthFixture) asAgent(t *testing.T, method, path string, body inte
 	_ = f.store.CreateAgent(ctx, agent)
 
 	// Mint an agent token.
-	svc := f.srv.GetAgentTokenService()
-	require.NotNil(t, svc)
-	tok, err := svc.GenerateAgentToken(agent.ID, agent.ProjectID,
+	tok := f.srv.generateRecordedAgentToken(t, agent.ID, agent.ProjectID,
 		[]AgentTokenScope{ScopeProjectRead}, nil)
-	require.NoError(t, err)
 
 	return doRequestWithAgentToken(t, f.srv, method, path, body, tok)
 }

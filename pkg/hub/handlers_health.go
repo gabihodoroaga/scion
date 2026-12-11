@@ -17,12 +17,14 @@ package hub
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"os"
 	"sync"
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/projectfs"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/version"
@@ -146,6 +148,17 @@ type HealthStats struct {
 // This can be called directly by co-located components (e.g., the WebServer)
 // to build composite health responses without making an HTTP round-trip.
 func (s *Server) GetHealthInfo(ctx context.Context) *HealthResponse {
+	if s.ShuttingDown() {
+		return &HealthResponse{
+			Status:       HealthStatusUnhealthy,
+			Version:      "0.1.0", // TODO: Get from build info
+			ScionVersion: version.Short(),
+			HubID:        s.HubID(),
+			HubName:      s.HubName(),
+			Uptime:       time.Since(s.startTime).Round(time.Second).String(),
+			Checks:       map[string]string{"shutdown": "unhealthy: shutting down"},
+		}
+	}
 	checks := s.healthChecks(ctx)
 	return &HealthResponse{
 		Status:       deriveHealthStatus(checks),
@@ -202,6 +215,9 @@ func (s *Server) healthChecks(ctx context.Context) map[string]string {
 	// Broker requests refused from an unlisted proxy on this host
 	// (non-critical).
 	s.checkTransportProxyHealth(checks)
+
+	// Message policy startup cleanup (non-critical: degraded until retry succeeds).
+	s.checkMessagePolicyStartupHealth(checks)
 
 	return checks
 }
@@ -347,6 +363,87 @@ func (s *Server) nfsProjectTreeStatus(deadline time.Time) string {
 		}
 	}
 	return ""
+}
+
+// warnSharedProjectStorageNotVisible logs one startup WARN when shared project
+// storage is configured on this hub but is not visible (missing/unmounted host
+// base, empty share or missing project tree while the hub has projects, or
+// timed-out/failed check). It uses the same bounded, deduplicated probes as
+// /readyz and does not change /readyz behaviour.
+func (s *Server) warnSharedProjectStorageNotVisible(ctx context.Context) {
+	layout, err := s.projectStorageLayout()
+	if err != nil {
+		return
+	}
+	var shared []projectfs.Layout
+	seen := map[string]bool{}
+	for _, l := range []projectfs.Layout{layout, layout.SharedDirLayout()} {
+		l.SharedDirs = nil
+		if !l.Backend.Shared() || seen[l.Key()] {
+			continue
+		}
+		seen[l.Key()] = true
+		shared = append(shared, l)
+	}
+	if len(shared) == 0 {
+		return
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	deadline := time.Now().Add(workspaceHealthTimeout)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
+		deadline = ctxDeadline
+	}
+
+	for _, l := range shared {
+		if ctx.Err() != nil {
+			return
+		}
+		requireMount := l.Backend == projectfs.BackendGKESharedVolume
+		call := startWorkspaceHealthProbe(l.HostBase, requireMount)
+		timer := time.NewTimer(time.Until(deadline))
+		var reason string
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-call.done:
+			timer.Stop()
+			res := call.res
+			switch {
+			case res.err != nil:
+				reason = "mount not available"
+			case !res.mounted:
+				reason = "mount path is not a mounted volume"
+			}
+		case <-timer.C:
+			reason = "mount check timed out"
+		}
+
+		if reason == "" {
+			switch s.probeProjectTree(l, deadline) {
+			case projectTreeOK:
+				continue
+			case projectTreeShareEmpty:
+				reason = "shared project storage is empty or not mounted"
+			case projectTreeMissing:
+				reason = "shared project storage has no project tree"
+			case projectTreeTimedOut:
+				reason = "shared project storage check timed out"
+			default:
+				reason = "shared project storage could not be checked"
+			}
+		}
+
+		slog.Warn("Shared project storage is not visible at startup",
+			"backend", string(l.Backend),
+			"path", l.HostBase,
+			"reason", reason,
+		)
+		return
+	}
 }
 
 // checkProjectStorageTree reports, on a shared backend other than nfs, a
@@ -645,6 +742,10 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := s.GetHealthInfo(r.Context())
+	if s.ShuttingDown() {
+		writeJSON(w, http.StatusServiceUnavailable, resp)
+		return
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -711,6 +812,27 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Check artifact store readiness when artifacts are enabled and startup
+	// expects a DB-backed artifact store (ptone/scion#5712).
+	if reason := s.artifactStoreNotReadyReason(); reason != "" {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"status": "not_ready",
+			"reason": reason,
+		})
+		return
+	}
+
+	// Surface message-policy startup cleanup failure as non-failing readiness
+	// detail (HTTP 200) so the Hub stays reachable and Kubernetes startup/readiness
+	// probes do not restart the pod while only gated dispatch fails closed (503).
+	if s.messagePolicyGateDegraded() {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":   "ready",
+			"degraded": []string{messagePolicyGateUnavailableCode},
+		})
+		return
+	}
+
 	writeJSON(w, http.StatusOK, map[string]string{
 		"status": "ready",
 	})
@@ -724,9 +846,11 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 
 	// Build a combined metrics response
 	type combinedMetrics struct {
-		Broker         *MetricsSnapshot               `json:"broker,omitempty"`
-		GCP            *GCPTokenMetricsSnapshot       `json:"gcp,omitempty"`
-		ExternalBearer *ExternalBearerMetricsSnapshot `json:"externalBearer,omitempty"`
+		Broker          *MetricsSnapshot                `json:"broker,omitempty"`
+		GCP             *GCPTokenMetricsSnapshot        `json:"gcp,omitempty"`
+		ExternalBearer  *ExternalBearerMetricsSnapshot  `json:"externalBearer,omitempty"`
+		Triggers        *TriggerMetricsSnapshot         `json:"triggers,omitempty"`
+		GitHubExtraRead *GitHubExtraReadMetricsSnapshot `json:"githubExtraRead,omitempty"`
 	}
 
 	var combined combinedMetrics
@@ -745,8 +869,14 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if s.externalBearerSnapshot != nil {
 		combined.ExternalBearer = s.externalBearerSnapshot.GetSnapshot()
 	}
+	if s.experimentEnabled(experiments.Triggers) && s.triggerMetricsSnapshot != nil {
+		combined.Triggers = s.triggerMetricsSnapshot.GetSnapshot()
+	}
+	if s.githubExtraReadMetrics != nil {
+		combined.GitHubExtraRead = s.githubExtraReadMetrics.GetSnapshot()
+	}
 
-	if combined.Broker == nil && combined.GCP == nil && combined.ExternalBearer == nil {
+	if combined.Broker == nil && combined.GCP == nil && combined.ExternalBearer == nil && combined.Triggers == nil && combined.GitHubExtraRead == nil {
 		writeJSON(w, http.StatusOK, map[string]string{
 			"status": "no_metrics",
 			"reason": "metrics not configured",

@@ -16,7 +16,9 @@ package hub
 
 import (
 	"context"
+	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -37,6 +39,22 @@ type StartDispatchOptions struct {
 	// PriorPhase is the effective resting phase the start was taken from
 	// (startDispatch.restingPhase), recorded as the launch's prior phase.
 	PriorPhase string
+	// PriorStatus, when non-nil, overrides snapshotting the agent row's
+	// activity in dispatchAgentStart (ptone/scion#8900). Used by cross-node
+	// execDispatchStart because the requester wrote starting before deferring,
+	// clearing any retained activity on the row.
+	PriorStatus *api.PriorStatus
+	// WakeForMessage is true only when the start was triggered by an incoming
+	// message waking a suspended agent (store.StartClaimWake). It tells the
+	// broker to defer any synthetic CLI resume prompt so the waking message
+	// and resume instruction arrive together as one input.
+	WakeForMessage bool
+	// WakeReadyHoldTTL is the Hub's effective message_ready_hold TTL when
+	// WakeForMessage is true (ptone/scion#10921). Carried to the broker so its
+	// deferred pendingResume fallback timer does not fire while the Hub is still
+	// holding the waking message in hold_kind=ready. Zero leaves the broker on
+	// its ReadySpec-derived default.
+	WakeReadyHoldTTL time.Duration
 }
 
 // launchKind returns o.Kind, defaulting to store.LaunchKindStart.
@@ -45,6 +63,16 @@ func (o StartDispatchOptions) launchKind() string {
 		return store.LaunchKindRestart
 	}
 	return store.LaunchKindStart
+}
+
+// wakeReadyHoldSeconds converts a Hub ready-hold TTL to whole wire seconds
+// (rounding up so sub-second remainders never shorten the hold window). Returns
+// 0 when wakeForMessage is false or ttl <= 0.
+func wakeReadyHoldSeconds(wakeForMessage bool, ttl time.Duration) int {
+	if !wakeForMessage || ttl <= 0 {
+		return 0
+	}
+	return int((ttl + time.Second - 1) / time.Second)
 }
 
 // StartDispatchResult is what a start dispatch returns besides its error.

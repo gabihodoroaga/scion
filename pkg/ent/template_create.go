@@ -308,6 +308,48 @@ func (_c *TemplateCreate) SetNillableSourceURL(v *string) *TemplateCreate {
 	return _c
 }
 
+// SetSourceCommit sets the "source_commit" field.
+func (_c *TemplateCreate) SetSourceCommit(v string) *TemplateCreate {
+	_c.mutation.SetSourceCommit(v)
+	return _c
+}
+
+// SetNillableSourceCommit sets the "source_commit" field if the given value is not nil.
+func (_c *TemplateCreate) SetNillableSourceCommit(v *string) *TemplateCreate {
+	if v != nil {
+		_c.SetSourceCommit(*v)
+	}
+	return _c
+}
+
+// SetManagedBy sets the "managed_by" field.
+func (_c *TemplateCreate) SetManagedBy(v string) *TemplateCreate {
+	_c.mutation.SetManagedBy(v)
+	return _c
+}
+
+// SetNillableManagedBy sets the "managed_by" field if the given value is not nil.
+func (_c *TemplateCreate) SetNillableManagedBy(v *string) *TemplateCreate {
+	if v != nil {
+		_c.SetManagedBy(*v)
+	}
+	return _c
+}
+
+// SetAppSlug sets the "app_slug" field.
+func (_c *TemplateCreate) SetAppSlug(v string) *TemplateCreate {
+	_c.mutation.SetAppSlug(v)
+	return _c
+}
+
+// SetNillableAppSlug sets the "app_slug" field if the given value is not nil.
+func (_c *TemplateCreate) SetNillableAppSlug(v *string) *TemplateCreate {
+	if v != nil {
+		_c.SetAppSlug(*v)
+	}
+	return _c
+}
+
 // SetCreated sets the "created" field.
 func (_c *TemplateCreate) SetCreated(v time.Time) *TemplateCreate {
 	_c.mutation.SetCreated(v)
@@ -572,6 +614,18 @@ func (_c *TemplateCreate) createSpec() (*Template, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.SourceURL(); ok {
 		_spec.SetField(template.FieldSourceURL, field.TypeString, value)
 		_node.SourceURL = value
+	}
+	if value, ok := _c.mutation.SourceCommit(); ok {
+		_spec.SetField(template.FieldSourceCommit, field.TypeString, value)
+		_node.SourceCommit = value
+	}
+	if value, ok := _c.mutation.ManagedBy(); ok {
+		_spec.SetField(template.FieldManagedBy, field.TypeString, value)
+		_node.ManagedBy = &value
+	}
+	if value, ok := _c.mutation.AppSlug(); ok {
+		_spec.SetField(template.FieldAppSlug, field.TypeString, value)
+		_node.AppSlug = &value
 	}
 	if value, ok := _c.mutation.Created(); ok {
 		_spec.SetField(template.FieldCreated, field.TypeTime, value)
@@ -996,6 +1050,60 @@ func (u *TemplateUpsert) UpdateSourceURL() *TemplateUpsert {
 // ClearSourceURL clears the value of the "source_url" field.
 func (u *TemplateUpsert) ClearSourceURL() *TemplateUpsert {
 	u.SetNull(template.FieldSourceURL)
+	return u
+}
+
+// SetSourceCommit sets the "source_commit" field.
+func (u *TemplateUpsert) SetSourceCommit(v string) *TemplateUpsert {
+	u.Set(template.FieldSourceCommit, v)
+	return u
+}
+
+// UpdateSourceCommit sets the "source_commit" field to the value that was provided on create.
+func (u *TemplateUpsert) UpdateSourceCommit() *TemplateUpsert {
+	u.SetExcluded(template.FieldSourceCommit)
+	return u
+}
+
+// ClearSourceCommit clears the value of the "source_commit" field.
+func (u *TemplateUpsert) ClearSourceCommit() *TemplateUpsert {
+	u.SetNull(template.FieldSourceCommit)
+	return u
+}
+
+// SetManagedBy sets the "managed_by" field.
+func (u *TemplateUpsert) SetManagedBy(v string) *TemplateUpsert {
+	u.Set(template.FieldManagedBy, v)
+	return u
+}
+
+// UpdateManagedBy sets the "managed_by" field to the value that was provided on create.
+func (u *TemplateUpsert) UpdateManagedBy() *TemplateUpsert {
+	u.SetExcluded(template.FieldManagedBy)
+	return u
+}
+
+// ClearManagedBy clears the value of the "managed_by" field.
+func (u *TemplateUpsert) ClearManagedBy() *TemplateUpsert {
+	u.SetNull(template.FieldManagedBy)
+	return u
+}
+
+// SetAppSlug sets the "app_slug" field.
+func (u *TemplateUpsert) SetAppSlug(v string) *TemplateUpsert {
+	u.Set(template.FieldAppSlug, v)
+	return u
+}
+
+// UpdateAppSlug sets the "app_slug" field to the value that was provided on create.
+func (u *TemplateUpsert) UpdateAppSlug() *TemplateUpsert {
+	u.SetExcluded(template.FieldAppSlug)
+	return u
+}
+
+// ClearAppSlug clears the value of the "app_slug" field.
+func (u *TemplateUpsert) ClearAppSlug() *TemplateUpsert {
+	u.SetNull(template.FieldAppSlug)
 	return u
 }
 
@@ -1486,6 +1594,69 @@ func (u *TemplateUpsertOne) UpdateSourceURL() *TemplateUpsertOne {
 func (u *TemplateUpsertOne) ClearSourceURL() *TemplateUpsertOne {
 	return u.Update(func(s *TemplateUpsert) {
 		s.ClearSourceURL()
+	})
+}
+
+// SetSourceCommit sets the "source_commit" field.
+func (u *TemplateUpsertOne) SetSourceCommit(v string) *TemplateUpsertOne {
+	return u.Update(func(s *TemplateUpsert) {
+		s.SetSourceCommit(v)
+	})
+}
+
+// UpdateSourceCommit sets the "source_commit" field to the value that was provided on create.
+func (u *TemplateUpsertOne) UpdateSourceCommit() *TemplateUpsertOne {
+	return u.Update(func(s *TemplateUpsert) {
+		s.UpdateSourceCommit()
+	})
+}
+
+// ClearSourceCommit clears the value of the "source_commit" field.
+func (u *TemplateUpsertOne) ClearSourceCommit() *TemplateUpsertOne {
+	return u.Update(func(s *TemplateUpsert) {
+		s.ClearSourceCommit()
+	})
+}
+
+// SetManagedBy sets the "managed_by" field.
+func (u *TemplateUpsertOne) SetManagedBy(v string) *TemplateUpsertOne {
+	return u.Update(func(s *TemplateUpsert) {
+		s.SetManagedBy(v)
+	})
+}
+
+// UpdateManagedBy sets the "managed_by" field to the value that was provided on create.
+func (u *TemplateUpsertOne) UpdateManagedBy() *TemplateUpsertOne {
+	return u.Update(func(s *TemplateUpsert) {
+		s.UpdateManagedBy()
+	})
+}
+
+// ClearManagedBy clears the value of the "managed_by" field.
+func (u *TemplateUpsertOne) ClearManagedBy() *TemplateUpsertOne {
+	return u.Update(func(s *TemplateUpsert) {
+		s.ClearManagedBy()
+	})
+}
+
+// SetAppSlug sets the "app_slug" field.
+func (u *TemplateUpsertOne) SetAppSlug(v string) *TemplateUpsertOne {
+	return u.Update(func(s *TemplateUpsert) {
+		s.SetAppSlug(v)
+	})
+}
+
+// UpdateAppSlug sets the "app_slug" field to the value that was provided on create.
+func (u *TemplateUpsertOne) UpdateAppSlug() *TemplateUpsertOne {
+	return u.Update(func(s *TemplateUpsert) {
+		s.UpdateAppSlug()
+	})
+}
+
+// ClearAppSlug clears the value of the "app_slug" field.
+func (u *TemplateUpsertOne) ClearAppSlug() *TemplateUpsertOne {
+	return u.Update(func(s *TemplateUpsert) {
+		s.ClearAppSlug()
 	})
 }
 
@@ -2145,6 +2316,69 @@ func (u *TemplateUpsertBulk) UpdateSourceURL() *TemplateUpsertBulk {
 func (u *TemplateUpsertBulk) ClearSourceURL() *TemplateUpsertBulk {
 	return u.Update(func(s *TemplateUpsert) {
 		s.ClearSourceURL()
+	})
+}
+
+// SetSourceCommit sets the "source_commit" field.
+func (u *TemplateUpsertBulk) SetSourceCommit(v string) *TemplateUpsertBulk {
+	return u.Update(func(s *TemplateUpsert) {
+		s.SetSourceCommit(v)
+	})
+}
+
+// UpdateSourceCommit sets the "source_commit" field to the value that was provided on create.
+func (u *TemplateUpsertBulk) UpdateSourceCommit() *TemplateUpsertBulk {
+	return u.Update(func(s *TemplateUpsert) {
+		s.UpdateSourceCommit()
+	})
+}
+
+// ClearSourceCommit clears the value of the "source_commit" field.
+func (u *TemplateUpsertBulk) ClearSourceCommit() *TemplateUpsertBulk {
+	return u.Update(func(s *TemplateUpsert) {
+		s.ClearSourceCommit()
+	})
+}
+
+// SetManagedBy sets the "managed_by" field.
+func (u *TemplateUpsertBulk) SetManagedBy(v string) *TemplateUpsertBulk {
+	return u.Update(func(s *TemplateUpsert) {
+		s.SetManagedBy(v)
+	})
+}
+
+// UpdateManagedBy sets the "managed_by" field to the value that was provided on create.
+func (u *TemplateUpsertBulk) UpdateManagedBy() *TemplateUpsertBulk {
+	return u.Update(func(s *TemplateUpsert) {
+		s.UpdateManagedBy()
+	})
+}
+
+// ClearManagedBy clears the value of the "managed_by" field.
+func (u *TemplateUpsertBulk) ClearManagedBy() *TemplateUpsertBulk {
+	return u.Update(func(s *TemplateUpsert) {
+		s.ClearManagedBy()
+	})
+}
+
+// SetAppSlug sets the "app_slug" field.
+func (u *TemplateUpsertBulk) SetAppSlug(v string) *TemplateUpsertBulk {
+	return u.Update(func(s *TemplateUpsert) {
+		s.SetAppSlug(v)
+	})
+}
+
+// UpdateAppSlug sets the "app_slug" field to the value that was provided on create.
+func (u *TemplateUpsertBulk) UpdateAppSlug() *TemplateUpsertBulk {
+	return u.Update(func(s *TemplateUpsert) {
+		s.UpdateAppSlug()
+	})
+}
+
+// ClearAppSlug clears the value of the "app_slug" field.
+func (u *TemplateUpsertBulk) ClearAppSlug() *TemplateUpsertBulk {
+	return u.Update(func(s *TemplateUpsert) {
+		s.ClearAppSlug()
 	})
 }
 

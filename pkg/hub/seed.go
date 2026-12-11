@@ -105,26 +105,26 @@ func BuiltInRoles() []BuiltInRole {
 			Name:        store.SystemRoleSuperAdmin,
 			Description: "Full platform administrator with all permissions",
 			ScopeType:   store.RoleScopeSystem,
-			Revision:    10, // R10: agent.delegation.revoke_all (ptone/scion#2132); R9: project.chat_post (ptone/scion#5518); R8: drop Reserved project.register (ptone/scion#2124); R7: add user.list, which the user list checks (ptone/scion#2124); R6: artifact.steward (ptone/scion#5144); R5: drop Reserved agent.log_append (ptone/scion#4230); R4: drop Reserved hub.federation.read, hub.federation.update, hub.teams_manifest.update, user.list (ptone/scion#4229); R3: drop Reserved permissions (ptone/scion#3652); R2: add broker.auto_provide (ptone/scion#2104)
+			Revision:    27, // R27: hub.scim.read, hub.scim.update (GoogleCloudPlatform/scion#6159); R26: project.trajectory.force_delete (ptone/scion#9254); R25: rule.author_direct (ptone/scion#10464); R24: project.export, project.import (ptone/scion#10269); R23: system_one.evaluate (ptone/scion#10138); R22: project.trajectory.read (ptone/scion#9250); R21: project.manage_pre_start_hooks (ptone/scion#9355); R20: project.manage_system_one_instances (ptone/scion#8045); R19: webhook_endpoint.send (ptone/scion#8061); R18: webhook_endpoint.update (ptone/scion#8060); R17: broker.manage (ptone/scion#7829); R16: project.manage_message_policies, project.read_message_policies (ptone/scion#8047); R15: trigger.*, webhook_endpoint.* (ptone/scion#8028); R14: github_trigger.{comment,configure} (ptone/scion#8090); R13: system_one_instance.{read,create,delete,execute} (ptone/scion#8044); R12: template.create_global, template.update_global, template.delete_global (ptone/scion#1713); R11: skill.update_global, skill.delete_global (ptone/scion#1713); R10: agent.delegation.revoke_all (ptone/scion#2132); R9: project.chat_post (ptone/scion#5518); R8: drop Reserved project.register (ptone/scion#2124); R7: add user.list, which the user list checks (ptone/scion#2124); R6: artifact.steward (ptone/scion#5144); R5: drop Reserved agent.log_append (ptone/scion#4230); R4: drop Reserved hub.federation.read, hub.federation.update, hub.teams_manifest.update, user.list (ptone/scion#4229); R3: drop Reserved permissions (ptone/scion#3652); R2: add broker.auto_provide (ptone/scion#2104)
 			Permissions: allPermissionIDs(),
 		},
 		{
 			Name:        store.SystemRoleHubAdmin,
 			Description: "Hub administrator with scopeable admin permissions",
 			ScopeType:   store.RoleScopeSystem,
-			Revision:    10, // R10: agent.delegation.revoke_all (ptone/scion#2132); R9: project.chat_post (ptone/scion#5518); R8: project.manage_visitors (ptone/scion#4603); R7: agent delegation grant management (agent.delegation.revoke, .credential.revoke, .list, .read); R6: drop Reserved hub.federation.read, hub.federation.update, hub.teams_manifest.update, user.list (ptone/scion#4229); R5: hub.env_vars.read
+			Revision:    23, // R23: project.trajectory.force_delete (ptone/scion#9254); R22: system_one.evaluate (ptone/scion#10138); R21: project.trajectory.read (ptone/scion#9250); R20: project.manage_pre_start_hooks (ptone/scion#9355); R19: project.manage_system_one_instances (ptone/scion#8045); R18: webhook_endpoint.send (ptone/scion#8061); R17: webhook_endpoint.update (ptone/scion#8060); R16: broker.manage (ptone/scion#7829); R15: project.manage_message_policies, project.read_message_policies (ptone/scion#8047); R14: trigger.*, webhook_endpoint.* (ptone/scion#8028); R13: system_one_instance.{read,create,delete,execute} (ptone/scion#8044); R12: template.create_global, template.update_global, template.delete_global (ptone/scion#1713); R11: skill.update_global, skill.delete_global (ptone/scion#1713); R10: agent.delegation.revoke_all (ptone/scion#2132); R9: project.chat_post (ptone/scion#5518); R8: project.manage_visitors (ptone/scion#4603); R7: agent delegation grant management (agent.delegation.revoke, .credential.revoke, .list, .read); R6: drop Reserved hub.federation.read, hub.federation.update, hub.teams_manifest.update, user.list (ptone/scion#4229); R5: hub.env_vars.read
 			Permissions: hubAdminPermissionIDs(),
 		},
 		{
-			// global-catalog-author: Phase 1 (ptone/scion#1713) grants only
-			// skill.create_global. Phase 2 extends this to update/delete for
-			// skills and templates. Seeded as a role *definition only* — no
-			// binding is created. An operator grants it deliberately.
-			// See design doc §3.1 (roles).
+			// global-catalog-author: grants global-catalog skill and template CRUD
+			// twins (skill.create_global, skill.update_global, skill.delete_global,
+			// template.create_global, template.update_global, template.delete_global;
+			// ptone/scion#1713). Seeded as a role *definition only* — no binding is
+			// created. An operator grants it deliberately.
 			Name:        store.SystemRoleGlobalCatalogAuthor,
-			Description: "Creates global (hub-scoped) skills",
+			Description: "Creates and maintains global catalog skills and templates",
 			ScopeType:   store.RoleScopeSystem,
-			Revision:    1,
+			Revision:    3, // R3: template.create_global, template.update_global, template.delete_global (ptone/scion#1713); R2: skill.update_global, skill.delete_global (ptone/scion#1713); R1: skill.create_global
 			Permissions: globalCatalogAuthorPermissionIDs(),
 		},
 		{
@@ -155,21 +155,21 @@ func BuiltInRoles() []BuiltInRole {
 			Name:        store.ProjectRoleOwner,
 			Description: "Project owner with full project permissions",
 			ScopeType:   store.RoleScopeProject,
-			Revision:    11, // R11: project.chat_post (ptone/scion#5518); R10: artifact.steward (ptone/scion#5144); R9: project.manage_visitors; R8: agent delegation grant management for project-bounded grants; R7: project.set_messaging_policy; R6: artifact.read, artifact.create; R5: agent.port_access for owners and admins; R4: add gcp_service_account.assign (ptone/scion#2147)
+			Revision:    21, // R21: project.trajectory.force_delete (ptone/scion#9254); R20: system_one.evaluate (ptone/scion#10138); R19: project.trajectory.read (ptone/scion#9250); R18: artifact.request_review (ptone/scion#9296); R17: project.manage_system_one_instances (ptone/scion#8045); R16: webhook_endpoint.send (ptone/scion#8061); R15: webhook_endpoint.update (ptone/scion#8060); R14: project.manage_message_policies, project.read_message_policies (ptone/scion#8047); R13: trigger.*, webhook_endpoint.* (ptone/scion#8028); R12: github_trigger.{comment,configure} (ptone/scion#8090); R11: project.chat_post (ptone/scion#5518); R10: artifact.steward (ptone/scion#5144); R9: project.manage_visitors; R8: agent delegation grant management for project-bounded grants; R7: project.set_messaging_policy; R6: artifact.read, artifact.create; R5: agent.port_access for owners and admins; R4: add gcp_service_account.assign (ptone/scion#2147)
 			Permissions: projectOwnerPermissionIDs(),
 		},
 		{
 			Name:        store.ProjectRoleAdmin,
 			Description: "Project admin with most project permissions (no delete, no set_message_mode)",
 			ScopeType:   store.RoleScopeProject,
-			Revision:    9, // R9: project.chat_post (ptone/scion#5518); R8: project.manage_visitors; R7: agent delegation grant management for project-bounded grants; R6: artifact.read, artifact.create; R5: agent.port_access for owners and admins; R4: add gcp_service_account.assign (ptone/scion#2147)
+			Revision:    19, // R19: project.trajectory.force_delete (ptone/scion#9254); R18: system_one.evaluate (ptone/scion#10138); R17: project.trajectory.read (ptone/scion#9250); R16: artifact.request_review (ptone/scion#9296); R15: project.manage_system_one_instances (ptone/scion#8045); R14: webhook_endpoint.send (ptone/scion#8061); R13: webhook_endpoint.update (ptone/scion#8060); R12: project.manage_message_policies, project.read_message_policies (ptone/scion#8047); R11: trigger.{create,list,read,update}, webhook_endpoint.{create,list,read} (ptone/scion#8028); R10: github_trigger.{comment,configure} (ptone/scion#8090); R9: project.chat_post (ptone/scion#5518); R8: project.manage_visitors; R7: agent delegation grant management for project-bounded grants; R6: artifact.read, artifact.create; R5: agent.port_access for owners and admins; R4: add gcp_service_account.assign (ptone/scion#2147)
 			Permissions: projectAdminPermissionIDs(),
 		},
 		{
 			Name:        store.ProjectRoleMember,
 			Description: "Project member with basic project permissions",
 			ScopeType:   store.RoleScopeProject,
-			Revision:    6, // R6: project.chat_post (ptone/scion#5518); R5: artifact.read, artifact.create; R4: add gcp_service_account.assign (ptone/scion#2147)
+			Revision:    12, // R12: system_one.evaluate (ptone/scion#10138); R11: artifact.request_review (ptone/scion#9296); R10: webhook_endpoint.send (ptone/scion#8061); R9: project.read_message_policies (ptone/scion#8047); R8: trigger.{create,list,read}, webhook_endpoint.{create,list,read} (ptone/scion#8028); R7: github_trigger.comment (ptone/scion#8090); R6: project.chat_post (ptone/scion#5518); R5: artifact.read, artifact.create; R4: add gcp_service_account.assign (ptone/scion#2147)
 			Permissions: projectMemberCuratedPermissionIDs(),
 		},
 		{
@@ -182,7 +182,7 @@ func BuiltInRoles() []BuiltInRole {
 			Name:          store.ProjectRoleViewer,
 			Description:   "Can read the project and its chat; cannot post messages or create agents",
 			ScopeType:     store.RoleScopeProject,
-			Revision:      1,
+			Revision:      2, // R2: project.read_message_policies (ptone/scion#8047)
 			Permissions:   projectViewerPermissionIDs(),
 			SystemRowOnly: true,
 		},
@@ -212,7 +212,7 @@ func BuiltInRoles() []BuiltInRole {
 			Name:        store.AgentRoleDefReadonly,
 			Description: "Read-only agent permissions",
 			ScopeType:   store.RoleScopeSystem,
-			Revision:    1,
+			Revision:    2, // R2: agent.status_update, self-only (ptone/scion#7926)
 			Permissions: agentRolePermissionIDs(AgentRoleReadOnly),
 		},
 		{
@@ -226,7 +226,7 @@ func BuiltInRoles() []BuiltInRole {
 			Name:        store.AgentRoleDefFull,
 			Description: "Full agent permissions",
 			ScopeType:   store.RoleScopeSystem,
-			Revision:    3, // R3: drop artifact.update (Reserved, ptone/scion#3652); R2: artifact.create, artifact.update via project:artifact:write
+			Revision:    4, // R4: skill.create, skill.update via project:skill:write (ptone/scion#8734); R3: drop artifact.update (Reserved, ptone/scion#3652); R2: artifact.create, artifact.update via project:artifact:write
 			Permissions: agentRolePermissionIDs(AgentRoleFull),
 		},
 	}
@@ -332,6 +332,7 @@ func projectOwnerPermissionIDs() []string {
 		// admin grant or a move, and never a user-owned artifact).
 		"artifact.create",
 		"artifact.read",
+		"artifact.request_review",
 		"artifact.steward",
 		// Agent lifecycle and operations — human control-plane permissions.
 		// Agent-self credential permissions (status_update, log_append,
@@ -376,6 +377,9 @@ func projectOwnerPermissionIDs() []string {
 		// checked; in the default off mode this permission alone authorizes
 		// assignment of project-scoped service accounts.
 		"gcp_service_account.assign",
+		// GitHub App triggers (comment action and project source settings; ptone/scion#8090)
+		"github_trigger.comment",
+		"github_trigger.configure",
 		// Harness config management
 		"harness_config.create",
 		"harness_config.delete",
@@ -391,14 +395,20 @@ func projectOwnerPermissionIDs() []string {
 		"project.delete",
 		"project.list",
 		"project.manage",
+		"project.manage_message_policies",
+		"project.manage_system_one_instances",
+		"system_one.evaluate",
 		// project.manage_visitors: grant and revoke visitor access for
 		// federated accounts (owners and admins, not members).
 		"project.manage_visitors",
 		"project.read",
+		"project.read_message_policies",
 		"project.secret_read",
 		// Project owners hold project.set_messaging_policy; the messaging
 		// policy handler also applies the direct-owner rule.
 		"project.set_messaging_policy",
+		"project.trajectory.force_delete",
+		"project.trajectory.read",
 		"project.update",
 		// Scheduled event management
 		"scheduled_event.create",
@@ -419,6 +429,18 @@ func projectOwnerPermissionIDs() []string {
 		"template.list",
 		"template.read",
 		"template.update",
+		// Trigger and webhook endpoint management
+		"trigger.create",
+		"trigger.delete",
+		"trigger.list",
+		"trigger.read",
+		"trigger.update",
+		"webhook_endpoint.create",
+		"webhook_endpoint.delete",
+		"webhook_endpoint.list",
+		"webhook_endpoint.read",
+		"webhook_endpoint.send",
+		"webhook_endpoint.update",
 	}
 }
 
@@ -445,6 +467,7 @@ func projectAdminPermissionIDs() []string {
 		// an explicit grant, not to project roles (design D7).
 		"artifact.create",
 		"artifact.read",
+		"artifact.request_review",
 		// Agent lifecycle and operations (no delete, no set_message_mode,
 		// no agent-self credential permissions, no attach — see
 		// projectOwnerPermissionIDs for the rationale)
@@ -471,6 +494,9 @@ func projectAdminPermissionIDs() []string {
 		// checked; in the default off mode this permission alone authorizes
 		// assignment of project-scoped service accounts.
 		"gcp_service_account.assign",
+		// GitHub App triggers (comment action and project source settings; ptone/scion#8090)
+		"github_trigger.comment",
+		"github_trigger.configure",
 		// Harness config management (no delete)
 		"harness_config.create",
 		"harness_config.list",
@@ -480,9 +506,15 @@ func projectAdminPermissionIDs() []string {
 		"project.chat_post",
 		"project.list",
 		"project.manage",
+		"project.manage_message_policies",
+		"project.manage_system_one_instances",
+		"system_one.evaluate",
 		"project.manage_visitors",
 		"project.read",
+		"project.read_message_policies",
 		"project.secret_read",
+		"project.trajectory.force_delete",
+		"project.trajectory.read",
 		"project.update",
 		// Scheduled event management (no delete)
 		"scheduled_event.create",
@@ -500,6 +532,16 @@ func projectAdminPermissionIDs() []string {
 		"template.list",
 		"template.read",
 		"template.update",
+		// Trigger and webhook endpoint management (no delete)
+		"trigger.create",
+		"trigger.list",
+		"trigger.read",
+		"trigger.update",
+		"webhook_endpoint.create",
+		"webhook_endpoint.list",
+		"webhook_endpoint.read",
+		"webhook_endpoint.send",
+		"webhook_endpoint.update",
 	}
 }
 
@@ -524,6 +566,7 @@ func projectMemberCuratedPermissionIDs() []string {
 		// an explicit grant, not to project roles (design D7).
 		"artifact.create",
 		"artifact.read",
+		"artifact.request_review",
 		// Agent operations (create, read, list)
 		"agent.create",
 		"agent.list",
@@ -535,6 +578,8 @@ func projectMemberCuratedPermissionIDs() []string {
 		// checked; in the default off mode this permission alone authorizes
 		// assignment of project-scoped service accounts.
 		"gcp_service_account.assign",
+		// GitHub App triggers (comment action only; configure is owner/admin; ptone/scion#8090)
+		"github_trigger.comment",
 		// Harness config (create, read, list)
 		"harness_config.create",
 		"harness_config.list",
@@ -545,6 +590,7 @@ func projectMemberCuratedPermissionIDs() []string {
 		"project.chat_post",
 		"project.list",
 		"project.read",
+		"project.read_message_policies",
 		// Scheduled events (create, read, list)
 		"scheduled_event.create",
 		"scheduled_event.list",
@@ -552,10 +598,20 @@ func projectMemberCuratedPermissionIDs() []string {
 		// Skills (read, list — no skill.create)
 		"skill.list",
 		"skill.read",
+		// Standalone System One evaluation (requires project opt-in)
+		"system_one.evaluate",
 		// Templates (create, read, list)
 		"template.create",
 		"template.list",
 		"template.read",
+		// Triggers and webhook endpoints (create, read, list, send; update is owner/admin only)
+		"trigger.create",
+		"trigger.list",
+		"trigger.read",
+		"webhook_endpoint.create",
+		"webhook_endpoint.list",
+		"webhook_endpoint.read",
+		"webhook_endpoint.send",
 	}
 }
 
@@ -568,6 +624,7 @@ func projectViewerPermissionIDs() []string {
 		"agent.read",
 		"project.list",
 		"project.read",
+		"project.read_message_policies",
 	}
 }
 
@@ -593,6 +650,16 @@ func projectVisitorPermissionIDs() []string {
 // authorization decisions route through the AK1 kernel using role
 // bindings — no legacy policy seeding is needed.
 func seedDefaultGroupsAndBindings(ctx context.Context, s store.Store) {
+	seedDefaultGroupsAndBindingsWithDefaultRole(ctx, s, "", false, false)
+}
+
+// seedDefaultGroupsAndBindingsWithDefaultRole creates the canonical hub-members
+// group if missing, migrates any legacy per-user SystemDefaultRoleCreatedBy
+// bindings back to hub-members membership, and (unless deferRoleBinding is
+// true) reconciles the hub-members group's system-scope role binding to match
+// defaultRole (falling back to hub-member with a warning when custom default
+// role resolution fails).
+func seedDefaultGroupsAndBindingsWithDefaultRole(ctx context.Context, s store.Store, defaultRole string, customEnabled, deferRoleBinding bool) {
 	// 1. Create hub-members group (skip if already exists)
 	group, err := s.GetGroupBySlug(ctx, "hub-members")
 	if err != nil {
@@ -613,40 +680,110 @@ func seedDefaultGroupsAndBindings(ctx context.Context, s store.Store) {
 		slog.Info("seeded hub-members group", "id", group.ID)
 	}
 
-	// 2. Create a system-scoped RoleBinding of hub-member role to the
-	// hub-members group. This single binding is the positive authority
-	// source for hub member permissions.
-	seedHubMemberRoleBinding(ctx, s, group.ID)
+	// 2. Migrate any legacy per-user SystemDefaultRoleCreatedBy sentinel bindings
+	// into hub-members group membership (idempotent).
+	if err := migrateSystemDefaultRoleBindings(ctx, s); err != nil {
+		slog.Warn("failed to migrate legacy system-default-role bindings", "error", err)
+	}
+
+	// 3. Ensure the hub-members group holds exactly one system-scope RoleBinding
+	// matching the effective default_user_role (custom role when enabled and
+	// eligible, otherwise built-in hub-member). Skipped when deferRoleBinding is
+	// true so ReconcileStartupAdminBindings after ApplySnapshot is the single
+	// startup writer on DB tier.
+	if !deferRoleBinding {
+		seedHubMemberRoleBinding(ctx, s, group.ID, defaultRole, customEnabled)
+	}
 }
 
-// seedHubMemberRoleBinding creates a system-scoped RoleBinding of the
-// hub-member role to the hub-members group. Idempotent — skips if the
-// binding already exists.
-func seedHubMemberRoleBinding(ctx context.Context, s store.Store, hubMembersGroupID string) {
-	rd, err := s.GetRoleDefinitionByName(ctx, store.SystemRoleHubMember, store.RoleScopeSystem)
+// seedHubMemberRoleBinding reconciles the hub-members group's system-scoped
+// RoleBinding to the single role resolved from defaultRole (falling back to
+// hub-member with the standard fallback warning). Idempotent — never creates
+// a second system binding on hub-members.
+func seedHubMemberRoleBinding(ctx context.Context, s store.Store, hubMembersGroupID, defaultRole string, customEnabled bool) {
+	targetRD, err := resolveHubMembersTargetRole(ctx, s, defaultRole, customEnabled, true)
 	if err != nil {
-		slog.Warn("hub-member role definition not found; cannot seed binding", "error", err)
+		slog.Warn("failed to resolve hub-members target role; cannot reconcile binding", "error", err)
 		return
 	}
 
-	_, err = s.CreateRoleBinding(ctx, &store.RoleBinding{
-		RoleDefinitionID: rd.ID,
-		PrincipalType:    store.RoleBindingPrincipalGroup,
-		PrincipalID:      hubMembersGroupID,
-		ScopeType:        store.RoleScopeSystem,
-		ScopeID:          "",
-		CreatedBy:        store.SystemReconcileCreatedBy,
+	var changed bool
+	err = s.WithTx(ctx, func(tx store.Store) error {
+		var txErr error
+		changed, txErr = reconcileHubMembersGroupBindingTx(ctx, tx, nil, hubMembersGroupID, targetRD, store.SystemReconcileCreatedBy, nil)
+		return txErr
 	})
 	if err != nil {
-		if errors.Is(err, store.ErrAlreadyExists) {
-			return // already seeded
-		}
-		slog.Warn("failed to seed hub-member role binding for hub-members group",
-			"group_id", hubMembersGroupID, "error", err)
+		slog.Warn("failed to reconcile hub-members role binding",
+			"group_id", hubMembersGroupID, "role", targetRD.Name, "error", err)
 		return
 	}
-	slog.Info("seeded hub-member role binding for hub-members group",
-		"group_id", hubMembersGroupID, "role_definition_id", rd.ID)
+	if changed {
+		slog.Info("reconciled hub-members role binding",
+			"group_id", hubMembersGroupID, "role", targetRD.Name, "role_definition_id", targetRD.ID)
+	}
+}
+
+// migrateSystemDefaultRoleBindings is an idempotent startup migration for
+// upgrades from the pre-U1 per-user SystemDefaultRoleCreatedBy mechanism. For
+// each user holding a direct system-scope RoleBinding with
+// CreatedBy == store.SystemDefaultRoleCreatedBy, it re-adds active member users
+// to the canonical hub-members group and deletes the sentinel binding(s).
+func migrateSystemDefaultRoleBindings(ctx context.Context, st store.Store) error {
+	bindings, err := st.ListRoleBindingsForScope(ctx, store.RoleScopeSystem, "")
+	if err != nil {
+		return fmt.Errorf("list system role bindings: %w", err)
+	}
+
+	byUser := make(map[string][]string)
+	for _, b := range bindings {
+		if b == nil || b.PrincipalType != store.RoleBindingPrincipalUser || b.CreatedBy != store.SystemDefaultRoleCreatedBy {
+			continue
+		}
+		byUser[b.PrincipalID] = append(byUser[b.PrincipalID], b.ID)
+	}
+	if len(byUser) == 0 {
+		return nil
+	}
+
+	migratedUsers := 0
+	deletedBindings := 0
+	for userID, bindingIDs := range byUser {
+		err := st.WithTx(ctx, func(tx store.Store) error {
+			u, err := tx.GetUser(ctx, userID)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return fmt.Errorf("get user %s: %w", userID, err)
+			}
+			if err == nil && u != nil {
+				if err := tx.LockUserRow(ctx, userID, true); err != nil {
+					return err
+				}
+				if u.Role == store.UserRoleMember && u.Status != store.UserStatusInvited {
+					if err := ensureHubMembershipTx(ctx, tx, userID); err != nil {
+						return err
+					}
+				}
+			}
+			for _, bid := range bindingIDs {
+				if err := tx.DeleteRoleBinding(ctx, bid); err != nil && !errors.Is(err, store.ErrNotFound) {
+					return fmt.Errorf("delete sentinel binding %s: %w", bid, err)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			slog.Warn("failed to migrate legacy system-default-role bindings for user",
+				"user_id", userID, "error", err)
+			continue
+		}
+		migratedUsers++
+		deletedBindings += len(bindingIDs)
+	}
+	if deletedBindings > 0 {
+		slog.Info("migrated legacy system-default-role bindings to hub-members group",
+			"users", migratedUsers, "deleted_bindings", deletedBindings)
+	}
+	return nil
 }
 
 // seedDevUser ensures the development pseudo-user exists in the store.
@@ -1050,12 +1187,26 @@ func hubAdminPermissionIDs() []string {
 		"scheduled_event.create": true,
 		"scheduled_event.delete": true,
 		"scheduled_event.update": true,
+		// Trigger and webhook endpoint management (hub-wide visibility and control)
+		"trigger.read":            true,
+		"trigger.list":            true,
+		"trigger.create":          true,
+		"trigger.delete":          true,
+		"trigger.update":          true,
+		"webhook_endpoint.read":   true,
+		"webhook_endpoint.list":   true,
+		"webhook_endpoint.create": true,
+		"webhook_endpoint.update": true,
+		"webhook_endpoint.send":   true,
+		"webhook_endpoint.delete": true,
 		// hub.federation.read, hub.federation.update and
 		// hub.teams_manifest.update are Reserved: no route checks them
 		// (ptone/scion#4229).
 		"hub.teams_manifest.read": true,
 		"hub.github_app.read":     true,
 		"hub.github_app.update":   true,
+		"hub.jira.read":           true,
+		"hub.jira.update":         true,
 		"hub.metrics.read":        true,
 		"hub.validate.execute":    true,
 		// Hub-level environment variables: list only. Writes and every
@@ -1075,14 +1226,23 @@ func hubAdminPermissionIDs() []string {
 		"role_binding.create": true,
 		"role_binding.delete": true,
 		// Project oversight
-		"project.read":      true,
-		"project.list":      true,
-		"project.update":    true,
-		"project.chat_post": true,
+		"project.read":                        true,
+		"project.list":                        true,
+		"project.update":                      true,
+		"project.chat_post":                   true,
+		"project.manage_message_policies":     true,
+		"project.manage_system_one_instances": true,
+		"system_one.evaluate":                 true,
+		"project.read_message_policies":       true,
+		"project.trajectory.force_delete":     true,
+		"project.trajectory.read":             true,
 		// Project visitor grants (ptone/scion#4603). Granting and changing
 		// a grant's window also need every permission of the
 		// project-visitor role on the project (non-amplification).
 		"project.manage_visitors": true,
+		// Pre-start hooks run inside every agent of a project, so writing
+		// them is held here and by no built-in project role.
+		"project.manage_pre_start_hooks": true,
 		// Skill registries
 		"skill.read":          true,
 		"skill.list":          true,
@@ -1091,6 +1251,14 @@ func hubAdminPermissionIDs() []string {
 		"skill.delete":        true,
 		"skill.register":      true,
 		"skill.create_global": true,
+		"skill.update_global": true,
+		"skill.delete_global": true,
+		// Global template catalog (global twins only — plain template.* stay
+		// out of hub-admin so it does not gain non-member project template
+		// write authority; ptone/scion#1713)
+		"template.create_global": true,
+		"template.update_global": true,
+		"template.delete_global": true,
 		// Access constraints — full operator control.
 		// hub-admin can read and administer access constraints so that
 		// operators who are not super-admins can manage them via the web UI.
@@ -1104,6 +1272,13 @@ func hubAdminPermissionIDs() []string {
 		"agent.delegation.list":              true,
 		"agent.delegation.read":              true,
 		"agent.delegation.revoke_all":        true,
+		// System One provider instance administration (ptone/scion#8044).
+		"system_one_instance.read":    true,
+		"system_one_instance.create":  true,
+		"system_one_instance.delete":  true,
+		"system_one_instance.execute": true,
+		// Admin-managed Runtime Broker registration and approval (ptone/scion#7829).
+		"broker.manage": true,
 	}
 
 	var ids []string
@@ -1122,6 +1297,11 @@ func hubAdminPermissionIDs() []string {
 func globalCatalogAuthorPermissionIDs() []string {
 	return []string{
 		"skill.create_global",
+		"skill.delete_global",
+		"skill.update_global",
+		"template.create_global",
+		"template.delete_global",
+		"template.update_global",
 	}
 }
 
@@ -1193,6 +1373,12 @@ func BackfillRoleBindings(ctx context.Context, s store.Store) error {
 	// Remove role bindings and child-group edges that name a project members
 	// group. Each removal is handled independently of the owner clear above.
 	removeProjectMembersGroupReferences(ctx, s, membersGroups)
+
+	// Reconcile project members group rows against active project-scoped role
+	// bindings (ptone/scion#2723): removes stale members (including removed
+	// creators), adds missing members, and normalizes legacy role=owner rows
+	// to role=member.
+	reconcileProjectMembersGroups(ctx, s, membersGroups)
 
 	if listErr != nil {
 		errs = append(errs, fmt.Errorf("list project members groups: %w", listErr))
@@ -1602,6 +1788,19 @@ func backfillSuperAdminBinding(ctx context.Context, s store.Store, userID string
 	return true, nil
 }
 
+// reconcileApplyDefaultUserRoleGrants applies the configured default user role
+// grants after the startup reconciler demotes an admin. Invited users are
+// skipped (placeholder role). Best-effort: errors are logged.
+func reconcileApplyDefaultUserRoleGrants(ctx context.Context, s store.Store, u *store.User, defaultRole string, customDefaultRoleEnabled bool) {
+	if u.Status == store.UserStatusInvited {
+		return
+	}
+	if err := applyDefaultUserRoleGrants(ctx, s, u.ID, u.Role, defaultRole, customDefaultRoleEnabled); err != nil {
+		slog.Warn("failed to apply default user role grants during super-admin reconciliation",
+			"user_id", u.ID, "role", u.Role, "default_role", defaultRole, "error", err)
+	}
+}
+
 // reconcileSyncHubRoleGrants syncs hub role grants after the startup
 // reconciler changed a user's role. Invited users are skipped (placeholder
 // role). Best-effort: errors are logged.
@@ -1771,7 +1970,7 @@ func reconcileSkipsUser(u *store.User) bool {
 		slog.Warn("super-admin reconciliation: unrecognized user kind; leaving the user untouched", "user_id", u.ID, "error", err)
 		return true
 	}
-	return !k.isHuman()
+	return !k.IsHuman()
 }
 
 // ReconcileSuperAdminBindings ensures bidirectional consistency between
@@ -1802,6 +2001,10 @@ func reconcileSkipsUser(u *store.User) bool {
 //
 // This is called after BackfillRoleBindings and is idempotent.
 func ReconcileSuperAdminBindings(ctx context.Context, s store.Store, adminEmails []string, defaultRole string) (demotionSafe bool, err error) {
+	return reconcileSuperAdminBindings(ctx, s, adminEmails, defaultRole, false)
+}
+
+func reconcileSuperAdminBindings(ctx context.Context, s store.Store, adminEmails []string, defaultRole string, customDefaultRoleEnabled bool) (demotionSafe bool, err error) {
 	// Demotion lands on the configured default role, exactly like login-time
 	// demotion in determineUserRole.
 	demoteTo := normalizedDefaultRole(defaultRole)
@@ -1997,7 +2200,7 @@ func ReconcileSuperAdminBindings(ctx context.Context, s store.Store, adminEmails
 							"user_id", u.ID, "error", err)
 					} else {
 						demoted++
-						reconcileSyncHubRoleGrants(ctx, s, u)
+						reconcileApplyDefaultUserRoleGrants(ctx, s, u, defaultRole, customDefaultRoleEnabled)
 					}
 				}
 				// Delete orphaned super-admin bindings for users NOT in adminEmails.
@@ -2072,6 +2275,7 @@ func seedLimitDefinitions(ctx context.Context, s store.Store) {
 		defaultValue int64
 	}{
 		{store.LimitMaxAgentsPerProject, "agent", "count", "Maximum agents per project", 0},
+		{store.LimitMaxNeverSuspendAgentsPerProject, "agent", "count", "Maximum never-suspend agents per project", 0},
 		{store.LimitMaxProjectsPerUser, "project", "count", "Maximum projects per user", 0},
 		{store.LimitMaxMembersPerGroup, "group", "count", "Maximum members per group", 0},
 		{store.LimitMaxAgentsPerBroker, "agent", "count", "Maximum concurrently live agents per runtime broker (crash-prevention ceiling, ptone/scion#1303)", 100},
@@ -2079,6 +2283,28 @@ func seedLimitDefinitions(ctx context.Context, s store.Store) {
 
 	for _, lim := range systemLimits {
 		seedLimitDefinition(ctx, s, lim.name, lim.resourceType, lim.unit, lim.description, lim.defaultValue)
+	}
+}
+
+// seedTokenBudgetLimitDefinitions idempotently seeds the eight raw-token budget
+// limit definitions (six non-group + two pooled user-group limits; Tokenomics
+// P3.1/P3.3, §4.4) from the canonical spec table. All default to 0 (unlimited).
+// Invoked when tokenomics.token_budgets is enabled (at startup and on live
+// OFF->ON toggle via ApplySnapshot) so Hubs with the experiment off see no
+// schema/list changes (D5).
+func seedTokenBudgetLimitDefinitions(ctx context.Context, s store.Store) {
+	for _, spec := range store.UsageBudgetLimitSpecsByResourceType(store.LimitResourceTypeLLMTokens) {
+		seedLimitDefinition(ctx, s, spec.Name, spec.ResourceType, spec.Unit, spec.Description, 0)
+	}
+}
+
+// seedCostBudgetLimitDefinitions idempotently seeds the eight estimated USD
+// cost budget limit definitions (Tokenomics P9.2b, contract C4) from the
+// canonical spec table. All default to 0 (unlimited). Invoked when both
+// tokenomics.token_budgets and tokenomics.pricing are enabled.
+func seedCostBudgetLimitDefinitions(ctx context.Context, s store.Store) {
+	for _, spec := range store.UsageBudgetLimitSpecsByResourceType(store.LimitResourceTypeLLMCost) {
+		seedLimitDefinition(ctx, s, spec.Name, spec.ResourceType, spec.Unit, spec.Description, 0)
 	}
 }
 
@@ -2318,9 +2544,13 @@ func removeHubMembershipTx(ctx context.Context, tx store.Store, userID string) e
 // role, and is idempotent. Call it after (or in the same transaction as)
 // persisting User.Role. st may be a transaction store.
 //
-//	member → ensure hub-members membership; delete hub-viewer binding(s)
-//	viewer → remove hub-members membership; ensure an unconditional hub-viewer binding
-//	admin  → delete hub-viewer binding(s); hub-members membership is left as-is
+//	member → ensure hub-members membership; delete hub-viewer binding(s).
+//	viewer → remove hub-members membership; ensure an unconditional hub-viewer binding.
+//	admin  → delete hub-viewer binding(s); hub-members membership is left as-is.
+//
+// Custom default user roles (server.auth.default_user_role) are bound directly
+// to the hub-members group, so member users inherit them via group membership
+// without per-user sentinel bindings.
 //
 // The super-admin binding is NOT handled here; the existing super-admin
 // ensure/delete paths own it. createdBy records provenance on a newly created
@@ -2346,6 +2576,23 @@ func syncHubRoleGrants(ctx context.Context, st store.Store, userID, role, create
 	default:
 		return fmt.Errorf("sync hub role grants: unsupported role %q", role)
 	}
+}
+
+// applyDefaultUserRoleGrants applies the hub-level membership/grants on initial
+// user creation, invited-user activation, or admin demotion.
+//
+// Custom default user roles live on the canonical hub-members group binding, so
+// this function manages only group membership / built-in viewer bindings:
+//   - admin  → syncHubRoleGrants(admin)
+//   - viewer → syncHubRoleGrants(viewer) (removed from hub-members; hub-viewer binding)
+//   - member → syncHubRoleGrants(member) (added to hub-members; inherits whatever role
+//     is bound to hub-members, whether hub-member or a configured custom role)
+func applyDefaultUserRoleGrants(ctx context.Context, st store.Store, userID, userRole, defaultRole string, _ bool) error {
+	targetRole := userRole
+	if targetRole != store.UserRoleAdmin && targetRole != store.UserRoleMember && targetRole != store.UserRoleViewer {
+		targetRole = normalizedDefaultRole(defaultRole)
+	}
+	return syncHubRoleGrants(ctx, st, userID, targetRole, store.SystemReconcileCreatedBy)
 }
 
 // hubViewerBindingsForUser returns the user's system-scoped hub-viewer role

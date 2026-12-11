@@ -20,6 +20,7 @@ import (
 	"entgo.io/ent"
 	"entgo.io/ent/dialect/entsql"
 	"entgo.io/ent/schema"
+	"entgo.io/ent/schema/edge"
 	"entgo.io/ent/schema/field"
 	"entgo.io/ent/schema/index"
 	"github.com/google/uuid"
@@ -58,6 +59,8 @@ func (ScheduledEvent) Fields() []ent.Field {
 			Default(uuid.New).
 			Immutable(),
 		field.UUID("project_id", uuid.UUID{}),
+		field.String("name").
+			Optional(),
 		field.String("event_type").
 			NotEmpty(),
 		field.Time("fire_at"),
@@ -74,9 +77,22 @@ func (ScheduledEvent) Fields() []ent.Field {
 			Optional(),
 		field.String("schedule_id").
 			Optional(),
+		field.Bool("manual").
+			Default(false),
 		field.Time("created").
 			Default(time.Now).
 			Immutable(),
+	}
+}
+
+// Edges of the ScheduledEvent.
+func (ScheduledEvent) Edges() []ent.Edge {
+	return []ent.Edge{
+		// An exec event's run record (ptone/scion#7883); deleting the
+		// event deletes its run (ON DELETE CASCADE on the run's event_id).
+		edge.To("exec_run", ScheduledExecRun.Type).
+			Unique().
+			Annotations(entsql.OnDelete(entsql.Cascade)),
 	}
 }
 

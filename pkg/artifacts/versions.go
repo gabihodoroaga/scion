@@ -70,6 +70,14 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if req.FromAttachment != "" {
+		s.handlePublishFromAttachment(w, r, req)
+		return
+	}
+	if req.ScopeRef != "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "scopeRef applies only with fromAttachment; use scope")
+		return
+	}
 	kind, ref, home, ok := s.host.Principal(ctx)
 	if !ok {
 		if s.writeMissingScope(w, r) {
@@ -106,7 +114,7 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	b, ok := s.backend()
 	if !ok {
-		writeError(w, http.StatusServiceUnavailable, "unavailable", "artifact storage is not configured")
+		writeBackendUnavailable(w, b, "artifact storage is not configured")
 		return
 	}
 	if !validateManifest(w, req, b.currentLimits(ctx)) {
@@ -120,11 +128,18 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "bad_request", fmt.Sprintf("title must be valid UTF-8 of at most %d characters", maxTitleRunes))
 		return
 	}
+	now := time.Now().UTC()
+	limits := b.currentLimits(ctx)
+	expiresAt, explicitExpiry, expErr := resolvePublishExpiry(kind, req.ExpiresIn, limits, now)
+	if expErr != "" {
+		writeError(w, http.StatusBadRequest, "bad_request", expErr)
+		return
+	}
 
 	if key != "" {
 		existing, err := b.store.GetArtifactByKey(ctx, ScopeKindProject, scope, kind, ref, key)
 		if err == nil {
-			s.appendVersion(w, r, b, existing, req, &permitted)
+			s.appendVersionWithExpiry(w, r, b, existing, req, &permitted, explicitExpiry, expiresAt, limits.DefaultRetention)
 			return
 		}
 		if !errors.Is(err, ErrNotFound) {
@@ -138,11 +153,10 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, CodeNothingToReview, "a review needs an artifact with a published version")
 		return
 	}
-	now := time.Now().UTC()
 	a := &Artifact{
 		ID: uuid.NewString(), ScopeKind: ScopeKindProject, ScopeRef: scope,
 		OwnerKind: kind, OwnerRef: ref, Key: key, Title: title, CreatedAt: now, UpdatedAt: now,
-		ExpiresAt: retentionExpiry(b.currentLimits(ctx), now),
+		ExpiresAt: expiresAt,
 	}
 	// The delegating user of an agent creating the artifact, resolved by
 	// the host from the agent's delegation chain (ptone/scion#6028); never
@@ -160,12 +174,12 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 	if sg, ok := s.sponsorReviewGrant(r, a, now); ok {
 		grants = append(grants, sg)
 	}
-	err := b.store.CreatePending(ctx, a, v, files, grants)
+	err := b.store.CreatePending(ctx, a, v, files, grants, publishExpiryOption(explicitExpiry, expiresAt, kind, ref))
 	if errors.Is(err, ErrConflict) {
 		// Another publish took the key first: append to its artifact.
 		existing, lookErr := b.store.GetArtifactByKey(ctx, ScopeKindProject, scope, kind, ref, key)
 		if lookErr == nil {
-			s.appendVersion(w, r, b, existing, req, &permitted)
+			s.appendVersionWithExpiry(w, r, b, existing, req, &permitted, explicitExpiry, expiresAt, limits.DefaultRetention)
 			return
 		}
 		err = lookErr
@@ -175,6 +189,9 @@ func (s *Service) handleCreate(w http.ResponseWriter, r *http.Request) {
 		s.logVersionError(r, a, v.Seq, logReasonStoreError)
 		writeError(w, http.StatusInternalServerError, "internal", "could not record the artifact")
 		return
+	}
+	if explicitExpiry {
+		s.logPublishExpiry(r, a, expiresAt)
 	}
 	s.logAllowed(r, logEntry{action: logActionCreated, artifact: a, seq: v.Seq, authority: logAuthorityOwner})
 	s.logSponsorReviewGrants(r, a, grants)
@@ -187,8 +204,16 @@ func (s *Service) handleCreateVersion(w http.ResponseWriter, r *http.Request, id
 	if !ok {
 		return
 	}
+	if req.FromAttachment != "" || req.ScopeRef != "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "fromAttachment and scopeRef apply only on POST /api/v1/artifacts")
+		return
+	}
 	if req.Title != "" || req.Key != "" || req.Scope != "" {
 		writeError(w, http.StatusBadRequest, "bad_request", "title, key and scope apply only when creating an artifact")
+		return
+	}
+	if req.ExpiresIn != "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "expiresIn applies only when creating an artifact or publishing by key")
 		return
 	}
 	b, a, _, ok := s.writableArtifact(w, r, id)
@@ -208,6 +233,10 @@ func (s *Service) handleCreateVersion(w http.ResponseWriter, r *http.Request, id
 // permitted, when not nil, is the caller's Host.Permits answer for
 // artifact.create in a's home scope, already asked.
 func (s *Service) appendVersion(w http.ResponseWriter, r *http.Request, b backend, a *Artifact, req *CreateVersionRequest, permitted *bool) {
+	s.appendVersionWithExpiry(w, r, b, a, req, permitted, false, nil, 0)
+}
+
+func (s *Service) appendVersionWithExpiry(w http.ResponseWriter, r *http.Request, b backend, a *Artifact, req *CreateVersionRequest, permitted *bool, explicitExpiry bool, expiresAt *time.Time, defaultRetention time.Duration) {
 	ctx := r.Context()
 	kind, ref, _, _ := s.host.Principal(ctx)
 	var access writeAccess
@@ -235,6 +264,16 @@ func (s *Service) appendVersion(w http.ResponseWriter, r *http.Request, b backen
 		writeError(w, http.StatusConflict, CodeNothingToReview, "a review needs an artifact with a published version")
 		return
 	}
+	if explicitExpiry {
+		if a.OwnerKind != kind || a.OwnerRef != ref {
+			writeError(w, http.StatusForbidden, "forbidden", "only the artifact owner may set expiry at publish time")
+			return
+		}
+		if kind == PrincipalKindAgent && defaultRetention > 0 && expiryLengthens(a.ExpiresAt, expiresAt) {
+			writeError(w, http.StatusBadRequest, "bad_request", "cannot lengthen an artifact's expiry when the hub has a default retention")
+			return
+		}
+	}
 	// The open-review check runs after authorization and before the
 	// version number is taken (ptone/scion#6849); reviews are not checked.
 	var warnings []string
@@ -258,7 +297,7 @@ func (s *Service) appendVersion(w http.ResponseWriter, r *http.Request, b backen
 		}
 	}
 	v, files := pendingVersion(a.ID, req, kind, ref, time.Now().UTC(), current)
-	err = b.store.CreateVersion(ctx, v, files, MaxPendingVersions)
+	err = b.store.CreateVersion(ctx, v, files, MaxPendingVersions, publishExpiryOption(explicitExpiry, expiresAt, kind, ref))
 	switch {
 	case errors.Is(err, ErrAttachmentNotShareable):
 		writeAttachmentNotShareable(w)
@@ -275,6 +314,12 @@ func (s *Service) appendVersion(w http.ResponseWriter, r *http.Request, b backen
 		s.logVersionError(r, a, v.Seq, logReasonStoreError)
 		writeError(w, http.StatusInternalServerError, "internal", "could not record the version")
 		return
+	}
+	if explicitExpiry {
+		updated := *a
+		updated.ExpiresAt = expiresAt
+		a = &updated
+		s.logPublishExpiry(r, a, expiresAt)
 	}
 	s.logVersion(r, logActionVersionCreated, a, v.Seq, access)
 	writePending(w, a, v, files, warnings...)
@@ -571,11 +616,20 @@ func (s *Service) canWriteErr(ctx context.Context, b backend, a *Artifact) (writ
 // rule, and ptone/scion#5548's bounded review grant, which must not read
 // on its own, depends on it.
 func (s *Service) canWritePermittedErr(ctx context.Context, b backend, a *Artifact, permitted bool) (writeAccess, error) {
-	kind, ref, _, ok := s.host.Principal(ctx)
+	return canWriteWith(ctx, s.host, a, time.Now(), permitted, func() ([]Grant, error) {
+		return b.store.ListGrants(ctx, a.ID)
+	})
+}
+
+// canWriteWith evaluates the single write/review-access decision for host on
+// artifact a at now, given permitted = host.Permits(ctx, a.ScopeRef,
+// PermissionCreate). grants loads a's grants only if ownership does not
+// already decide it.
+func canWriteWith(ctx context.Context, host Host, a *Artifact, now time.Time, permitted bool, grants func() ([]Grant, error)) (writeAccess, error) {
+	kind, ref, _, ok := host.Principal(ctx)
 	if !ok {
 		return accessNone, nil
 	}
-	now := time.Now()
 	if a.ExpiresAt != nil && !now.Before(*a.ExpiresAt) {
 		return accessNone, nil
 	}
@@ -585,15 +639,15 @@ func (s *Service) canWritePermittedErr(ctx context.Context, b backend, a *Artifa
 	if kind == a.OwnerKind && ref == a.OwnerRef {
 		return accessOwner, nil
 	}
-	grants, err := b.store.ListGrants(ctx, a.ID)
+	gs, err := grants()
 	if err != nil {
 		return accessNone, err
 	}
-	if grantAllows(ctx, s.host, a, grants, now, kind, ref, grantsForWrite, PermissionCreate, false) {
+	if grantAllows(ctx, host, a, gs, now, kind, ref, grantsForWrite, PermissionCreate, false) {
 		return accessWriteGrant, nil
 	}
-	if grantAllows(ctx, s.host, a, grants, now, kind, ref, grantsForReview, PermissionCreate, false) &&
-		canReadWith(ctx, s.host, a, func() ([]Grant, error) { return grants, nil }) {
+	if grantAllows(ctx, host, a, gs, now, kind, ref, grantsForReview, PermissionCreate, false) &&
+		canReadWithAt(ctx, host, a, now, func() ([]Grant, error) { return gs, nil }) {
 		return accessReviewGrant, nil
 	}
 	return accessNone, nil
@@ -693,6 +747,7 @@ func (s *Service) handlePutFile(w http.ResponseWriter, r *http.Request, id strin
 		writeError(w, http.StatusBadRequest, "size_mismatch", "Content-Length does not match the manifest")
 		return
 	}
+	ExtendUploadDeadlines(ctx, w, f.Size)
 	spool, err := spoolBody(r.Body, f.Size)
 	if errors.Is(err, errTooLarge) {
 		writeError(w, http.StatusBadRequest, "size_mismatch", "the body is larger than the manifest says")
@@ -817,6 +872,25 @@ func (s *Service) handleFinalize(w http.ResponseWriter, r *http.Request, id stri
 			return
 		}
 	}
+	// Before claiming/committing a review, check whether a user-suspended
+	// owning agent should trigger a wake-confirmation offer (ptone/scion#8946).
+	// The pending version stays intact so the client can retry with wake=true
+	// (confirmed) or without offer_wake (declined).
+	if v.Kind == VersionKindReview && freq.OfferWake && !freq.Wake {
+		if offer := s.offerReviewWake(ctx, a, v); offer != nil {
+			writeJSON(w, http.StatusConflict, errorResponse{Error: errorBody{
+				Code:    "agent_not_running",
+				Message: fmt.Sprintf("Agent %q is suspended", offer.AgentSlug),
+				Details: map[string]any{
+					"agentId":   offer.AgentID,
+					"agentSlug": offer.AgentSlug,
+					"phase":     offer.Phase,
+					"canWake":   true,
+				},
+			}})
+			return
+		}
+	}
 	// Claim the version before any remote fetch, so that one finalize
 	// request completes it and concurrent ones answer 409 at once.
 	claim, err := b.store.ClaimFinalize(ctx, a.ID, seq, time.Now().Add(-staleFinalizeClaim))
@@ -845,7 +919,13 @@ func (s *Service) handleFinalize(w http.ResponseWriter, r *http.Request, id stri
 		}
 	}
 	extra, warnings := s.finalizeExtras(w, r.WithContext(work), b, v, files)
-	updated, err := b.store.FinalizeVersion(work, a.ID, seq, claim, extra, base)
+	priorWasReview := false
+	if v.Kind == VersionKindPublish && a.OwnerKind == PrincipalKindUser && a.CurrentSeq > 0 && s.inboxHintsActive(work) {
+		if prior, perr := b.store.GetVersion(work, a.ID, a.CurrentSeq); perr == nil && prior.Kind == VersionKindReview {
+			priorWasReview = true
+		}
+	}
+	updated, finEffects, err := b.store.FinalizeVersionWithEffects(work, a.ID, seq, claim, extra, base)
 	if errors.Is(err, ErrStaleBase) {
 		// A version was published between the review check and now.
 		s.discardStaleReview(w, r, b, a, seq, claim)
@@ -887,10 +967,23 @@ func (s *Service) handleFinalize(w http.ResponseWriter, r *http.Request, id stri
 		writeError(w, http.StatusInternalServerError, "internal", "could not read the version")
 		return
 	}
+	var delivery *ReviewDeliveryInfo
 	if ready.Kind == VersionKindReview {
-		s.notifyReview(ctx, updated, ready, access)
+		delivery = s.notifyReviewWithDelivery(ctx, w, updated, ready, access, freq.Wake)
+		if ready.CreatedByKind == PrincipalKindUser && ready.CreatedByRef != "" {
+			if finEffects.FulfilledRequestID != "" {
+				if notifier, ok := s.host.(ReviewRequestNotifier); ok {
+					notifier.RequestClosed(ctx, updated.ID, ready.CreatedByRef)
+				}
+			}
+			if finEffects.FulfilledRequestID != "" || finEffects.DraftDeleted {
+				s.notifyInboxChanged(ctx, ready.CreatedByRef)
+			}
+		}
+	} else if priorWasReview && updated.CurrentSeq == seq && updated.OwnerKind == PrincipalKindUser {
+		s.notifyInboxChanged(ctx, updated.OwnerRef)
 	}
-	writeJSON(w, http.StatusOK, ArtifactResponse{Artifact: artifactInfo(updated), Version: versionInfo(ready, files), Warnings: warnings})
+	writeJSON(w, http.StatusOK, ArtifactResponse{Artifact: artifactInfo(updated), Version: versionInfo(ready, files), Warnings: warnings, ReviewDelivery: delivery})
 }
 
 // maxFinalizeBodyBytes caps the JSON body of a finalize request.
@@ -1009,7 +1102,7 @@ func (s *Service) handleListVersions(w http.ResponseWriter, r *http.Request, id 
 			resp.Discarded = append(resp.Discarded, discardedVersionInfo(&versions[i]))
 			continue
 		}
-		vi := versionInfo(&versions[i], nil)
+		vi := s.versionInfoForViewer(r.Context(), b, &versions[i], nil)
 		vi.Files = nil
 		resp.Versions = append(resp.Versions, *vi)
 	}
@@ -1046,10 +1139,22 @@ func (s *Service) handleGetVersion(w http.ResponseWriter, r *http.Request, id st
 		writeError(w, http.StatusInternalServerError, "internal", "could not read the version")
 		return
 	}
-	resp := ArtifactResponse{Artifact: artifactInfo(a), Version: versionInfo(v, files), ScopeDeleted: s.scopeDeleted(r.Context(), a)}
+	resp := ArtifactResponse{Artifact: artifactInfo(a), Version: s.versionInfoForViewer(r.Context(), b, v, files), ScopeDeleted: s.scopeDeleted(r.Context(), a)}
 	if !s.capabilities(w, r, b, a, &resp) {
 		return
 	}
+	currentIsReview := false
+	if v.Seq == a.CurrentSeq {
+		currentIsReview = v.Kind == VersionKindReview
+	} else if a.CurrentSeq > 0 {
+		cv, err := b.store.GetVersion(r.Context(), a.ID, a.CurrentSeq)
+		if err == nil && cv != nil {
+			currentIsReview = cv.Kind == VersionKindReview
+		} else if err != nil && !errors.Is(err, ErrNotFound) {
+			slog.WarnContext(r.Context(), "artifacts: get current version for reviewState failed", "artifact", a.ID, "seq", a.CurrentSeq, "error", err)
+		}
+	}
+	s.populateReviewState(r.Context(), b, a, currentIsReview, &resp)
 	resp.Archive = s.archiveInfo(r.Context(), b, files)
 	writeJSON(w, http.StatusOK, resp)
 }

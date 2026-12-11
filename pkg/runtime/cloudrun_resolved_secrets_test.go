@@ -16,6 +16,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,30 +26,32 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/stagedsecrets"
+	"github.com/GoogleCloudPlatform/scion/pkg/testutil"
 )
 
 // Placeholder values only; none of these are real credentials.
 const (
-	crTestEnvSecretValue  = "placeholder-env-secret-value"
-	crTestFileSecretValue = "placeholder-file-secret-content"
-	crTestFileTarget      = "/home/scion/.config/example/creds.json"
-	crTestVarSecretValue  = "placeholder-variable-secret-value"
+	crTestEnvSecretValue      = "placeholder-env-secret-value"
+	crTestFileSecretValue     = "placeholder-file-secret-content"
+	crTestFileTarget          = "/home/scion/.config/example/creds.json"
+	crTestOnDemandSecretValue = "placeholder-ondemand-secret-value"
 )
 
 func crTestResolvedSecrets() []api.ResolvedSecret {
 	return []api.ResolvedSecret{
 		{Name: "api-key", Type: "environment", Target: "EXAMPLE_API_KEY", Value: crTestEnvSecretValue},
 		{Name: "creds", Type: "file", Target: crTestFileTarget, Value: crTestFileSecretValue},
-		{Name: "region", Type: "variable", Target: "EXAMPLE_REGION", Value: crTestVarSecretValue},
+		// on_demand secrets are never delivered in env or staged blob.
+		{Name: "region", Type: "on_demand", Target: "EXAMPLE_REGION", Value: crTestOnDemandSecretValue},
 		// Collides with a key already in cfg.Env: cfg.Env must win.
 		{Name: "dup", Type: "environment", Target: "PRESET_KEY", Value: "from-secret"},
 	}
 }
 
 // assertResolvedSecretsInEnv checks that env carries the env-type secret as a
-// plain variable, the file- and variable-type secrets inside the
-// staged-secrets blob, and
-// that a secret never overrides a key already present in cfg.Env.
+// plain variable, the file-type secret inside the staged-secrets blob,
+// ignores on_demand secrets, and that a secret never overrides a key already
+// present in cfg.Env.
 func assertResolvedSecretsInEnv(t *testing.T, env map[string]string) {
 	t.Helper()
 	if got := env["EXAMPLE_API_KEY"]; got != crTestEnvSecretValue {
@@ -68,11 +71,15 @@ func assertResolvedSecretsInEnv(t *testing.T, env map[string]string) {
 	if len(staged.FileSecrets) != 1 || staged.FileSecrets[0].Target != crTestFileTarget {
 		t.Fatalf("staged file secrets: %d entries, want one entry for %s", len(staged.FileSecrets), crTestFileTarget)
 	}
-	if got := staged.VariableSecrets["EXAMPLE_REGION"]; got != crTestVarSecretValue {
-		t.Errorf("variable-type secret EXAMPLE_REGION not staged (present=%v)", got != "")
-	}
 	if _, ok := env["EXAMPLE_REGION"]; ok {
-		t.Error("variable-type secret EXAMPLE_REGION must not be a plain env var")
+		t.Error("on_demand secret EXAMPLE_REGION must not be a plain env var")
+	}
+	raw, err := base64.StdEncoding.DecodeString(blob)
+	if err != nil {
+		t.Fatalf("base64 decode %s: %v", stagedsecrets.EnvVar, err)
+	}
+	if strings.Contains(string(raw), crTestOnDemandSecretValue) {
+		t.Error("on_demand secret value must not appear in staged secrets blob")
 	}
 }
 
@@ -319,7 +326,7 @@ func TestCloudRunSandboxRun_OversizedSecretFailsWithName(t *testing.T) {
 	}
 }
 
-// The staged-blob error names the largest file/variable secret, not the
+// The staged-blob error names the largest file secret, not the
 // first or the smallest.
 func TestApplyResolvedSecretsToEnv_StagedErrorNamesLargestSecret(t *testing.T) {
 	big := strings.Repeat("x", sandboxMaxEnvArgBytes+1)
@@ -328,12 +335,12 @@ func TestApplyResolvedSecretsToEnv_StagedErrorNamesLargestSecret(t *testing.T) {
 		ResolvedSecrets: []api.ResolvedSecret{
 			{Name: "small-file", Type: "file", Target: "/home/scion/small.txt", Value: "tiny"},
 			{Name: "large-file", Type: "file", Target: "/home/scion/large.bin", Value: big},
-			{Name: "small-var", Type: "variable", Target: "SMALL_VAR", Value: "also-tiny"},
+			{Name: "ignored-ondemand", Type: "on_demand", Target: "IGNORED_OD", Value: big + big},
 		},
 	}
 	_, err := applyResolvedSecretsToEnv(&cfg, sandboxEnvLimit, sandboxRuntimeEnvKeys...)
 	checkSizeError(t, err, `"large-file"`, "xxxxxxxx")
-	for _, small := range []string{`"small-file"`, `"small-var"`} {
+	for _, small := range []string{`"small-file"`, `"ignored-ondemand"`} {
 		if strings.Contains(err.Error(), small) {
 			t.Errorf("error names %s; want only the largest secret", small)
 		}
@@ -406,7 +413,7 @@ func TestApplyResolvedSecretsToEnv_CollisionKeepsCfgEnv(t *testing.T) {
 	}
 	want := []string{"PRESET_KEY=from-env", "SAME_TARGET=second-value"}
 	if strings.Join(cfg.Env, "\n") != strings.Join(want, "\n") {
-		t.Errorf("Env = %q, want %q", cfg.Env, want)
+		t.Errorf("Env mismatch: %s", testutil.DiffEnvSlices(want, cfg.Env))
 	}
 }
 
@@ -519,5 +526,77 @@ func TestCloudRunSandboxRun_ErrorRedactsResolvedSecretValue(t *testing.T) {
 				t.Error("error output contains the staged secrets blob")
 			}
 		})
+	}
+}
+
+// TestCloudRunRun_FileSecretsUnderScionSecretsNotBlockedByReadOnlyMount
+// reproduces ptone/scion#7866: Cloud Run must not mount a read-only NFS
+// directory over /home/<user>/.scion/secrets, so file-type secrets targeting
+// ~/.scion/secrets/<file> (including nested subdirectories) are projected by
+// stagedsecrets.Write into the agent home without failing with EROFS.
+func TestCloudRunRun_FileSecretsUnderScionSecretsNotBlockedByReadOnlyMount(t *testing.T) {
+	fake := &fakeInstancesClient{getErr: notFoundErr()}
+	rt, cfg, agentDir := rollbackTestRun(t, fake, true)
+	cfg.UnixUsername = "scion"
+	cfg.ResolvedSecrets = []api.ResolvedSecret{
+		{Name: "API_TOKEN", Type: "file", Target: "~/.scion/secrets/api-token", Value: "token-body-7866"},
+		{Name: "SA_KEY", Type: "file", Target: "/home/scion/.scion/secrets/nested/sa.json", Value: `{"type":"service_account"}`},
+	}
+
+	if _, err := rt.Run(context.Background(), cfg); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	inst := fake.createReqs[0].Instance
+	for _, vm := range inst.Containers[0].VolumeMounts {
+		if vm.MountPath == "/home/scion/.scion/secrets" || strings.HasPrefix(vm.MountPath, "/home/scion/.scion/secrets/") {
+			t.Errorf("instance mounts %q at %q; /home/scion/.scion/secrets must stay writable in the agent home", vm.Name, vm.MountPath)
+		}
+	}
+	for _, v := range inst.Volumes {
+		if v.Name == "secrets" {
+			t.Errorf("instance defines unused volume %q (%v)", v.Name, v.GetNfs())
+		}
+	}
+	if _, err := os.Stat(filepath.Join(agentDir, "secrets-"+crTestAgentID)); !os.IsNotExist(err) {
+		t.Errorf("provisionCloudRunNFS created unused secrets directory (stat err=%v)", err)
+	}
+
+	env := crInstanceEnv(t, fake)
+	staged, err := stagedsecrets.Decode(env[stagedsecrets.EnvVar])
+	if err != nil {
+		t.Fatalf("decode %s: %v", stagedsecrets.EnvVar, err)
+	}
+
+	// Simulate sciontool init running stagedsecrets.Write against the agent's
+	// provisioned NFS home directory mounted at /home/scion.
+	homeOnShare := filepath.Join(agentDir, "home-"+crTestAgentID)
+	containerView := stagedsecrets.Staged{}
+	for _, fs := range staged.FileSecrets {
+		rel := strings.TrimPrefix(fs.Target, "/home/scion/")
+		if rel == fs.Target {
+			t.Fatalf("expected target %q under /home/scion/", fs.Target)
+		}
+		containerView.FileSecrets = append(containerView.FileSecrets, stagedsecrets.FileSecret{
+			Name:   fs.Name,
+			Target: filepath.Join(homeOnShare, filepath.FromSlash(rel)),
+			Value:  fs.Value,
+		})
+	}
+	if err := stagedsecrets.Write(homeOnShare, &containerView); err != nil {
+		t.Fatalf("stagedsecrets.Write on Cloud Run home failed: %v", err)
+	}
+
+	for rel, want := range map[string]string{
+		".scion/secrets/api-token":      "token-body-7866",
+		".scion/secrets/nested/sa.json": `{"type":"service_account"}`,
+	} {
+		got, err := os.ReadFile(filepath.Join(homeOnShare, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatalf("read %s: %v", rel, err)
+		}
+		if string(got) != want {
+			t.Errorf("%s = %q, want %q", rel, got, want)
+		}
 	}
 }

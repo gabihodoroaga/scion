@@ -79,9 +79,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 
 VALID_AUTH_TYPES = ("api-key", "auth-file")
 _TIER_NAMES = frozenset({"small", "medium", "large", "extra-large", "s", "m", "l", "xl"})
-# pi's thinking levels, as accepted in a ":<level>" model suffix (pi 1.3.0,
-# the version the Dockerfile pins: VALID_THINKING_LEVELS in its cli/args).
-# Update with the pin if pi adds levels.
+# pi's thinking levels, as accepted in a ":<level>" model suffix
+# (VALID_THINKING_LEVELS in pi's packages/coding-agent/src/cli/args.ts).
+# _THINKING_LEVELS_PI_VERSION is checked against Dockerfile's PI_VERSION by
+# provision_test.py so a pi version bump has to re-check this list.
+_THINKING_LEVELS_PI_VERSION = "1.6.1"
 _THINKING_LEVELS = frozenset({"off", "minimal", "low", "medium", "high", "xhigh", "max"})
 _PROVIDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _CREDENTIAL_KEY_RE = re.compile(
@@ -469,7 +471,14 @@ def provision(ctx: sh.ProvisionContext) -> None:
     # The container env (config.yaml env:) already sets PI_SKIP_VERSION_CHECK
     # and PI_TELEMETRY; repeating them here keeps them set if a project
     # override of env: drops the block. Container env still wins when set.
-    env = {"PI_SKIP_VERSION_CHECK": "1", "PI_TELEMETRY": "0"}
+    # pi has no native OTel usage emitter (capabilities.telemetry.native_emitter
+    # is "no"), so model calls and tokens are published from hooks via
+    # scion-bridge.js's assistant message_end -> model-end events.
+    env = {
+        "PI_SKIP_VERSION_CHECK": "1",
+        "PI_TELEMETRY": "0",
+        "SCION_USAGE_SOURCE": "hooks",
+    }
     ctx.write_outputs(resolved, env=env, extra=extra)
 
     ctx.info(f"method={resolved.method} project_trust={settings['defaultProjectTrust']}")

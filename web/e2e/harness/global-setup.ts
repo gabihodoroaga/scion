@@ -27,7 +27,8 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { chromium } from '@playwright/test';
-import { devSignInURL } from './auth.js';
+import { chromiumLaunchOptions } from '../../playwright-chromium.js';
+import { signInWithDevLink } from './auth.js';
 import { startHub } from './hub.js';
 import { seedSmokeData } from './seed.js';
 
@@ -67,16 +68,12 @@ async function globalSetup(): Promise<void> {
   fs.mkdirSync(storageDir, { recursive: true });
   const adminStorageState = path.join(storageDir, 'admin.json');
 
-  const browser = await chromium.launch();
+  const browser = await chromium.launch(chromiumLaunchOptions());
   const context = await browser.newContext();
   const page = await context.newPage();
 
-  // Open the sign-in link — it sets the session cookie and redirects
-  const signInURL = await devSignInURL(baseURL, devToken);
-  await page.goto(`${signInURL}&next=${encodeURIComponent('/admin/groups')}`, {
-    waitUntil: 'domcontentloaded',
-    timeout: 15_000,
-  });
+  // Open the sign-in link and submit the confirmation form — sets the session cookie and redirects
+  await signInWithDevLink(page, baseURL, devToken, '/admin/groups');
 
   // Save the session cookies as storageState
   await context.storageState({ path: adminStorageState });

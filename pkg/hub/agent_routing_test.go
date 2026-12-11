@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -221,6 +222,20 @@ func TestResolveRoutingAgents(t *testing.T) {
 			wantSlugs: []string{"foo"},
 		},
 		{
+			name:         "leading possessive mention overrides default: @foo's proposal",
+			content:      "@foo's proposal",
+			defaultAgent: agentPtr(alpha),
+			agents:       allAgents,
+			wantSlugs:    []string{"foo"},
+		},
+		{
+			name:         "additive typographic possessive mention: check @foo’s, please",
+			content:      "check @foo\u2019s, please",
+			defaultAgent: agentPtr(alpha),
+			agents:       allAgents,
+			wantSlugs:    []string{"alpha", "foo"},
+		},
+		{
 			name:         "pagination: agents beyond first page",
 			content:      "hello @baz",
 			defaultAgent: agentPtr(alpha),
@@ -316,6 +331,260 @@ func TestDeduplicateAgentsByID(t *testing.T) {
 	assert.Len(t, result, 2)
 	assert.Equal(t, "alpha", result[0].Slug)
 	assert.Equal(t, "beta", result[1].Slug)
+}
+
+func TestResolveRoutingAgents_WrappedMentionsKeepAgentRoutingUnchanged(t *testing.T) {
+	alpha := makeAgent("id-alpha", "alpha")
+	foo := makeAgent("id-foo", "foo")
+	lister := &mockAgentLister{agents: []store.Agent{alpha, foo}}
+
+	t.Run("wrapped agent mentions do not route when no default", func(t *testing.T) {
+		plan, err := resolveRoutingAgents(context.Background(), lister, "proj-1",
+			`(@foo) **@foo** "@foo" FYI:@foo`, nil)
+		require.NoError(t, err)
+		assert.Empty(t, plan.Agents)
+		assert.Empty(t, plan.MentionNames)
+		assert.Empty(t, plan.HumanMentionNames, "agent slugs are still excluded from human mention candidates")
+	})
+
+	t.Run("wrapped agent mentions do not fan out alongside default, wrapped human names still collected", func(t *testing.T) {
+		plan, err := resolveRoutingAgents(context.Background(), lister, "proj-1",
+			"check (@alice-smith), **@bob-jones**, and (**@foo**); ignore `(@carol)`", agentPtr(alpha))
+		require.NoError(t, err)
+		assert.Equal(t, []string{"alpha"}, slugs(plan.Agents))
+		assert.Empty(t, plan.MentionNames)
+		assert.Equal(t, []string{"alice-smith", "bob-jones"}, plan.HumanMentionNames)
+	})
+}
+
+func TestResolveRoutingAgentsWithOptions_CodeSpanMentions(t *testing.T) {
+	alpha := makeAgent("id-alpha", "alpha")
+	foo := makeAgent("id-foo", "foo")
+	lister := &mockAgentLister{agents: []store.Agent{alpha, foo}}
+
+	t.Run("flag off ignores standalone code-span mention", func(t *testing.T) {
+		plan, err := resolveRoutingAgentsWithOptions(context.Background(), lister, "proj-1",
+			"`@foo` please check with `@jane@example.com`", agentPtr(alpha), messages.MentionOptions{CodeSpanMentions: false})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"alpha"}, slugs(plan.Agents))
+		assert.Empty(t, plan.MentionNames)
+		assert.Empty(t, plan.HumanMentionNames)
+	})
+
+	t.Run("flag on promotes leading code-span mention override and human code-span mention", func(t *testing.T) {
+		plan, err := resolveRoutingAgentsWithOptions(context.Background(), lister, "proj-1",
+			"`@foo` please check with `@jane@example.com` and ignore `` `@alpha` ``", agentPtr(alpha), messages.MentionOptions{CodeSpanMentions: true})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"foo"}, slugs(plan.Agents), "leading `@foo` should override default alpha")
+		assert.Equal(t, []string{"foo", "jane@example.com"}, plan.MentionNames)
+		assert.Equal(t, []string{"jane@example.com"}, plan.HumanMentionNames)
+	})
+
+	t.Run("flag on does not promote multi-token or slash code spans", func(t *testing.T) {
+		plan, err := resolveRoutingAgentsWithOptions(context.Background(), lister, "proj-1",
+			"`@foo please run` and `@playwright/test`", agentPtr(alpha), messages.MentionOptions{CodeSpanMentions: true})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"alpha"}, slugs(plan.Agents))
+		assert.Empty(t, plan.MentionNames)
+	})
+}
+
+func TestResolveRoutingAgents_LeadingHumanMention(t *testing.T) {
+	alpha := makeAgent("id-alpha", "alpha")
+	foo := makeAgent("id-foo", "foo")
+	bar := makeAgent("id-bar", "bar")
+	lister := &mockAgentLister{agents: []store.Agent{alpha, foo, bar}}
+
+	humans := []chatMemberEntry{
+		{ID: "u-alice", Kind: "user", DisplayName: "Alice Smith", Email: "alice@example.com"},
+		{ID: "u-alice-2", Kind: "user", DisplayName: "Alice Smith", Email: "alice2@example.com"},
+		{ID: "u-bob", Kind: "user", DisplayName: "Bob Jones", Email: "bob@example.com"},
+		{ID: "u-foo", Kind: "user", DisplayName: "foo", Email: "foo-human@example.com"},
+	}
+
+	tests := []struct {
+		name              string
+		content           string
+		defaultAgent      *store.Agent
+		mentionOpts       messages.MentionOptions
+		senderUserID      string
+		wantSlugs         []string
+		wantEmpty         bool
+		wantLeadingHuman  bool
+		wantHumanLoaderOn bool
+	}{
+		{
+			name:              "leading human mention by email local part skips default",
+			content:           "@alice can you check this",
+			defaultAgent:      agentPtr(alpha),
+			wantEmpty:         true,
+			wantLeadingHuman:  true,
+			wantHumanLoaderOn: true,
+		},
+		{
+			name:              "leading human mention by hyphenated display name skips default",
+			content:           "@alice-smith can you check this",
+			defaultAgent:      agentPtr(alpha),
+			wantEmpty:         true,
+			wantLeadingHuman:  true,
+			wantHumanLoaderOn: true,
+		},
+		{
+			name:              "leading human mention by full email skips default",
+			content:           "@alice@example.com can you check this",
+			defaultAgent:      agentPtr(alpha),
+			wantEmpty:         true,
+			wantLeadingHuman:  true,
+			wantHumanLoaderOn: true,
+		},
+		{
+			name:              "leading human mention with later agent mention skips default and keeps agent",
+			content:           "@alice can you check this with @foo and @bar",
+			defaultAgent:      agentPtr(alpha),
+			wantSlugs:         []string{"foo", "bar"},
+			wantLeadingHuman:  true,
+			wantHumanLoaderOn: true,
+		},
+		{
+			name:              "leading human mention with later mention of default agent keeps explicit default",
+			content:           "@alice please review what @alpha wrote",
+			defaultAgent:      agentPtr(alpha),
+			wantSlugs:         []string{"alpha"},
+			wantLeadingHuman:  true,
+			wantHumanLoaderOn: true,
+		},
+		{
+			name:              "leading agent mention takes precedence over matching human name",
+			content:           "@foo hello",
+			defaultAgent:      agentPtr(alpha),
+			wantSlugs:         []string{"foo"},
+			wantLeadingHuman:  false,
+			wantHumanLoaderOn: false,
+		},
+		{
+			name:              "mid-message human mention still routes to default",
+			content:           "can @alice check this",
+			defaultAgent:      agentPtr(alpha),
+			wantSlugs:         []string{"alpha"},
+			wantLeadingHuman:  false,
+			wantHumanLoaderOn: false,
+		},
+		{
+			name:              "mid-message human mention with agent mention routes to default plus agent",
+			content:           "can @alice and @foo check this",
+			defaultAgent:      agentPtr(alpha),
+			wantSlugs:         []string{"alpha", "foo"},
+			wantLeadingHuman:  false,
+			wantHumanLoaderOn: false,
+		},
+		{
+			name:              "leading unresolvable mention still routes to default",
+			content:           "@nobody hello",
+			defaultAgent:      agentPtr(alpha),
+			wantSlugs:         []string{"alpha"},
+			wantLeadingHuman:  false,
+			wantHumanLoaderOn: true,
+		},
+		{
+			name:              "leading unresolvable mention with later agent routes to default plus agent",
+			content:           "@nobody hello @foo",
+			defaultAgent:      agentPtr(alpha),
+			wantSlugs:         []string{"alpha", "foo"},
+			wantLeadingHuman:  false,
+			wantHumanLoaderOn: true,
+		},
+		{
+			name:              "code-span leading human mention skips default when enabled",
+			content:           "`@alice` can you check this",
+			defaultAgent:      agentPtr(alpha),
+			mentionOpts:       messages.MentionOptions{CodeSpanMentions: true},
+			wantEmpty:         true,
+			wantLeadingHuman:  true,
+			wantHumanLoaderOn: true,
+		},
+		{
+			name:              "plain message without mentions does not call human loader",
+			content:           "hello world",
+			defaultAgent:      agentPtr(alpha),
+			wantSlugs:         []string{"alpha"},
+			wantLeadingHuman:  false,
+			wantHumanLoaderOn: false,
+		},
+		{
+			name:              "leading self-mention does not skip default",
+			content:           "@bob note to self",
+			defaultAgent:      agentPtr(alpha),
+			senderUserID:      "u-bob",
+			wantSlugs:         []string{"alpha"},
+			wantLeadingHuman:  false,
+			wantHumanLoaderOn: true,
+		},
+		{
+			name:              "leading mention matching both sender and another human still skips default",
+			content:           "@alice-smith can you check this",
+			defaultAgent:      agentPtr(alpha),
+			senderUserID:      "u-alice",
+			wantEmpty:         true,
+			wantLeadingHuman:  true,
+			wantHumanLoaderOn: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			called := false
+			plan, err := resolveRoutingAgentsWithConfig(context.Background(), lister, "proj-1", tt.content, tt.defaultAgent, routingResolveOptions{
+				MentionOptions: tt.mentionOpts,
+				SenderUserID:   tt.senderUserID,
+				HumanMembers: func() []chatMemberEntry {
+					called = true
+					return humans
+				},
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantLeadingHuman, plan.LeadingHumanMention, "LeadingHumanMention")
+			assert.Equal(t, tt.wantHumanLoaderOn, called, "HumanMembers lazy loader invocation")
+			if tt.wantEmpty {
+				assert.Empty(t, plan.Agents, "expected no agents")
+			} else {
+				assert.Equal(t, tt.wantSlugs, slugs(plan.Agents), "agent slugs")
+			}
+		})
+	}
+}
+
+func TestResolveRoutingAgents_KeepDefaultPrimary(t *testing.T) {
+	alpha := makeAgent("id-alpha", "alpha")
+	beta := makeAgent("id-beta", "beta")
+	gamma := makeAgent("id-gamma", "gamma")
+	lister := &mockAgentLister{agents: []store.Agent{alpha, beta, gamma}}
+
+	t.Run("leading mention of another agent keeps default primary", func(t *testing.T) {
+		plan, err := resolveRoutingAgentsWithConfig(context.Background(), lister, "proj-1", "@beta please review", agentPtr(alpha), routingResolveOptions{
+			KeepDefaultPrimary: true,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"alpha", "beta"}, slugs(plan.Agents))
+		assert.True(t, plan.PrimaryIsDefault)
+	})
+
+	t.Run("leading mention of default agent deduplicates cleanly", func(t *testing.T) {
+		plan, err := resolveRoutingAgentsWithConfig(context.Background(), lister, "proj-1", "@alpha @gamma check this", agentPtr(alpha), routingResolveOptions{
+			KeepDefaultPrimary: true,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"alpha", "gamma"}, slugs(plan.Agents))
+		assert.True(t, plan.PrimaryIsDefault)
+	})
+
+	t.Run("nil default agent falls back to mentioned agents", func(t *testing.T) {
+		plan, err := resolveRoutingAgentsWithConfig(context.Background(), lister, "proj-1", "@beta hello", nil, routingResolveOptions{
+			KeepDefaultPrimary: true,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"beta"}, slugs(plan.Agents))
+		assert.False(t, plan.PrimaryIsDefault)
+	})
 }
 
 func joinStrings(ss []string) string {

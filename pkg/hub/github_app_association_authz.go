@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"sync"
@@ -88,6 +89,11 @@ const (
 	// (lookup error, GitHub error, timeout or rate limit); no token is
 	// minted until it succeeds.
 	githubAppErrAssociationCheckFailed = "association_check_failed"
+	// githubAppErrAssociationUnverified: the project GitHub read model could
+	// not verify the association right now (for example, missing creator
+	// token, lookup failure, or GitHub check unavailable). Distinct from a
+	// definitive authorization refusal.
+	githubAppErrAssociationUnverified = "association_unverified"
 )
 
 var (
@@ -96,7 +102,21 @@ var (
 	// errGitHubAssociationCheckFailed is an inconclusive check; it refuses
 	// too (fail closed).
 	errGitHubAssociationCheckFailed = errors.New("github app installation association check failed")
+	// errGitHubCreatorTokenMissing tags an unauthorized error caused solely by
+	// the absence of a creator GitHub token (or creator identity / secret
+	// backend). Minting still treats it as errGitHubAssociationUnauthorized;
+	// the project GitHub read model maps it to association_unverified.
+	errGitHubCreatorTokenMissing = errors.New("creator github token missing")
 )
+
+type githubCreatorTokenMissingErr struct {
+	err error
+}
+
+func (e githubCreatorTokenMissingErr) Error() string { return e.err.Error() }
+func (e githubCreatorTokenMissingErr) Unwrap() []error {
+	return []error{e.err, errGitHubCreatorTokenMissing}
+}
 
 // githubAssociationGrant is the result of an authorized association check.
 type githubAssociationGrant struct {
@@ -177,6 +197,12 @@ func (s *Server) authorizeGitHubAppAssociation(ctx context.Context, project *sto
 		return githubAssociationGrant{}, fmt.Errorf("%w: installation %d belongs to account %q, not the remote owner %q", errGitHubAssociationUnauthorized, installationID, inst.AccountLogin, owner)
 	}
 
+	if s.githubAssociationExtraCheck != nil {
+		if err := s.githubAssociationExtraCheck(ctx, project, installationID); err != nil {
+			return githubAssociationGrant{}, err
+		}
+	}
+
 	// 3a. Admin binding.
 	bound, err := s.githubAdminBindingValid(ctx, project, installationID)
 	if err != nil {
@@ -240,7 +266,7 @@ func (s *Server) githubBindingUserIsAdmin(ctx context.Context, userID string) (b
 	if err != nil {
 		return false, err
 	}
-	if u.Status != store.UserStatusActive {
+	if !userAccountActive(u) {
 		return false, nil
 	}
 	if s.authzService == nil {
@@ -262,24 +288,47 @@ func (s *Server) githubBindingUserIsAdmin(ctx context.Context, userID string) (b
 	return decision.Allowed, nil
 }
 
+// lookupCreatorGitHubToken returns the project creator's own user-scope
+// GITHUB_TOKEN value, used solely for GitHub App association proof/cache-key
+// checks and never delivered or logged. It returns ("", false, nil) when no
+// creator, secret backend, or non-empty stored token exists, and a non-nil
+// error only on a secret-backend failure other than store.ErrNotFound.
+func (s *Server) lookupCreatorGitHubToken(ctx context.Context, project *store.Project) (string, bool, error) {
+	if project == nil || project.CreatedBy == "" || s.secretBackend == nil {
+		return "", false, nil
+	}
+	sv, err := s.secretBackend.Get(ctx, "GITHUB_TOKEN", "user", project.CreatedBy)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return "", false, err
+	}
+	if err != nil || sv == nil || sv.Value == "" {
+		return "", false, nil
+	}
+	return sv.Value, true, nil
+}
+
 // githubCreatorRepoAccess asks GitHub, with the project creator's own
 // user-scope GITHUB_TOKEN, what the creator may do on owner/repo. No creator,
 // no secret backend or no stored token is a definitive refusal; a secret
 // lookup error or an inconclusive GitHub answer is a failed check.
 func (s *Server) githubCreatorRepoAccess(ctx context.Context, project *store.Project, installationID int64, owner, repo string) (githubapp.RepoAccess, error) {
 	if project.CreatedBy == "" || s.secretBackend == nil {
-		return githubapp.RepoAccess{}, fmt.Errorf("%w: no admin binding and no creator GitHub identity to verify", errGitHubAssociationUnauthorized)
+		return githubapp.RepoAccess{}, githubCreatorTokenMissingErr{
+			err: fmt.Errorf("%w: no admin binding and no creator GitHub identity to verify", errGitHubAssociationUnauthorized),
+		}
 	}
-	sv, err := s.secretBackend.Get(ctx, "GITHUB_TOKEN", "user", project.CreatedBy)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
+	creatorToken, hasToken, err := s.lookupCreatorGitHubToken(ctx, project)
+	if err != nil {
 		return githubapp.RepoAccess{}, fmt.Errorf("%w: creator GitHub token lookup: %w", errGitHubAssociationCheckFailed, err)
 	}
-	if err != nil || sv == nil || sv.Value == "" {
-		return githubapp.RepoAccess{}, fmt.Errorf("%w: no admin binding and the project creator has no GitHub token to verify repository access", errGitHubAssociationUnauthorized)
+	if !hasToken {
+		return githubapp.RepoAccess{}, githubCreatorTokenMissingErr{
+			err: fmt.Errorf("%w: no admin binding and the project creator has no GitHub token to verify repository access", errGitHubAssociationUnauthorized),
+		}
 	}
 
 	apiBase := s.githubAppAPIBase()
-	key := githubAccessCacheKey(project.ID, installationID, apiBase, owner, repo, project.CreatedBy, sv.Value)
+	key := githubAccessCacheKey(project.ID, installationID, apiBase, owner, repo, project.CreatedBy, creatorToken)
 	if access, denied, ok := s.githubAccessCache.get(key); ok {
 		if denied {
 			return githubapp.RepoAccess{}, fmt.Errorf("%w: the project creator's GitHub identity has no access to %s/%s", errGitHubAssociationUnauthorized, owner, repo)
@@ -291,7 +340,7 @@ func (s *Server) githubCreatorRepoAccess(ctx context.Context, project *store.Pro
 	if check == nil {
 		check = githubapp.CheckUserRepoAccess
 	}
-	access, err := check(ctx, apiBase, sv.Value, owner, repo)
+	access, err := check(ctx, apiBase, creatorToken, owner, repo)
 	if errors.Is(err, githubapp.ErrRepoAccessDenied) {
 		s.githubAccessCache.put(key, project.ID, githubapp.RepoAccess{}, true)
 		return githubapp.RepoAccess{}, fmt.Errorf("%w: the project creator's GitHub identity has no access to %s/%s", errGitHubAssociationUnauthorized, owner, repo)
@@ -320,7 +369,69 @@ func githubAccessCacheKey(projectID string, installationID int64, apiBase, owner
 const (
 	githubAccessCacheGrantTTL  = 10 * time.Minute
 	githubAccessCacheDenialTTL = time.Minute
+	// Read-model-only bounds for creator-access checks triggered by
+	// GET /api/v1/projects/{id}/github. Minting never uses these.
+	githubReadModelInconclusiveTTL     = 45 * time.Second
+	githubReadModelCreatorCheckTimeout = 10 * time.Second
 )
+
+// githubReadModelInconclusiveCache is a short read-model-only negative cache
+// for inconclusive creator-access checks. The zero value is ready to use.
+type githubReadModelInconclusiveCache struct {
+	mu      sync.Mutex
+	entries map[string]githubReadModelInconclusiveEntry
+}
+
+type githubReadModelInconclusiveEntry struct {
+	projectID string
+	expires   time.Time
+}
+
+func (c *githubReadModelInconclusiveCache) recent(key string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.entries[key]
+	if !ok {
+		return false
+	}
+	if !timeNow().Before(e.expires) {
+		delete(c.entries, key)
+		return false
+	}
+	return true
+}
+
+func (c *githubReadModelInconclusiveCache) put(key, projectID string) {
+	c.putWithTTL(key, projectID, githubReadModelInconclusiveTTL)
+}
+
+func (c *githubReadModelInconclusiveCache) putWithTTL(key, projectID string, ttl time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[string]githubReadModelInconclusiveEntry)
+	}
+	now := timeNow()
+	for k, e := range c.entries {
+		if !now.Before(e.expires) {
+			delete(c.entries, k)
+		}
+	}
+	c.entries[key] = githubReadModelInconclusiveEntry{
+		projectID: projectID,
+		expires:   now.Add(ttl),
+	}
+}
+
+func (c *githubReadModelInconclusiveCache) invalidateProject(projectID string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, e := range c.entries {
+		if e.projectID == projectID {
+			delete(c.entries, k)
+		}
+	}
+}
 
 // githubRepoAccessCache caches access-check outcomes. The zero value is
 // ready to use.
@@ -381,20 +492,70 @@ func (c *githubRepoAccessCache) invalidateProject(projectID string) {
 	}
 }
 
+// hasUsableStoredGitHubPermissions reports whether stored names at least one
+// known permission field with a valid level ("read" or "write"; only "write"
+// for workflows).
+func hasUsableStoredGitHubPermissions(stored *store.GitHubTokenPermissions) bool {
+	if stored == nil {
+		return false
+	}
+	for _, v := range []string{
+		stored.Contents,
+		stored.PullRequests,
+		stored.Issues,
+		stored.Metadata,
+		stored.Checks,
+		stored.Actions,
+	} {
+		if v == "read" || v == "write" {
+			return true
+		}
+	}
+	return stored.Workflows == "write"
+}
+
+// effectiveGitHubTokenPermissions computes the effective GitHub App
+// installation token permissions for project under grant and the App's
+// granted permissions. Both token minting (mintGitHubAppTokenInternal) and
+// the project GitHub read model (GET /api/v1/projects/{id}/github) call this
+// single helper so reported effective permissions never drift from minted
+// tokens.
+func effectiveGitHubTokenPermissions(
+	project *store.Project,
+	grant githubAssociationGrant,
+	appPerms map[string]string,
+) (perms githubapp.TokenPermissions, usedDefaults bool, ok bool) {
+	var stored *store.GitHubTokenPermissions
+	if project != nil {
+		stored = project.GitHubPermissions
+	}
+	return githubTokenPermissionsForGrant(stored, grant, appPerms)
+}
+
 // githubTokenPermissionsForGrant returns the permission set to request for
-// a token minted under grant, from the project's stored permissions:
+// a token minted under grant, from the project's stored permissions or (when
+// nothing usable is stored) DefaultTokenPermissions intersected with the App's
+// granted permissions:
 //
-//   - Only the six known fields are ever requested, each as "read" or
-//     "write"; any other stored value is dropped.
+//   - Only the seven known fields are ever requested, each as "read" or
+//     "write" (workflows only as "write"); any other stored value is dropped.
 //   - "write" survives only when grant.WriteAllowed; otherwise it is
-//     lowered to "read". Nothing is ever added above the stored value
-//     except by the fallback below.
-//   - The result is NEVER empty: GitHub grants every installation
-//     permission when a token request carries no permissions. With nothing
-//     usable stored, DefaultTokenPermissions intersected with the proven
-//     level is used (write fields lowered to read for a pull-only grant),
-//     and metadata:read if even that were empty.
-func githubTokenPermissionsForGrant(stored *store.GitHubTokenPermissions, grant githubAssociationGrant) githubapp.TokenPermissions {
+//     lowered to "read", except workflows, which has no "read" level and is
+//     dropped. Nothing is ever added above the stored value: when usable
+//     stored permissions scope to nothing under grant (workflows alone under
+//     a read-only grant), ok is false rather than falling back to defaults.
+//   - When nothing usable is stored, DefaultTokenPermissions is intersected
+//     with appPermissions (and write fields lowered to read for a pull-only
+//     grant). If appPermissions is nil/empty or shares no permissions with
+//     the defaults, ok is false with an empty TokenPermissions so the caller
+//     fails closed rather than minting an empty-permissions token (which
+//     GitHub treats as every installation permission) or requesting more than
+//     the App was granted.
+func githubTokenPermissionsForGrant(
+	stored *store.GitHubTokenPermissions,
+	grant githubAssociationGrant,
+	appPermissions map[string]string,
+) (perms githubapp.TokenPermissions, usedDefaults bool, ok bool) {
 	level := func(v string) string {
 		switch v {
 		case "write":
@@ -416,9 +577,9 @@ func githubTokenPermissionsForGrant(stored *store.GitHubTokenPermissions, grant 
 			Metadata:     level(p.Metadata),
 			Checks:       level(p.Checks),
 			Actions:      level(p.Actions),
+			Workflows:    githubapp.WriteOnlyLevel(level(p.Workflows)),
 		}
 	}
-	var perms githubapp.TokenPermissions
 	if stored != nil {
 		perms = scope(githubapp.TokenPermissions{
 			Contents:     stored.Contents,
@@ -427,15 +588,20 @@ func githubTokenPermissionsForGrant(stored *store.GitHubTokenPermissions, grant 
 			Metadata:     stored.Metadata,
 			Checks:       stored.Checks,
 			Actions:      stored.Actions,
+			Workflows:    stored.Workflows,
 		})
 	}
-	if perms == (githubapp.TokenPermissions{}) {
-		perms = scope(githubapp.DefaultTokenPermissions())
+	if perms != (githubapp.TokenPermissions{}) {
+		return perms, false, true
 	}
-	if perms == (githubapp.TokenPermissions{}) {
-		perms = githubapp.TokenPermissions{Metadata: "read"}
+	if hasUsableStoredGitHubPermissions(stored) {
+		return githubapp.TokenPermissions{}, false, false
 	}
-	return perms
+	perms = scope(githubapp.IntersectTokenPermissions(githubapp.DefaultTokenPermissions(), appPermissions))
+	if perms == (githubapp.TokenPermissions{}) {
+		return githubapp.TokenPermissions{}, true, false
+	}
+	return perms, true, true
 }
 
 // validGitHubTokenPermissionLevel reports whether v may be stored for a
@@ -445,7 +611,8 @@ func validGitHubTokenPermissionLevel(v string) bool {
 }
 
 // validateGitHubTokenPermissions checks every field of a project GitHub token
-// permission set, returning the name of the first invalid field.
+// permission set. For the first invalid field it returns a client-safe
+// message naming the field and its accepted levels.
 func validateGitHubTokenPermissions(p store.GitHubTokenPermissions) (string, bool) {
 	for _, f := range []struct{ name, value string }{
 		{"contents", p.Contents},
@@ -456,8 +623,11 @@ func validateGitHubTokenPermissions(p store.GitHubTokenPermissions) (string, boo
 		{"actions", p.Actions},
 	} {
 		if !validGitHubTokenPermissionLevel(f.value) {
-			return f.name, false
+			return fmt.Sprintf("%s must be \"read\", \"write\" or empty", f.name), false
 		}
+	}
+	if p.Workflows != "" && p.Workflows != "write" {
+		return "workflows must be \"write\" or empty: GitHub has no read level for workflows", false
 	}
 	return "", true
 }
@@ -501,11 +671,11 @@ func (s *Server) AuthorizeGitHubTokenSourceProject(ctx context.Context, agent *s
 	if s.authzService == nil {
 		return fmt.Errorf("%w: no authorization service", errGitHubTokenSourceDenied)
 	}
-	source, err := s.authzService.executionSourceResolver().ResolveExecutionSource(ctx, agent)
+	source, err := s.authzService.ExecutionSourceResolver().ResolveExecutionSource(ctx, agent)
 	if err != nil || source == nil {
 		return fmt.Errorf("%w: agent has no authoritative source user: %v", errGitHubTokenSourceDenied, err)
 	}
-	if source.Status != store.UserStatusActive {
+	if !userAccountActive(source) {
 		return fmt.Errorf("%w: source user %s is not active", errGitHubTokenSourceDenied, source.ID)
 	}
 	identity := NewAuthenticatedUser(source.ID, source.Email, source.DisplayName, source.Role, "")
@@ -522,15 +692,16 @@ const githubAssociationReportPath = "association-report"
 
 // githubAssociationReportEntry is one associated project in the report.
 type githubAssociationReportEntry struct {
-	ProjectID      string `json:"project_id"`
-	ProjectName    string `json:"project_name"`
-	GitRemote      string `json:"git_remote"`
-	InstallationID int64  `json:"installation_id"`
-	Authorized     bool   `json:"authorized"`
-	Basis          string `json:"basis,omitempty"`
-	WriteAllowed   bool   `json:"write_allowed"`
-	ErrorCode      string `json:"error_code,omitempty"`
-	Reason         string `json:"reason,omitempty"`
+	ProjectID       string `json:"project_id"`
+	ProjectName     string `json:"project_name"`
+	GitRemote       string `json:"git_remote"`
+	InstallationID  int64  `json:"installation_id"`
+	Authorized      bool   `json:"authorized"`
+	Basis           string `json:"basis,omitempty"`
+	WriteAllowed    bool   `json:"write_allowed"`
+	ExtraReposCount int    `json:"extra_repos_count"`
+	ErrorCode       string `json:"error_code,omitempty"`
+	Reason          string `json:"reason,omitempty"`
 }
 
 // Admin association report bounds. A full build enumerates every project
@@ -609,21 +780,26 @@ func (c *githubAssociationReportCache) invalidate(projectID string) {
 }
 
 // invalidateGitHubAssociation drops every cached association outcome for
-// projectID: the mint path's access checks and the admin report's entry.
-// Every association change goes through here.
+// projectID: the mint path's access checks, cached installation tokens, and
+// the admin report's entry. Every association change goes through here.
 func (s *Server) invalidateGitHubAssociation(projectID string) {
 	s.githubAccessCache.invalidateProject(projectID)
+	s.githubReadModelInconclusive.invalidateProject(projectID)
+	s.githubExtraReposInconclusive.invalidateProject(projectID)
+	s.githubTokenCache.invalidateProject(projectID)
 	s.githubAssociationReportCache.invalidate(projectID)
+	s.githubAssociationRefusalLog.clear(projectID)
 }
 
 // githubAssociationReportEntryFor evaluates p against
 // authorizeGitHubAppAssociation, without changing anything.
 func (s *Server) githubAssociationReportEntryFor(ctx context.Context, p *store.Project) githubAssociationReportEntry {
 	e := githubAssociationReportEntry{
-		ProjectID:      p.ID,
-		ProjectName:    p.Name,
-		GitRemote:      p.GitRemote,
-		InstallationID: *p.GitHubInstallationID,
+		ProjectID:       p.ID,
+		ProjectName:     p.Name,
+		GitRemote:       p.GitRemote,
+		InstallationID:  *p.GitHubInstallationID,
+		ExtraReposCount: len(p.GitHubExtraRepos),
 	}
 	grant, authzErr := s.authorizeGitHubAppAssociation(ctx, p, *p.GitHubInstallationID)
 	if authzErr != nil {
@@ -655,7 +831,8 @@ func (s *Server) githubAssociationReport(ctx context.Context, refresh bool) (git
 
 	now := timeNow()
 	c.mu.Lock()
-	fresh := c.valid && now.Before(c.generatedAt.Add(githubAssociationReportTTL))
+	valid := c.valid
+	fresh := valid && now.Before(c.generatedAt.Add(githubAssociationReportTTL))
 	nextBuild := c.lastFullBuild.Add(githubAssociationReportMinRebuildInterval)
 	limited := !c.lastFullBuild.IsZero() && now.Before(nextBuild)
 	startSeq := c.seq
@@ -667,7 +844,7 @@ func (s *Server) githubAssociationReport(ctx context.Context, refresh bool) (git
 
 	switch {
 	case refresh || !fresh:
-		if limited && (refresh || !c.valid) {
+		if limited && (refresh || !valid) {
 			return githubAssociationReport{}, nextBuild.Sub(now), errGitHubAssociationReportRateLimited
 		}
 		if !limited {
@@ -818,4 +995,451 @@ func (c *githubAssociationReportCache) snapshot() githubAssociationReport {
 		return entries[i].ProjectID < entries[j].ProjectID
 	})
 	return githubAssociationReport{Entries: entries, GeneratedAt: c.generatedAt, Truncated: c.truncated}
+}
+
+// lookupFreshProject returns a fresh, non-dirty cached association report
+// entry for projectID and installationID when one is present, without
+// triggering a report build.
+func (c *githubAssociationReportCache) lookupFreshProject(projectID string, installationID int64, now time.Time) (githubAssociationReportEntry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.valid || !now.Before(c.generatedAt.Add(githubAssociationReportTTL)) {
+		return githubAssociationReportEntry{}, false
+	}
+	if c.dirty[projectID] != 0 {
+		return githubAssociationReportEntry{}, false
+	}
+	e, ok := c.entries[projectID]
+	if !ok || e.InstallationID != installationID {
+		return githubAssociationReportEntry{}, false
+	}
+	return e, true
+}
+
+// githubAssociationCachedEval is the outcome of evaluating a project's GitHub
+// App association through the shared cached evaluator.
+type githubAssociationCachedEval struct {
+	InstallationID        *int64
+	AccountLogin          string
+	Authorized            bool
+	Verified              bool
+	CreatorAccessUncached bool
+	Basis                 string
+	WriteAllowed          bool
+	ErrorCode             string
+	Reason                string
+}
+
+// evaluateGitHubAssociationCached is the single cached association evaluator
+// shared by trigger authoring (hasAuthorizedGitHubAssociationCached, with
+// allowCreatorCheck=false) and the project GitHub read model
+// (GET /api/v1/projects/{id}/github, with allowCreatorCheck=true).
+//
+//  1. Unassociated projects return Authorized=false, Verified=true.
+//  2. When githubAssociationReportCache holds a fresh, non-dirty entry for
+//     project.ID on its current installation, authorized entries and
+//     check_failed entries answer directly; non-authorized entries also answer
+//     directly when allowCreatorCheck=false, while allowCreatorCheck=true falls
+//     through so unverified no-token states and specific denial reasons do not
+//     depend on report-cache warmth.
+//  3. With allowCreatorCheck=true, evaluation delegates to
+//     evaluateGitHubAssociationReadModel, which runs
+//     authorizeGitHubAppAssociation itself inside the singleflight /
+//     detached-context / inconclusive negative-cache wrapper (mapping missing
+//     creator tokens, inconclusive failures, unexpected errors, panics, and
+//     cancelled caller contexts to Verified=false, ErrorCode=association_unverified).
+//  4. With allowCreatorCheck=false (trigger authoring), local checks run
+//     without any outbound GitHub HTTP call: host, active installation matching
+//     owner, admin binding, and in-memory githubAccessCache lookup, returning
+//     CreatorAccessUncached=true when cold so trigger authoring can preserve its
+//     cold-cache UX guard.
+func (s *Server) evaluateGitHubAssociationCached(
+	ctx context.Context,
+	project *store.Project,
+	allowCreatorCheck bool,
+) (githubAssociationCachedEval, error) {
+	if project == nil || project.GitHubInstallationID == nil || *project.GitHubInstallationID <= 0 {
+		return githubAssociationCachedEval{Verified: true}, nil
+	}
+	instID := *project.GitHubInstallationID
+	eval := githubAssociationCachedEval{
+		InstallationID: &instID,
+	}
+
+	inst, instErr := s.store.GetGitHubInstallation(ctx, instID)
+	if instErr == nil && inst != nil {
+		eval.AccountLogin = inst.AccountLogin
+	}
+
+	if entry, ok := s.githubAssociationReportCache.lookupFreshProject(project.ID, instID, timeNow()); ok {
+		if entry.Authorized {
+			eval.Authorized = true
+			eval.Verified = true
+			eval.Basis = entry.Basis
+			eval.WriteAllowed = entry.WriteAllowed
+			return eval, nil
+		}
+		if entry.ErrorCode == githubAppErrAssociationCheckFailed {
+			eval.Verified = false
+			eval.ErrorCode = githubAppErrAssociationUnverified
+			eval.Reason = githubAppStatusMessage(githubAppErrAssociationCheckFailed)
+			return eval, nil
+		}
+		if !allowCreatorCheck {
+			eval.Verified = true
+			eval.ErrorCode = entry.ErrorCode
+			if eval.ErrorCode == "" {
+				eval.ErrorCode = githubAppErrAssociationUnauthorized
+			}
+			eval.Reason = githubAppStatusMessage(githubAppErrAssociationUnauthorized)
+			return eval, nil
+		}
+	}
+
+	if allowCreatorCheck {
+		return s.evaluateGitHubAssociationReadModel(ctx, project, instID, eval)
+	}
+
+	if project.GitHubAppStatus != nil &&
+		project.GitHubAppStatus.State == store.GitHubAppStateError &&
+		project.GitHubAppStatus.ErrorCode == githubAppErrAssociationUnauthorized {
+		eval.Verified = true
+		eval.ErrorCode = githubAppErrAssociationUnauthorized
+		eval.Reason = githubAppStatusMessage(githubAppErrAssociationUnauthorized)
+		return eval, nil
+	}
+
+	host := s.githubAppWebHost()
+	owner, repo, ok := githubapp.RemoteOwnerRepo(project.GitRemote, host)
+	if !ok {
+		eval.Verified = true
+		eval.ErrorCode = githubAppErrAssociationUnauthorized
+		eval.Reason = fmt.Sprintf("the project's git remote is not an owner/repo on the configured GitHub host %q", host)
+		return eval, nil
+	}
+
+	if instErr != nil {
+		if errors.Is(instErr, store.ErrNotFound) {
+			eval.Verified = true
+			eval.ErrorCode = githubAppErrAssociationUnauthorized
+			eval.Reason = fmt.Sprintf("installation %d not found", instID)
+			return eval, nil
+		}
+		eval.Verified = false
+		eval.ErrorCode = githubAppErrAssociationUnverified
+		eval.Reason = githubAppStatusMessage(githubAppErrAssociationCheckFailed)
+		return eval, instErr
+	}
+	if inst == nil || inst.Status != store.GitHubInstallationStatusActive {
+		status := "missing"
+		if inst != nil {
+			status = inst.Status
+		}
+		eval.Verified = true
+		eval.ErrorCode = githubAppErrAssociationUnauthorized
+		eval.Reason = fmt.Sprintf("installation %d is %s", instID, status)
+		return eval, nil
+	}
+	if inst.AccountLogin == "" || !strings.EqualFold(inst.AccountLogin, owner) {
+		eval.Verified = true
+		eval.ErrorCode = githubAppErrAssociationUnauthorized
+		eval.Reason = fmt.Sprintf("installation %d belongs to account %q, not the remote owner %q", instID, inst.AccountLogin, owner)
+		return eval, nil
+	}
+
+	bound, err := s.githubAdminBindingValid(ctx, project, instID)
+	if err != nil {
+		eval.Verified = false
+		eval.ErrorCode = githubAppErrAssociationUnverified
+		eval.Reason = githubAppStatusMessage(githubAppErrAssociationCheckFailed)
+		if ctx.Err() != nil {
+			return eval, ctx.Err()
+		}
+		return eval, err
+	}
+	if bound {
+		eval.Authorized = true
+		eval.Verified = true
+		eval.Basis = githubAssociationBasisAdminBinding
+		eval.WriteAllowed = true
+		return eval, nil
+	}
+
+	creatorToken, hasToken, err := s.lookupCreatorGitHubToken(ctx, project)
+	if err != nil {
+		eval.Verified = false
+		eval.ErrorCode = githubAppErrAssociationUnverified
+		eval.Reason = githubAppStatusMessage(githubAppErrAssociationCheckFailed)
+		if ctx.Err() != nil {
+			return eval, ctx.Err()
+		}
+		return eval, err
+	}
+	if !hasToken {
+		eval.Verified = false
+		eval.ErrorCode = githubAppErrAssociationUnverified
+		eval.Reason = "No admin binding and the project creator has no stored GitHub token to verify repository access."
+		return eval, nil
+	}
+
+	key := githubAccessCacheKey(project.ID, instID, s.githubAppAPIBase(), owner, repo, project.CreatedBy, creatorToken)
+	if access, denied, cached := s.githubAccessCache.get(key); cached {
+		if denied || (!access.Push && !access.Pull) {
+			eval.Verified = true
+			eval.ErrorCode = githubAppErrAssociationUnauthorized
+			eval.Reason = fmt.Sprintf("the project creator's GitHub identity has no access to %s/%s", owner, repo)
+			return eval, nil
+		}
+		eval.Authorized = true
+		eval.Verified = true
+		if access.Push {
+			eval.Basis = githubAssociationBasisCreatorPush
+			eval.WriteAllowed = true
+		} else {
+			eval.Basis = githubAssociationBasisCreatorPull
+			eval.WriteAllowed = false
+		}
+		return eval, nil
+	}
+
+	// Narrow cold-cache creator-proof case for non-calling paths: local checks
+	// passed and creator holds a GITHUB_TOKEN, but access is not cached.
+	eval.Verified = false
+	eval.CreatorAccessUncached = true
+	eval.ErrorCode = githubAppErrAssociationUnverified
+	return eval, nil
+}
+
+// evaluateGitHubAssociationReadModel evaluates a project's GitHub App
+// association for GET /api/v1/projects/{id}/github by running
+// authorizeGitHubAppAssociation itself inside the read-model singleflight,
+// detached-context, and inconclusive negative-cache wrapper. Running the
+// authoritative check avoids duplicating association steps while keeping
+// read-model requests bounded and non-blocking on caller cancellation.
+func (s *Server) evaluateGitHubAssociationReadModel(
+	ctx context.Context,
+	project *store.Project,
+	instID int64,
+	eval githubAssociationCachedEval,
+) (githubAssociationCachedEval, error) {
+	// Pre-check creator token so the singleflight / negative-cache key tracks
+	// token changes (rotating a token bypasses any stale negative-cache entry).
+	creatorToken, _, _ := s.lookupCreatorGitHubToken(ctx, project)
+	owner, repo, _ := githubapp.RemoteOwnerRepo(project.GitRemote, s.githubAppWebHost())
+	if owner == "" && repo == "" {
+		owner = project.GitRemote
+	}
+	key := githubAccessCacheKey(project.ID, instID, s.githubAppAPIBase(), owner, repo, project.CreatedBy, creatorToken)
+	if s.githubReadModelInconclusive.recent(key) {
+		eval.Verified = false
+		eval.ErrorCode = githubAppErrAssociationUnverified
+		eval.Reason = githubAppStatusMessage(githubAppErrAssociationCheckFailed)
+		return eval, nil
+	}
+	ch := s.githubReadModelSF.DoChan(key, func() (res any, err error) {
+		defer func() {
+			if r := recover(); r != nil {
+				slog.ErrorContext(ctx, "Panic recovered in GitHub App association read-model check",
+					"project_id", project.ID, "panic_type", fmt.Sprintf("%T", r))
+				s.githubReadModelInconclusive.put(key, project.ID)
+				res = githubAssociationGrant{}
+				err = fmt.Errorf("%w: internal error", errGitHubAssociationCheckFailed)
+			}
+		}()
+		if s.githubReadModelInconclusive.recent(key) {
+			return githubAssociationGrant{}, errGitHubAssociationCheckFailed
+		}
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), githubReadModelCreatorCheckTimeout)
+		defer cancel()
+		grant, err := s.authorizeGitHubAppAssociation(cctx, project, instID)
+		if errors.Is(err, errGitHubAssociationCheckFailed) {
+			s.githubReadModelInconclusive.put(key, project.ID)
+		}
+		return grant, err
+	})
+	var (
+		v        any
+		authzErr error
+	)
+	select {
+	case res := <-ch:
+		v, authzErr = res.Val, res.Err
+	case <-ctx.Done():
+		eval.Verified = false
+		eval.ErrorCode = githubAppErrAssociationUnverified
+		eval.Reason = githubAppStatusMessage(githubAppErrAssociationCheckFailed)
+		return eval, nil
+	}
+	if authzErr != nil {
+		if errors.Is(authzErr, errGitHubCreatorTokenMissing) {
+			eval.Verified = false
+			eval.ErrorCode = githubAppErrAssociationUnverified
+			eval.Reason = "No admin binding and the project creator has no stored GitHub token to verify repository access."
+			return eval, nil
+		}
+		if errors.Is(authzErr, errGitHubAssociationUnauthorized) {
+			eval.Verified = true
+			eval.ErrorCode = githubAppErrAssociationUnauthorized
+			eval.Reason = strings.TrimPrefix(authzErr.Error(), errGitHubAssociationUnauthorized.Error()+": ")
+			return eval, nil
+		}
+		// errGitHubAssociationCheckFailed or any unexpected error outside both
+		// sentinels maps to unverified with fixed safe text (never a verified
+		// refusal with raw internal error details).
+		eval.Verified = false
+		eval.ErrorCode = githubAppErrAssociationUnverified
+		eval.Reason = githubAppStatusMessage(githubAppErrAssociationCheckFailed)
+		return eval, nil
+	}
+	grant, _ := v.(githubAssociationGrant)
+	eval.Authorized = true
+	eval.Verified = true
+	eval.Basis = grant.Basis
+	eval.WriteAllowed = grant.WriteAllowed
+	return eval, nil
+}
+
+// hasAuthorizedGitHubAssociationCached evaluates whether project has an
+// authorized GitHub App installation association for Stage 3 trigger authoring
+// (create, dispatch-affecting PATCH, and resume; design §4.2) WITHOUT making
+// any outbound GitHub HTTP call.
+func (s *Server) hasAuthorizedGitHubAssociationCached(ctx context.Context, project *store.Project) (bool, error) {
+	eval, err := s.evaluateGitHubAssociationCached(ctx, project, false)
+	if err != nil {
+		return false, err
+	}
+	if eval.Authorized {
+		return true, nil
+	}
+	// Preserve trigger authoring's cold-cache UX guard: when local checks pass
+	// and the creator holds a GITHUB_TOKEN but access is not yet cached, accept
+	// without calling GitHub; AuthorizeEventSource re-checks live at fire time.
+	if eval.CreatorAccessUncached {
+		return true, nil
+	}
+	return false, nil
+}
+
+// clearProjectGitHubAssociationErrorStatus resets project.GitHubAppStatus back
+// to ok when a live association check succeeds on a project whose stored status
+// still carries an association_* error, matching a successful token mint so a
+// stale association_unauthorized no longer blocks cold-cache trigger authoring.
+func (s *Server) clearProjectGitHubAssociationErrorStatus(ctx context.Context, project *store.Project) {
+	if project == nil || project.GitHubAppStatus == nil {
+		return
+	}
+	if !strings.HasPrefix(project.GitHubAppStatus.ErrorCode, "association_") {
+		return
+	}
+	now := timeNow()
+	project.GitHubAppStatus = &store.GitHubAppProjectStatus{
+		State:         store.GitHubAppStateOK,
+		LastTokenMint: project.GitHubAppStatus.LastTokenMint,
+		LastChecked:   now,
+	}
+	if err := s.store.UpdateProjectGitHubAppStatus(ctx, project.ID, project.GitHubAppStatus); err != nil {
+		slog.WarnContext(ctx, "Failed to clear project GitHub App association error status",
+			"project_id", project.ID, "error", err)
+		return
+	}
+	if s.events != nil {
+		s.events.PublishProjectUpdated(ctx, project)
+	}
+}
+
+const (
+	// githubAssociationRefusalLogMaxEntries caps the number of projects tracked
+	// for association-refusal log deduplication so memory stays bounded.
+	githubAssociationRefusalLogMaxEntries = 4096
+	// githubAssociationRefusalLogTTL prunes refusal state for projects that have
+	// stopped polling, preventing unbounded per-project retention.
+	githubAssociationRefusalLogTTL = 24 * time.Hour
+)
+
+type githubAssociationRefusalEntry struct {
+	installationID int64
+	reason         string
+	lastSeen       time.Time
+}
+
+// githubAssociationRefusalLog suppresses repeated identical association-refusal
+// warnings for the same (project, installation, reason) while logging on every
+// state change (first refusal, changed installation or reason, or re-refusal
+// after recovery/invalidation). The zero value is ready to use.
+type githubAssociationRefusalLog struct {
+	mu      sync.Mutex
+	entries map[string]githubAssociationRefusalEntry
+
+	// maxEntries and ttl override the package defaults when positive (tests).
+	maxEntries int
+	ttl        time.Duration
+}
+
+// shouldLog reports whether a refusal warning for (projectID, installationID, reason)
+// should be emitted now and updates the tracked state.
+func (l *githubAssociationRefusalLog) shouldLog(projectID string, installationID int64, reason string) bool {
+	now := timeNow()
+	maxEntries := l.maxEntries
+	if maxEntries <= 0 {
+		maxEntries = githubAssociationRefusalLogMaxEntries
+	}
+	ttl := l.ttl
+	if ttl <= 0 {
+		ttl = githubAssociationRefusalLogTTL
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if e, ok := l.entries[projectID]; ok {
+		if e.installationID == installationID && e.reason == reason && now.Sub(e.lastSeen) < ttl {
+			e.lastSeen = now
+			l.entries[projectID] = e
+			return false
+		}
+	}
+
+	if l.entries == nil {
+		l.entries = make(map[string]githubAssociationRefusalEntry)
+	}
+
+	// Prune idle entries on state-change writes so inactive/deleted projects
+	// do not accumulate indefinitely.
+	for k, e := range l.entries {
+		if now.Sub(e.lastSeen) >= ttl {
+			delete(l.entries, k)
+		}
+	}
+
+	// If still at capacity for a new project key, evict the least-recently-seen entry.
+	if _, exists := l.entries[projectID]; !exists && len(l.entries) >= maxEntries {
+		var oldestKey string
+		var oldestTime time.Time
+		first := true
+		for k, e := range l.entries {
+			if first || e.lastSeen.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = e.lastSeen
+				first = false
+			}
+		}
+		if !first {
+			delete(l.entries, oldestKey)
+		}
+	}
+
+	l.entries[projectID] = githubAssociationRefusalEntry{
+		installationID: installationID,
+		reason:         reason,
+		lastSeen:       now,
+	}
+	return true
+}
+
+// clear removes any tracked refusal state for projectID so a subsequent refusal
+// is logged again.
+func (l *githubAssociationRefusalLog) clear(projectID string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.entries, projectID)
 }

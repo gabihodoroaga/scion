@@ -26,6 +26,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
+import { elementStyleRules } from '../pages/__fixtures__/css-rules.js';
 import { apiFetch } from '../../client/api.js';
 import type {
   AssignableProjectRole,
@@ -50,6 +51,7 @@ import {
   OWNER_ONLY_REMOVE_REASON,
   REMOVES_ALL_ROLES,
   ROW_LOCKED_REASON,
+  MEMBER_TIER_REASON,
   TIER_REASON,
   builtInCatalog,
   builtInOptionState,
@@ -65,6 +67,7 @@ import {
   isNonDirectSource,
   isCustomProjectRole,
   isEmptySelection,
+  isLastDirectOwner,
   isLastOwnerByTier,
   roleIdsUnclassifiable,
   selectionToRoleIds,
@@ -209,6 +212,7 @@ function group(
     principalType,
     principalId,
     principalDisplayName: displayName,
+    ...(principalType === 'user' ? { principalStatus: 'active' } : {}),
     builtInRoleName: builtIn?.name ?? '',
     bindings: roles.map((r) => binding(principalType, principalId, r, displayName)),
   };
@@ -255,7 +259,12 @@ interface EditorInternals {
   openAddDialog(): void;
   openEditDialog(g: ProjectMemberGroup, info?: string | null): void;
   onPrincipalTypeChange(t: string): void;
-  onPrincipalChange(d: { principalType: string; principalId: string; displayLabel: string }): void;
+  onPrincipalChange(d: {
+    principalType: string;
+    principalId: string;
+    displayLabel: string;
+    principalStatus?: string;
+  }): void;
   toggleCustomRole(id: string, checked: boolean): void;
   handleSave(): Promise<void>;
   handleRemoveRow(g: ProjectMemberGroup): Promise<void>;
@@ -1968,6 +1977,132 @@ describe('Add dialog per-role reasons', () => {
     ).toBe(TIER_REASON);
   });
 
+  it('builtInTierReason uses member-tier copy for member and viewer roles', () => {
+    expect(MEMBER_TIER_REASON).toContain('member');
+    expect(MEMBER_TIER_REASON).toContain('viewer');
+    expect(builtInTierReason(R_MEMBER, 'add')).toBe(MEMBER_TIER_REASON);
+    expect(builtInTierReason(R_MEMBER, 'edit')).toBe(MEMBER_TIER_REASON);
+    expect(
+      builtInTierReason(
+        {
+          ...R_MEMBER,
+          grantable: false,
+          reason: 'actor role "project-member" cannot add target role "project-member"',
+          denialCode: 'role_assignment_forbidden',
+        },
+        'add'
+      )
+    ).toBe(MEMBER_TIER_REASON);
+    expect(
+      builtInTierReason(
+        {
+          id: 'r-viewer',
+          name: 'project-viewer',
+          description: 'Viewer',
+          roleKind: 'builtin',
+          grantable: false,
+          reason: 'actor role "project-member" cannot add target role "project-viewer"',
+          denialCode: 'role_assignment_forbidden',
+        },
+        'add'
+      )
+    ).toBe(MEMBER_TIER_REASON);
+    // Non-governance codes still show the hub reason in Add mode, falling back
+    // to member-tier copy in Edit mode.
+    expect(
+      builtInTierReason(
+        { ...R_MEMBER, grantable: false, reason: CREDENTIAL_REASON, denialCode: CREDENTIAL_CODE },
+        'add'
+      )
+    ).toBe(CREDENTIAL_REASON);
+    expect(
+      builtInTierReason(
+        { ...R_MEMBER, grantable: false, reason: CREDENTIAL_REASON, denialCode: CREDENTIAL_CODE },
+        'edit'
+      )
+    ).toBe(MEMBER_TIER_REASON);
+  });
+
+  it('Add dialog shows member-tier copy on Member radio when canManageMembers is false', async () => {
+    const adminOnlyCaps: MembershipCapabilities = {
+      canManageMembers: false,
+      canManageAdmins: true,
+      canManageOwners: false,
+      canTransfer: false,
+      canManageCustomRoles: false,
+      actions: [],
+    };
+    expect(
+      builtInOptionState(R_MEMBER, {
+        mode: 'add',
+        caps: MEMBER_CAPS,
+        principalType: 'user',
+        isLastOwner: false,
+        currentBuiltInId: NO_PROJECT_ROLE,
+      })
+    ).toEqual({
+      disabled: true,
+      reason: MEMBER_TIER_REASON,
+    });
+
+    const el = await mountEditor(ALL_GROUPS, adminOnlyCaps, [R_OWNER, R_ADMIN, R_MEMBER]);
+    el.openAddDialog();
+    await el.updateComplete;
+
+    expect(radio(el, 'r-member').hasAttribute('disabled')).toBe(true);
+    expect(radio(el, 'r-member').textContent).toContain(MEMBER_TIER_REASON);
+    expect(radio(el, 'r-member').textContent).not.toContain(TIER_REASON);
+    expect(radio(el, 'r-owner').hasAttribute('disabled')).toBe(true);
+    expect(radio(el, 'r-owner').textContent).toContain(TIER_REASON);
+  });
+
+  it('per-operation capabilities gate Add, Edit, and Remove independently', async () => {
+    const createOnlyCaps: MembershipCapabilities = {
+      canManageMembers: true,
+      canManageAdmins: true,
+      canManageOwners: true,
+      canAddMembers: true,
+      canEditMembers: false,
+      canRemoveMembers: false,
+      canManageCustomRoles: true,
+      canRemoveCustomRoles: false,
+      canTransfer: false,
+      actions: ['manage_members', 'manage_admins', 'manage_owners'],
+    };
+
+    expect(canEditRow(DAVE, createOnlyCaps)).toBe(false);
+    expect(canRemoveRow(DAVE, createOnlyCaps, ALL_GROUPS).disabled).toBe(true);
+
+    const createEl = await mountEditor(ALL_GROUPS, createOnlyCaps, OWNER_CATALOG);
+    expect(createEl.shadowRoot?.textContent).toContain('Add Member');
+    expect(createEl.shadowRoot?.querySelector('sl-icon-button[name="pencil"]')).toBeNull();
+    expect(createEl.shadowRoot?.querySelector('sl-icon-button[name="trash"]')).toBeNull();
+
+    const deleteOnlyCaps: MembershipCapabilities = {
+      canManageMembers: true,
+      canManageAdmins: true,
+      canManageOwners: true,
+      canAddMembers: false,
+      canEditMembers: false,
+      canRemoveMembers: true,
+      canManageCustomRoles: false,
+      canRemoveCustomRoles: true,
+      canTransfer: false,
+      actions: ['manage_members', 'manage_admins', 'manage_owners'],
+    };
+
+    expect(canEditRow(DAVE, deleteOnlyCaps)).toBe(false);
+    // Delete-only hub override can remove members even when they hold custom roles.
+    expect(canRemoveRow(CAROL, deleteOnlyCaps, ALL_GROUPS).disabled).toBe(false);
+    // Last direct owner remains protected.
+    expect(canRemoveRow(ALICE, deleteOnlyCaps, ALL_GROUPS).disabled).toBe(true);
+
+    const delEl = await mountEditor(ALL_GROUPS, deleteOnlyCaps, OWNER_CATALOG);
+    expect(delEl.shadowRoot?.textContent).not.toContain('Add Member');
+    expect(delEl.shadowRoot?.querySelector('sl-icon-button[name="pencil"]')).toBeNull();
+    expect(delEl.shadowRoot?.querySelector('sl-icon-button[name="trash"]')).not.toBeNull();
+  });
+
   it('admin Add dialog shows readable tier text for the hub governance refusal', async () => {
     const el = await mountEditor(ALL_GROUPS, ADMIN_CAPS, ADMIN_CATALOG);
     el.openAddDialog();
@@ -2162,5 +2297,167 @@ describe('project-viewer role', () => {
       currentBuiltInId: NO_PROJECT_ROLE,
     });
     expect(state.disabled).toBe(false);
+  });
+});
+
+describe('invited principals', () => {
+  const INVITED_MEMBER: ProjectMemberGroup = {
+    ...group('user', 'u-invited-member', [R_MEMBER], 'inv-member@example.com'),
+    principalStatus: 'invited',
+  };
+  const INVITED_OWNER: ProjectMemberGroup = {
+    ...group('user', 'u-invited-owner', [R_OWNER], 'inv-owner@example.com'),
+    principalStatus: 'invited',
+  };
+  const SUSPENDED_OWNER: ProjectMemberGroup = {
+    ...group('user', 'u-suspended-owner', [R_OWNER], 'susp-owner@example.com'),
+    principalStatus: 'suspended',
+  };
+  const MISSING_OWNER: ProjectMemberGroup = (() => {
+    const g = group('user', 'u-missing-owner', [R_OWNER], 'u-missing-owner');
+    delete g.principalStatus;
+    return g;
+  })();
+
+  it('counts only usable (active, existing) owners while keeping a sole owner binding locked', async () => {
+    for (const nonUsable of [INVITED_OWNER, SUSPENDED_OWNER, MISSING_OWNER]) {
+      const pair = [ALICE, nonUsable];
+      expect(isLastDirectOwner(ALICE, pair)).toBe(true);
+      expect(isLastDirectOwner(nonUsable, pair)).toBe(false);
+      expect(isLastOwnerByTier('user', 'owner', pair)).toBe(true);
+      expect(canRemoveRow(ALICE, OWNER_CAPS, pair).disabled).toBe(true);
+      expect(canRemoveRow(nonUsable, OWNER_CAPS, pair).disabled).toBe(false);
+    }
+
+    // Sole invited owner (no usable owner, 1 owner binding total): stays locked
+    // on both row Remove and Edit dialog, matching the server's zero-owner floor.
+    const soleInvited = [INVITED_OWNER, DAVE];
+    expect(isLastDirectOwner(INVITED_OWNER, soleInvited)).toBe(true);
+    expect(canRemoveRow(INVITED_OWNER, OWNER_CAPS, soleInvited).disabled).toBe(true);
+
+    const el = await mountEditor(soleInvited, OWNER_CAPS);
+    const ownerRow = row(el, 'user:u-invited-owner');
+    expect(ownerRow.querySelector('sl-icon[name="shield-lock"]')).not.toBeNull();
+    el.openEditDialog(INVITED_OWNER);
+    await el.updateComplete;
+    expect(el.dlgIsLastOwner).toBe(true);
+    expect(radio(el, 'r-member').hasAttribute('disabled')).toBe(true);
+  });
+
+  it('renders Invited tags and distinct tooltips on member vs owner rows', async () => {
+    const el = await mountEditor([ALICE, INVITED_MEMBER, INVITED_OWNER], OWNER_CAPS);
+
+    const aliceRow = row(el, 'user:u-alice');
+    expect(aliceRow.querySelector('.status-badge.invited')).toBeNull();
+    expect(aliceRow.querySelector('sl-icon[name="shield-lock"]')).not.toBeNull();
+
+    const memberRow = row(el, 'user:u-invited-member');
+    const memberBadge = memberRow.querySelector('.status-badge.invited');
+    expect(memberBadge?.textContent?.trim()).toBe('Invited');
+    expect(memberBadge?.closest('sl-tooltip')?.getAttribute('content')).toBe(
+      'Has not signed in yet. Access starts at first sign-in.'
+    );
+
+    const ownerRow = row(el, 'user:u-invited-owner');
+    const ownerBadge = ownerRow.querySelector('.status-badge.invited');
+    expect(ownerBadge?.textContent?.trim()).toBe('Invited');
+    expect(ownerBadge?.closest('sl-tooltip')?.getAttribute('content')).toBe(
+      'Invited owner. Does not count as an owner until they sign in.'
+    );
+    expect(ownerRow.querySelector('sl-icon[name="shield-lock"]')).toBeNull();
+  });
+
+  it('shows invited notice and owner warning in Add and Edit dialogs', async () => {
+    const el = await mountEditor([ALICE, INVITED_OWNER], OWNER_CAPS);
+
+    // Add mode: select an invited user not yet on the project.
+    el.openAddDialog();
+    el.onPrincipalChange({
+      principalType: 'user',
+      principalId: 'u-new-invited',
+      displayLabel: 'new-invited@example.com',
+      principalStatus: 'invited',
+    });
+    await el.updateComplete;
+
+    let alert = q(el, 'sl-alert.invited-member-alert');
+    expect(alert).not.toBeNull();
+    expect(alert?.getAttribute('variant')).toBe('primary');
+    expect(alert?.hasAttribute('open')).toBe(true);
+    expect(alert?.textContent).toContain(
+      'This user has not signed in yet. The roles you assign here take effect at their first sign-in.'
+    );
+    expect(alert?.textContent).not.toContain(
+      'Invited owners do not count towards the last-owner rule until they sign in.'
+    );
+
+    // Selecting Owner built-in role adds the invited-owner warning.
+    el.dlgBuiltIn = 'r-owner';
+    await el.updateComplete;
+    alert = q(el, 'sl-alert.invited-member-alert');
+    expect(alert?.textContent).toContain(
+      'Invited owners do not count towards the last-owner rule until they sign in. Keep at least one signed-in owner.'
+    );
+
+    // Typing raw text clears principalStatus and hides the invited alert.
+    el.onPrincipalChange({
+      principalType: 'user',
+      principalId: 'someone@example.com',
+      displayLabel: '',
+    });
+    await el.updateComplete;
+    expect(q(el, 'sl-alert.invited-member-alert')).toBeNull();
+
+    // Edit mode on an existing invited owner shows both messages and allows demotion.
+    el.openEditDialog(INVITED_OWNER);
+    await el.updateComplete;
+    expect(el.dlgIsLastOwner).toBe(false);
+    expect(radio(el, 'r-member').hasAttribute('disabled')).toBe(false);
+    alert = q(el, 'sl-alert.invited-member-alert');
+    expect(alert?.textContent).toContain(
+      'This user has not signed in yet. The roles you assign here take effect at their first sign-in.'
+    );
+    expect(alert?.textContent).toContain(
+      'Invited owners do not count towards the last-owner rule until they sign in. Keep at least one signed-in owner.'
+    );
+  });
+});
+
+describe('narrow-container responsive layout style contract (ptone/scion#9571, ptone/scion#9575)', () => {
+  const HEADER_NARROW = '@container (max-width: 600px)';
+  const TABLE_STACK_3COL = '@container members-table (max-width: 660px)';
+  const TABLE_STACK_4COL = '@container members-table (max-width: 780px)';
+
+  it('stacks the section header and table rows via container queries without altering desktop', () => {
+    const rules = elementStyleRules('scion-project-members-editor');
+
+    // Container query hosts wrap the layout and table so narrow viewports match.
+    expect(rules.get('.members-layout')).toContain('container-type: inline-size');
+    expect(rules.get('.table-container')).toContain('container: members-table / inline-size');
+
+    // Desktop table is completely untouched (no forced width/max-width or badge nowrap).
+    expect(rules.get('.section-header')).toContain('display: flex');
+    expect(rules.get('.section-header')).not.toContain('flex-direction: column');
+    expect(rules.get('.actions-cell')).toContain('white-space: nowrap');
+    expect(rules.get('tbody td:first-child')).toBeUndefined();
+    expect(rules.get('.role-badge')).not.toContain('white-space: nowrap');
+    expect(rules.get('.member-identity')).toContain('min-width: 0');
+
+    // Narrow layout container stacks the header and wraps actions.
+    expect(rules.get(`${HEADER_NARROW} .section-header`)).toContain('flex-direction: column');
+    expect(rules.get(`${HEADER_NARROW} .section-header-actions`)).toContain('flex-wrap: wrap');
+
+    // 3-column and 4-column tables stack at their respective table-container thresholds.
+    for (const [query, tableSel] of [
+      [TABLE_STACK_3COL, 'table:not(.has-source)'],
+      [TABLE_STACK_4COL, 'table.has-source'],
+    ] as const) {
+      expect(rules.get(`${query} ${tableSel} thead`)).toContain('display: none');
+      expect(rules.get(`${query} ${tableSel} tbody tr`)).toContain('display: flex');
+      expect(rules.get(`${query} ${tableSel} tbody tr`)).toContain('flex-wrap: wrap');
+      expect(rules.get(`${query} ${tableSel} tbody td:first-child`)).toContain('flex: 1 1 100%');
+      expect(rules.get(`${query} ${tableSel} .actions-cell`)).toContain('flex-wrap: wrap');
+      expect(rules.get(`${query} ${tableSel} .actions-cell`)).toContain('white-space: normal');
+    }
   });
 });

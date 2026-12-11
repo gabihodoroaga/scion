@@ -25,11 +25,12 @@
  */
 
 import { LitElement, html, css, nothing } from 'lit';
-import { customElement, state } from 'lit/decorators.js';
+import { customElement, property, state } from 'lit/decorators.js';
 
 import type { Project } from '../../shared/types.js';
 import { apiFetch, extractApiError, parseApiError } from '../../client/api.js';
 import { resourceStyles } from './resource-styles.js';
+import { DialogKeyboardController } from './dialog-keyboard.js';
 import { showToast } from '../../utils/toast.js';
 import { copyToClipboard, showCopyFailedToast } from '../../utils/clipboard.js';
 import { showConfirm } from './confirm-dialog.js';
@@ -189,7 +190,7 @@ export function relationshipBadgeText(scope: string): string {
   if (scope === 'agent:port_access') {
     return 'Own agents & descendants, or any agent in the project if your role grants port access — checked per agent';
   }
-  return 'Own agents & descendants — checked per agent';
+  return 'Own agents & descendants (with built-in project roles; bindings granting agent.attach also apply) — checked per agent';
 }
 
 /**
@@ -201,6 +202,7 @@ const RESOURCE_TYPE_LABELS: Record<string, string> = {
   artifact: 'Artifact',
   broker: 'Broker',
   gcp_service_account: 'GCP Service Account',
+  github_trigger: 'GitHub Trigger',
   group: 'Group',
   harness_config: 'Harness Config',
   hub: 'Hub',
@@ -210,7 +212,9 @@ const RESOURCE_TYPE_LABELS: Record<string, string> = {
   skill: 'Skill',
   template: 'Template',
   test_identity: 'Test Identity',
+  trigger: 'Trigger',
   user: 'User',
+  webhook_endpoint: 'Webhook Endpoint',
 };
 
 /**
@@ -354,6 +358,13 @@ const FALLBACK_SCOPES: ScopeOption[] = [
     isAlias: false,
   },
   {
+    value: 'artifact:request_review',
+    label: 'artifact:request_review',
+    description: 'Request reviews on artifacts',
+    resource: 'artifact',
+    isAlias: false,
+  },
+  {
     value: 'artifact:steward',
     label: 'artifact:steward',
     description:
@@ -416,6 +427,20 @@ const FALLBACK_SCOPES: ScopeOption[] = [
     label: 'gcp_service_account:verify',
     description: 'Verify GCP service accounts',
     resource: 'gcp_service_account',
+    isAlias: false,
+  },
+  {
+    value: 'github_trigger:comment',
+    label: 'github_trigger:comment',
+    description: 'Post comments on GitHub as the GitHub App through project triggers',
+    resource: 'github_trigger',
+    isAlias: false,
+  },
+  {
+    value: 'github_trigger:configure',
+    label: 'github_trigger:configure',
+    description: 'Configure GitHub trigger source settings for a project',
+    resource: 'github_trigger',
     isAlias: false,
   },
   {
@@ -713,6 +738,21 @@ const FALLBACK_SCOPES: ScopeOption[] = [
     isAlias: false,
   },
   {
+    value: 'hub_jira:read',
+    label: 'hub_jira:read',
+    description: 'Read Jira Cloud site configuration and readiness',
+    resource: 'hub',
+    isAlias: false,
+  },
+  {
+    value: 'hub_scim:read',
+    label: 'hub_scim:read',
+    description:
+      'Read SCIM 2.0 provisioning configuration and bearer token metadata (super-admin only)',
+    resource: 'hub',
+    isAlias: false,
+  },
+  {
     value: 'inbox:read',
     label: 'inbox:read',
     description: 'Read your own inbox, notifications and direct messages',
@@ -738,6 +778,20 @@ const FALLBACK_SCOPES: ScopeOption[] = [
     value: 'project:clone',
     label: 'project:clone',
     description: 'Clone projects',
+    resource: 'project',
+    isAlias: false,
+  },
+  {
+    value: 'project:export',
+    label: 'project:export',
+    description: 'Export projects as portable template bundles',
+    resource: 'project',
+    isAlias: false,
+  },
+  {
+    value: 'project:import',
+    label: 'project:import',
+    description: 'Import portable project template bundles',
     resource: 'project',
     isAlias: false,
   },
@@ -768,6 +822,14 @@ const FALLBACK_SCOPES: ScopeOption[] = [
     value: 'project:read',
     label: 'project:read',
     description: 'Read project metadata',
+    resource: 'project',
+    isAlias: false,
+  },
+  {
+    value: 'project:secret_read',
+    label: 'project:secret_read',
+    description:
+      'Read project secret values through agents at runtime; required for the full agent role',
     resource: 'project',
     isAlias: false,
   },
@@ -831,6 +893,45 @@ const FALLBACK_SCOPES: ScopeOption[] = [
     value: 'project:set_messaging_policy',
     label: 'project:set_messaging_policy',
     description: 'Set project cross-project messaging policy (owner/admin only)',
+    resource: 'project',
+    isAlias: false,
+  },
+  {
+    value: 'project:manage_message_policies',
+    label: 'project:manage_message_policies',
+    description:
+      "Create, update, delete, dry-run test, and inspect decisions for a project's message policies (project owner/admin or hub admin)",
+    resource: 'project',
+    isAlias: false,
+  },
+  {
+    value: 'project:read_message_policies',
+    label: 'project:read_message_policies',
+    description: "List and read a project's message policies and surface coverage",
+    resource: 'project',
+    isAlias: false,
+  },
+  {
+    value: 'project:manage_system_one_instances',
+    label: 'project:manage_system_one_instances',
+    description:
+      "Manage a project's System One provider instance allowlist (project owner/admin or hub admin)",
+    resource: 'project',
+    isAlias: false,
+  },
+  {
+    value: 'project_trajectory:read',
+    label: 'project_trajectory:read',
+    description:
+      'List and download unredacted Track 2 agent trajectory segments and converted ATIF sessions for a project (audit-logged; project owner/admin or hub admin)',
+    resource: 'project',
+    isAlias: false,
+  },
+  {
+    value: 'system_one:evaluate',
+    label: 'system_one:evaluate',
+    description:
+      "Run standalone System One evaluations against an opted-in project's hub-credentialed instances",
     resource: 'project',
     isAlias: false,
   },
@@ -919,6 +1020,13 @@ const FALLBACK_SCOPES: ScopeOption[] = [
     isAlias: false,
   },
   {
+    value: 'skill:delete_global',
+    label: 'skill:delete_global',
+    description: 'Delete skills from the global (hub) catalog',
+    resource: 'skill',
+    isAlias: false,
+  },
+  {
     value: 'skill:list',
     label: 'skill:list',
     description: 'List skills',
@@ -962,6 +1070,13 @@ const FALLBACK_SCOPES: ScopeOption[] = [
     isAlias: false,
   },
   {
+    value: 'skill:update_global',
+    label: 'skill:update_global',
+    description: 'Update skills in the global (hub) catalog',
+    resource: 'skill',
+    isAlias: false,
+  },
+  {
     value: 'template:create',
     label: 'template:create',
     description: 'Create templates',
@@ -969,9 +1084,23 @@ const FALLBACK_SCOPES: ScopeOption[] = [
     isAlias: false,
   },
   {
+    value: 'template:create_global',
+    label: 'template:create_global',
+    description: 'Create templates in the global (hub) catalog',
+    resource: 'template',
+    isAlias: false,
+  },
+  {
     value: 'template:delete',
     label: 'template:delete',
     description: 'Delete templates',
+    resource: 'template',
+    isAlias: false,
+  },
+  {
+    value: 'template:delete_global',
+    label: 'template:delete_global',
+    description: 'Delete templates from the global (hub) catalog',
     resource: 'template',
     isAlias: false,
   },
@@ -1008,6 +1137,48 @@ const FALLBACK_SCOPES: ScopeOption[] = [
     label: 'template:update',
     description: 'Update templates',
     resource: 'template',
+    isAlias: false,
+  },
+  {
+    value: 'template:update_global',
+    label: 'template:update_global',
+    description: 'Update templates in the global (hub) catalog',
+    resource: 'template',
+    isAlias: false,
+  },
+  {
+    value: 'trigger:create',
+    label: 'trigger:create',
+    description: 'Create triggers',
+    resource: 'trigger',
+    isAlias: false,
+  },
+  {
+    value: 'trigger:delete',
+    label: 'trigger:delete',
+    description: 'Delete triggers',
+    resource: 'trigger',
+    isAlias: false,
+  },
+  {
+    value: 'trigger:list',
+    label: 'trigger:list',
+    description: 'List triggers and trigger events',
+    resource: 'trigger',
+    isAlias: false,
+  },
+  {
+    value: 'trigger:read',
+    label: 'trigger:read',
+    description: 'Read triggers, trigger history and trigger events',
+    resource: 'trigger',
+    isAlias: false,
+  },
+  {
+    value: 'trigger:update',
+    label: 'trigger:update',
+    description: 'Update, pause and resume triggers',
+    resource: 'trigger',
     isAlias: false,
   },
   {
@@ -1066,6 +1237,48 @@ const FALLBACK_SCOPES: ScopeOption[] = [
     resource: 'user_skill_injection',
     isAlias: false,
   },
+  {
+    value: 'webhook_endpoint:create',
+    label: 'webhook_endpoint:create',
+    description: 'Create webhook endpoints',
+    resource: 'webhook_endpoint',
+    isAlias: false,
+  },
+  {
+    value: 'webhook_endpoint:delete',
+    label: 'webhook_endpoint:delete',
+    description: 'Delete webhook endpoints',
+    resource: 'webhook_endpoint',
+    isAlias: false,
+  },
+  {
+    value: 'webhook_endpoint:list',
+    label: 'webhook_endpoint:list',
+    description: 'List webhook endpoints',
+    resource: 'webhook_endpoint',
+    isAlias: false,
+  },
+  {
+    value: 'webhook_endpoint:read',
+    label: 'webhook_endpoint:read',
+    description: 'Read webhook endpoints',
+    resource: 'webhook_endpoint',
+    isAlias: false,
+  },
+  {
+    value: 'webhook_endpoint:send',
+    label: 'webhook_endpoint:send',
+    description: 'Send events to hub-token webhook endpoints',
+    resource: 'webhook_endpoint',
+    isAlias: false,
+  },
+  {
+    value: 'webhook_endpoint:update',
+    label: 'webhook_endpoint:update',
+    description: 'Update webhook endpoints',
+    resource: 'webhook_endpoint',
+    isAlias: false,
+  },
 ];
 
 /** Groups scope options by resource type, preserving order. Returns [resourceType, scopes][] */
@@ -1104,8 +1317,13 @@ function filterScopesForBoundary(scopes: ScopeOption[], kind: TokenBoundaryKind)
 
 @customElement('scion-token-list')
 export class ScionTokenList extends LitElement {
+  readonly _dialogKeyboard = new DialogKeyboardController(this);
   /** Re-renders absolute times when the display timezone changes. */
   readonly _zone = new DisplayZoneController(this);
+
+  /** True when the current browser session is in "View as member" mode. */
+  @property({ type: Boolean })
+  viewAsMember = false;
 
   @state() private loading = true;
   @state() private tokens: AccessToken[] = [];
@@ -1325,7 +1543,7 @@ export class ScionTokenList extends LitElement {
         align-items: flex-start;
         gap: 0.375rem;
         padding: 0.25rem 0.25rem;
-        border-radius: 0.25rem;
+        border-radius: var(--scion-radius-sm);
       }
 
       .scope-checkbox-item:hover {
@@ -1351,7 +1569,7 @@ export class ScionTokenList extends LitElement {
       .scope-alias-item {
         background: var(--sl-color-primary-50, #eff6ff);
         border: 1px solid var(--sl-color-primary-200, #bfdbfe);
-        border-radius: 0.375rem;
+        border-radius: calc(var(--scion-radius) * 0.75);
         margin: 0.25rem 0.5rem;
         padding: 0.375rem 0.5rem;
       }
@@ -1443,7 +1661,7 @@ export class ScionTokenList extends LitElement {
         display: inline-flex;
         align-items: center;
         padding: 0 0.375rem;
-        border-radius: 0.25rem;
+        border-radius: var(--scion-radius-sm);
         font-size: 0.6875rem;
         font-family: var(--scion-font-mono, monospace);
         background: var(--scion-bg-subtle, #f1f5f9);
@@ -2089,6 +2307,20 @@ export class ScionTokenList extends LitElement {
         @sl-request-close=${this.closeCreateDialog}
       >
         <form class="dialog-form" @submit=${this.handleCreate}>
+          ${this.viewAsMember
+            ? html`
+                <sl-alert
+                  variant="primary"
+                  open
+                  class="view-as-member-token-note"
+                  data-testid="view-as-member-token-note"
+                >
+                  <sl-icon slot="icon" name="info-circle"></sl-icon>
+                  Viewing as member: tokens created in this mode are frozen at member permissions
+                  for their lifetime.
+                </sl-alert>
+              `
+            : nothing}
           <sl-input
             label="Name"
             placeholder="e.g. github-actions, ci-deploy"

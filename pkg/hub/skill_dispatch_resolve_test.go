@@ -300,7 +300,7 @@ func TestPreResolveAgentSkills_NotFoundReported(t *testing.T) {
 func createDispatchSkillTemplate(t *testing.T, s store.Store, stor *contentMockStorage, slug, skillURI string) *store.Template {
 	t.Helper()
 	ctx := context.Background()
-	yaml := []byte("harness: claude\nskills:\n  - uri: " + skillURI + "\n")
+	yaml := []byte("default_harness_config: claude\nskills:\n  - uri: " + skillURI + "\n")
 	tmpl := &store.Template{
 		ID:          tid(slug),
 		Name:        slug,
@@ -354,6 +354,11 @@ func (d *preResolvingDispatcher) DispatchAgentCreate(ctx context.Context, agent 
 	return d.createAgentDispatcher.DispatchAgentCreate(ctx, agent)
 }
 
+func (d *preResolvingDispatcher) DispatchAgentCreateWithGather(ctx context.Context, agent *store.Agent) (*CreateDispatchResult, error) {
+	d.pre = d.srv.preResolveAgentSkills(ctx, agent)
+	return d.createAgentDispatcher.DispatchAgentCreateWithGather(ctx, agent)
+}
+
 // End to end through the scheduler: a dispatch_agent event created by a
 // regular member, naming a Hub template whose scion-agent.yaml requires a
 // private skill, stamps the template ID (#1795) and pre-resolves that skill as
@@ -361,6 +366,7 @@ func (d *preResolvingDispatcher) DispatchAgentCreate(ctx context.Context, agent 
 func TestSchedulerDispatch_PreResolvesTemplatePrivateSkill(t *testing.T) {
 	const skillURI = "skill://scion/global/sched-private@latest"
 	srv, s, alice, _, project := setupSkillAuthzTest(t)
+	linkScheduledDispatchBroker(t, s, project.ID)
 	ctx := context.Background()
 	stor := newContentMockStorage("test-bucket")
 	srv.SetStorage(stor)
@@ -374,7 +380,7 @@ func TestSchedulerDispatch_PreResolvesTemplatePrivateSkill(t *testing.T) {
 
 	payload, err := json.Marshal(DispatchAgentEventPayload{AgentName: "sched-skill-agent", Template: "sched-skill-tmpl"})
 	require.NoError(t, err)
-	require.NoError(t, srv.dispatchAgentEventHandler()(ctx, withSessionRevision(store.ScheduledEvent{
+	require.NoError(t, fireScheduledActionForTest(ctx, srv, "dispatch_agent", withSessionRevision(store.ScheduledEvent{
 		ID:        tid("sched-skill-event"),
 		ProjectID: project.ID,
 		EventType: "dispatch_agent",
@@ -476,4 +482,37 @@ func TestPreResolveAgentSkills_LocalStorageRelativeVersionedURLs(t *testing.T) {
 	srv.Handler().ServeHTTP(rec, req)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	assert.Equal(t, content, rec.Body.Bytes())
+}
+
+// TestCreatorIdentityForAgent_UserAccountStatus pins creatorIdentityForAgent's
+// userAccountActive gate: an active creator resolves its identity and
+// pre-resolves private skills, while non-active statuses return nil and skip
+// pre-resolution.
+func TestCreatorIdentityForAgent_UserAccountStatus(t *testing.T) {
+	srv, s, alice, _, project := setupSkillAuthzTest(t)
+	ctx := context.Background()
+	skill := createTestSkill(t, s, "status-skill", store.SkillScopeProject, project.ID, alice.ID)
+	publishTestSkillVersion(t, s, skill)
+	uri := "skill://scion/project/" + project.ID + "/status-skill"
+	agent := dispatchTestAgent(alice.ID, project.ID, uri)
+
+	ident := srv.creatorIdentityForAgent(ctx, agent)
+	require.NotNil(t, ident, "active creator should resolve")
+	assert.Equal(t, alice.ID, ident.ID())
+
+	for _, status := range []string{store.UserStatusSuspended, store.UserStatusInvited} {
+		t.Run(status, func(t *testing.T) {
+			u, err := s.GetUser(ctx, alice.ID)
+			require.NoError(t, err)
+			u.Status = status
+			require.NoError(t, s.UpdateUser(ctx, u))
+			t.Cleanup(func() {
+				u.Status = store.UserStatusActive
+				_ = s.UpdateUser(ctx, u)
+			})
+
+			assert.Nil(t, srv.creatorIdentityForAgent(ctx, agent), "creator with status %q must not resolve", status)
+			assert.Nil(t, srv.preResolveAgentSkillsAsCreator(ctx, agent), "pre-resolution must be skipped for inactive creator")
+		})
+	}
 }

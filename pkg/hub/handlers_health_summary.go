@@ -83,6 +83,16 @@ type HealthSummaryResponse struct {
 	// health_summary_schedules.go.
 	Schedules *HealthSummarySchedules `json:"schedules"`
 
+	// Triggers lists failing and hub-paused triggers the caller may read
+	// when hub.triggers is enabled; omitted when the experiment is off. See
+	// health_summary_triggers.go.
+	Triggers *HealthSummaryTriggers `json:"triggers,omitempty"`
+
+	// ReadinessStreaks lists active running agents with repeated not_ready
+	// delivery failures the caller may read; nil when they could not be
+	// listed. See health_summary_readiness.go.
+	ReadinessStreaks *HealthSummaryReadinessStreaks `json:"readiness_streaks"`
+
 	// Links holds operator-configured links for the Health page. It is
 	// omitted when no link is configured. The route requires
 	// hub.health.read, so only those callers receive it.
@@ -179,6 +189,9 @@ type HealthSummaryBroker struct {
 	ID      string `json:"id"`
 	Name    string `json:"name"`
 	Version string `json:"version"`
+	// HostOS is the broker's self-reported host operating system (runtime.GOOS),
+	// normalised to a bounded lowercase ASCII token. Compatibility metadata only.
+	HostOS string `json:"host_os,omitempty"`
 	// VersionStatus compares Version with hub.version: match, mismatch or
 	// unknown (no version reported, or no single hub version).
 	VersionStatus string `json:"version_status"`
@@ -386,6 +399,7 @@ func (s *Server) handleHealthSummary(w http.ResponseWriter, r *http.Request) {
 		hubInstances = buildHealthSummaryHubInstances(instanceRows, storeNow, s.InstanceID())
 	}
 	integrations := mergeHealthSummaryIntegrations(instanceRows, storeNow, instancesErr == nil, pluginRecordNames)
+	applyHealthSummaryIntegrationVersionStatus(integrations, hubSummary.Version)
 
 	// When no store read succeeded, the serving replica cannot read the
 	// database at all: answer 503 with a fixed body and no partial data.
@@ -426,6 +440,8 @@ func (s *Server) handleHealthSummary(w http.ResponseWriter, r *http.Request) {
 		ServiceAccountCheck: healthSummarySACheck(hubInstances),
 		HubInstances:        hubInstances,
 		Schedules:           s.healthSummaryScheduleSection(r),
+		Triggers:            s.healthSummaryTriggerSection(r),
+		ReadinessStreaks:    s.healthSummaryReadinessStreakSection(r),
 		Links:               s.healthSummaryLinks(),
 	}
 	// The policy sees the full integration list, so the status does not
@@ -590,7 +606,7 @@ func (s *Server) healthSummaryBrokers(ctx context.Context, agentAgg *store.Agent
 		opts.Cursor = page.NextCursor
 	}
 	sort.SliceStable(list.Items, func(i, j int) bool {
-		return healthSummaryBrokerKeepWhenCapped(list.Items[i]) && !healthSummaryBrokerKeepWhenCapped(list.Items[j])
+		return healthSummaryBrokerKeepWhenCapped(list.Items[i], hubVersion) && !healthSummaryBrokerKeepWhenCapped(list.Items[j], hubVersion)
 	})
 	list.Total = len(list.Items)
 	if list.Total > healthSummaryBrokerLimit {
@@ -617,18 +633,38 @@ func healthSummaryBrokerHasProblem(b HealthSummaryBroker) bool {
 
 // healthSummaryBrokerKeepWhenCapped is the sort key that decides which
 // runtime broker rows survive the healthSummaryBrokerLimit cap: problem rows
-// (healthSummaryBrokerHasProblem), and online rows whose version differs
-// from the hub's, so every broker_version_mismatch item has its row. A
-// version mismatch never changes the overall status.
-func healthSummaryBrokerKeepWhenCapped(b HealthSummaryBroker) bool {
-	return healthSummaryBrokerHasProblem(b) || healthSummaryBrokerVersionIsProblem(b)
+// (healthSummaryBrokerHasProblem), online rows whose version differs from the
+// hub's, and online rows reporting no usable version when the hub has a single
+// known version, so every broker_version_mismatch and broker_version_unknown
+// item has its row. Neither version warning changes the overall status.
+func healthSummaryBrokerKeepWhenCapped(b HealthSummaryBroker, hubVersion string) bool {
+	return healthSummaryBrokerHasProblem(b) ||
+		healthSummaryBrokerVersionIsProblem(b) ||
+		healthSummaryBrokerVersionIsUnknown(b, hubVersion)
 }
 
 // healthSummaryBrokerVersionIsProblem reports whether a runtime broker row
 // gets a broker_version_mismatch attention item: it is online and its
-// version differs from the hub's. Unknown never counts.
+// version differs from the hub's.
 func healthSummaryBrokerVersionIsProblem(b HealthSummaryBroker) bool {
 	return !healthSummaryBrokerStatusIsProblem(b.Status) && b.VersionStatus == string(version.BuildMatchDifferent)
+}
+
+// hubVersionIsSingleKnown reports whether hubVersion is a single known build
+// token (not empty, "mixed" during a rolling upgrade, or "unknown").
+func hubVersionIsSingleKnown(hubVersion string) bool {
+	return hubVersion != "" && hubVersion != HubVersionMixed && hubVersion != "unknown"
+}
+
+// healthSummaryBrokerVersionIsUnknown reports whether a runtime broker row
+// gets a broker_version_unknown attention item: it is online, reports no
+// usable version (empty or "unknown", giving version_status "unknown"), and
+// the hub fleet has a single known version to compare against.
+func healthSummaryBrokerVersionIsUnknown(b HealthSummaryBroker, hubVersion string) bool {
+	if healthSummaryBrokerStatusIsProblem(b.Status) || !hubVersionIsSingleKnown(hubVersion) {
+		return false
+	}
+	return b.VersionStatus == string(version.BuildMatchUnknown) && (b.Version == "" || b.Version == "unknown")
 }
 
 // healthSummaryBrokerStatusIsProblem reports whether a broker status needs
@@ -655,6 +691,7 @@ func healthSummaryBroker(b *store.RuntimeBroker, agentAgg *store.AgentHealthAggr
 		Name: b.Name,
 		// Bounded on read too, for rows stored before the bound existed.
 		Version:          brokerVersionToken(b.Version),
+		HostOS:           api.NormalizeBrokerHostOS(b.HostOS),
 		VersionStatus:    brokerVersionStatus(hubVersion, b.Version),
 		Status:           b.Status,
 		Runtime:          brokerRuntimeSummary(b),

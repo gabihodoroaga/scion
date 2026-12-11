@@ -42,6 +42,14 @@ Key properties:
 | Permissions | Project Owner, or Editor plus `roles/resourcemanager.projectIamAdmin` and `roles/run.admin` (create VMs, Cloud Run services, service accounts, IAM bindings) — Editor alone lacks both `resourcemanager.projects.setIamPolicy` (the project-level IAM bindings this script creates) and `run.services.setIamPolicy` (the Cloud Run service's own invoker binding); `projectIamAdmin` covers the first but not the second, hence `run.admin` too. Both Owner and Editor already include `iam.serviceAccounts.actAs` on the service accounts the script uses, so no separate Service Account User grant is needed. The script also grants `roles/iap.tunnelResourceAccessor` to the deployer for SSH access to the private VM. With the optional hybrid tier enabled, also `roles/iam.serviceAccountAdmin` (`iam.serviceAccounts.setIamPolicy`, for the transport service account's token-creator binding) and `roles/iap.admin` (`iap.webServices.setIamPolicy`, for its IAP access grant). Owner already covers both. |
 | VM OS image | Ubuntu 22.04 LTS — pinned, not currently configurable (see [Architecture](#architecture)). |
 
+> **Warning — never use `scion` as an SSH or OS Login username:** The Hub runs as
+> the `scion` Unix service account. On GCE, connecting via SSH or OS Login as
+> `scion` (or having a `scion` key in project or instance SSH metadata) causes the
+> Compute Engine guest agent to add `scion` to `google-sudoers` (passwordless
+> root), bypassing narrow sudoers rules. Always connect as a distinct operator
+> username; `deploy.sh` checks for `google-sudoers` membership on `scion` and
+> warns if it is present.
+
 ## Quick Start
 
 From the repository root:
@@ -250,15 +258,13 @@ call:
 - If the update fails after activation (a plugin cannot be swapped in, or
   the restart cannot be recorded or requested), the Hub goes back to the
   previous release and the previous plugins are put back. If a plugin
-  cannot be put back, its old binary is kept in a
-  `.scion-update-*/old/` directory inside the plugin directory, and the
-  error says so. The next update removes such directories, with a warning
-  in the run log. If such a directory cannot have its applied marker
-  removed, it is renamed to `.scion-plugins-kept-<timestamp>`, which no
-  cleanup removes: the error names it, and you remove it once the plugins
-  work. If that rename fails too, the directory stays marked as applied,
-  and the error asks you to move its backups aside before you restart the
-  Hub; otherwise the next start removes them.
+  cannot be put back, its staging directory is renamed to
+  `.scion-plugins-kept-<timestamp>` (with the old binaries under `old/`),
+  which neither the startup cleanup nor the next update removes: the error
+  names it, and you remove it once the plugins work. If that rename fails,
+  the directory stays under `.scion-update-*` and the error asks you to move
+  its backups aside before the next update (or before restarting the Hub if
+  its applied marker could not be removed either).
 - After a successful update, the downloads in the temporary directory are
   removed before the restart. The previous plugin builds stay in a
   `.scion-update-*/old/` directory, marked as applied, so a failure to
@@ -750,15 +756,10 @@ The Phase 3 file does **not** turn on dev auth. `server.auth.mode: dev` on its o
 does not enable it, so until Phase 5 the Hub answers `/healthz` normally and
 every authenticated API call with `401`. Dev auth is turned on only by the
 `--dev-auth` flag or `server.auth.dev_mode: true` (environment variable
-`SCION_SERVER_AUTH_DEVMODE=true`). The server refuses to start with dev auth
-when the web server binds a non-loopback address. From Phase 5 on, the Hub
-binds `0.0.0.0` so that the IAP proxy can reach it, so do not enable dev auth
-on the VM. If you need authenticated access before Phase 5, configure OAuth
+`SCION_SERVER_AUTH_DEVMODE=true`). The VM runs the server in hosted mode,
+which refuses to start with dev auth enabled, so do not enable it on the VM.
+If you need authenticated access before Phase 5, configure OAuth
 (see [Authentication](../../docs-site/src/content/docs/hosted/single-node/auth.md)).
-For a short-lived test only, you can bind the Hub to loopback
-(`--host 127.0.0.1`) with dev auth and reach it through an SSH tunnel
-(`gcloud compute ssh scion-hub-my-hub -- -L 8080:localhost:8080`). Revert both
-before Phase 5, because the IAP proxy cannot reach a loopback-only Hub.
 
 Final configuration:
 
@@ -793,7 +794,9 @@ Key settings:
 - `schema_version` — must be `"1"` (not `settings_version`).
 - `image_registry` — required, even for locally built images. Set to
   `localhost/scion` for local builds, or the registry path for remote images.
-- `hub.hub_name` — display name for the Hub, also reported as the
+- `hub.hub_name` — lowercase DNS label naming the Hub (letters, digits,
+  and hyphens, at most 63 characters, starting with a letter and not
+  ending with a hyphen), used in log labels, secret labels, and the
   `scion.hub.name` telemetry attribute. The name also appears in health
   output and scopes the diagnostics log queries. The deploy script sets
   it to the hub name you deploy with; when unset, the VM host name is
@@ -802,6 +805,11 @@ Key settings:
 - `storage.local_path` — all workspace data stored on the VM's local disk.
 - `secrets.backend: local` — secrets are read from `hub.env` on disk, not from
   GCP Secret Manager.
+- `plugins.broker.<name>` — written only when one or more chat plugins are
+  selected (see [Chat Plugins](#chat-plugins)). Each selected plugin gets an
+  empty map entry (`<name>: {}`) so the Hub discovers and loads its binary from
+  `/home/scion/.scion/plugins/broker/`. Omitted entirely when no chat plugins
+  are selected.
 - `auth.mode: proxy` — the Hub trusts the IAP proxy header for user identity.
 - `auth.proxy.iap.audience` — the IAP audience string, computed automatically
   from the project number, region, and proxy service name.
@@ -915,6 +923,25 @@ installed to `/home/scion/.scion/plugins/broker/`. Each plugin runs as a
 broker plugin within the Hub process. Like the main binary, each plugin
 tarball is verified against the release's `SHA256SUMS` asset before
 installation (see [Quick Start](#quick-start)).
+
+When one or more plugins are selected, `deploy.sh` also registers them under
+`server.plugins.broker` in `/home/scion/.scion/settings.yaml` (in both the
+Phase 3 bootstrap write and the Phase 5 proxy-auth write, idempotently on
+re-runs), for example:
+
+```yaml
+server:
+  plugins:
+    broker:
+      discord: {}
+      slack: {}
+```
+
+When no chat plugins are selected, no `server.plugins` key is written. A
+registered plugin that does not have its credentials configured yet logs a
+configuration error on startup while the Hub continues starting, so you can
+add tokens and configure the integration afterward.
+
 When the Hub later updates itself, it updates these plugins to the same
 release (see [Chat plugins and updates](#chat-plugins-and-updates)).
 

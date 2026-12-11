@@ -28,7 +28,6 @@
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { vi } from 'vitest';
-import '../../../utils/__fixtures__/sanitizer-node-name.js';
 
 interface SinkCall {
   sink: string;
@@ -266,6 +265,8 @@ describe('chat message markup boundary', () => {
 
   afterEach(() => {
     document.body.replaceChildren();
+    // The choice card case turns the flag on; reset it even if that test failed.
+    delete window.__SCION_FEATURES__?.['web.decisions'];
   });
 
   it('renders a message with no plain-string markup parsing', async () => {
@@ -278,6 +279,29 @@ describe('chat message markup boundary', () => {
     expect(content?.querySelector('a[href="https://example.com/docs"]')?.getAttribute('rel')).toBe(
       'noopener noreferrer'
     );
+    // Off-origin images in chat messages are replaced by openable links (ptone/scion#6676).
+    expect(content?.querySelector('img')).toBeNull();
+    const logoLink = content?.querySelector('a[href="https://elsewhere.example/logo.png"]');
+    expect(logoLink?.textContent).toBe('logo');
+    expect(logoLink?.getAttribute('target')).toBe('_blank');
+    expect(logoLink?.getAttribute('rel')).toBe('noopener noreferrer');
+    expect(flagged()).toEqual([]);
+  });
+
+  it('keeps hub-served and data images in chat messages while linking external hosts', async () => {
+    const el = await mount(
+      '![remote alt](https://elsewhere.example/tracker.png) ![hub](/api/v1/chat/attachments/a1) ![inline](data:image/png;base64,AA==)'
+    );
+
+    const content = el.shadowRoot?.querySelector('.md-content');
+    const imgs = Array.from(content?.querySelectorAll('img') ?? []).map((img) =>
+      img.getAttribute('src')
+    );
+    expect(imgs).toEqual(['/api/v1/chat/attachments/a1', 'data:image/png;base64,AA==']);
+    const extLink = content?.querySelector('a[href="https://elsewhere.example/tracker.png"]');
+    expect(extLink?.textContent).toBe('remote alt');
+    expect(extLink?.getAttribute('target')).toBe('_blank');
+    expect(extLink?.getAttribute('rel')).toBe('noopener noreferrer');
     expect(flagged()).toEqual([]);
   });
 
@@ -364,6 +388,82 @@ describe('chat message markup boundary', () => {
     expect(sinkState.calls.filter((c) => c.policy === 'dompurify')).toHaveLength(1);
   });
 
+  it('renders a choice card question and choice descriptions through the sanitizer', async () => {
+    // Choice cards (ptone/scion#7673, v4 #12): the question is full markdown
+    // and a choice description inline markdown, both through the shared
+    // renderer and DOMPurify, never a plain-string markup sink.
+    window.__SCION_FEATURES__ = { ...window.__SCION_FEATURES__, 'web.decisions': true };
+    const el = document.createElement('scion-chat-message') as ScionChatMessage;
+    el.senderIsAgent = true;
+    el.fromAgent = true;
+    el.messageType = 'decision-prompt';
+    el.decisionIntro = 'One call before I tag it.';
+    el.body = 'One call before I tag it.\n\nFallback text the card hides.';
+    el.decisions = [
+      {
+        rowId: 'row-1',
+        messageId: 'msg-1',
+        key: 'D234',
+        ref: 'D234',
+        version: 1,
+        status: 'pending',
+        askerAgentId: 'agent-1',
+        askerAgentName: 'release-bot',
+        question:
+          'Ship **v0.9** today? <img src=x onerror="window.__pwned=1"><script>window.__pwned=1</script>',
+        defaultChoiceId: 'yes',
+        choices: [
+          {
+            id: 'yes',
+            label: 'Yes',
+            description:
+              'Tag `v0.9` now. <a href="javascript:window.__pwned=1">docs</a><iframe src="https://evil.example"></iframe>',
+          },
+          { id: 'no', label: 'No', description: 'Wait for _owner/repo#812_.' },
+        ],
+        other: {
+          label: 'Other <img src=x onerror="window.__pwned=1">',
+          description: 'Custom **region** <script>window.__pwned=1</script>',
+          placeholder: 'e.g. <script>window.__pwned=1</script>',
+        },
+      },
+    ];
+    document.body.appendChild(el);
+    let card: HTMLElement | null | undefined;
+    await vi.waitFor(
+      () => {
+        card = el.shadowRoot?.querySelector('scion-chat-decisions');
+        if (!card?.shadowRoot?.querySelector('.q strong')) {
+          throw new Error('the choice question markdown has not rendered yet');
+        }
+        if (!card.shadowRoot.querySelector('.desc code')) {
+          throw new Error('the choice description markdown has not rendered yet');
+        }
+      },
+      { timeout: 2000, interval: 10 }
+    );
+
+    const root = card!.shadowRoot!;
+    expect(root.querySelector('.q strong')?.textContent).toBe('v0.9');
+    // The description is inline: the lone paragraph is unwrapped.
+    const desc = root.querySelector('.desc');
+    expect(desc?.querySelector('p')).toBeNull();
+    expect(desc?.querySelector('code')?.textContent).toBe('v0.9');
+    expect(root.querySelectorAll('.desc em')).toHaveLength(1);
+    // The sanitizer dropped every active part.
+    expect(root.querySelector('script, iframe')).toBeNull();
+    expect(root.querySelector('img')?.hasAttribute('onerror') ?? false).toBe(false);
+    for (const a of root.querySelectorAll('a')) {
+      expect(a.getAttribute('href') ?? '').not.toMatch(/^javascript:/i);
+    }
+    expect((window as unknown as { __pwned?: number }).__pwned).toBeUndefined();
+    expect(flagged()).toEqual([]);
+    // The question, both choice descriptions, and other.description parse through DOMPurify's policy.
+    expect(sinkState.calls.filter((c) => c.policy === 'dompurify').length).toBeGreaterThanOrEqual(
+      4
+    );
+  });
+
   it('opens an inter-agent message preview with no plain-string markup parsing', async () => {
     type Marker = HTMLElement & {
       messages: unknown[];
@@ -395,5 +495,51 @@ describe('chat message markup boundary', () => {
 
     expect(marker.shadowRoot?.querySelector('.ia-full-body strong')?.textContent).toBe('there');
     expect(flagged()).toEqual([]);
+  });
+
+  it('renders a dismissal decision-response reason with zero markup parsing (plain-text sink)', async () => {
+    window.__SCION_FEATURES__ = { ...window.__SCION_FEATURES__, 'web.decisions': true };
+    sinkState.calls.length = 0;
+
+    const payload = '<img src=x onerror="window.__pwned=1"><script>window.__pwned=1</script> **m**';
+    const el = document.createElement('scion-chat-message') as ScionChatMessage;
+    el.messageId = 'resp-dsm-1';
+    el.messageType = 'decision-response';
+    el.currentUserId = 'u-alice';
+    el.timestamp = '2026-11-16T09:12:00Z';
+    el.decisionResponseSet = {
+      promptMessageId: 'prompt-1',
+      batchId: 'batch-1',
+      answers: [
+        {
+          rowId: 'r1',
+          ref: 'D234',
+          key: 'D234',
+          version: 1,
+          question: 'Ship v0.9 today?',
+          choiceId: '$dismissed',
+          label: 'Dismissed',
+          provenance: 'direct',
+          outcome: 'dismiss',
+          dismissReason: payload,
+          matchedDefault: false,
+          answeredByUserId: 'u-alice',
+          answeredByName: 'alice',
+          promptMessageId: 'prompt-1',
+        },
+      ],
+    };
+    document.body.appendChild(el);
+    await el.updateComplete;
+    const inner = el.shadowRoot?.querySelector('scion-chat-decision-response');
+    await (inner as { updateComplete?: Promise<boolean> } | null)?.updateComplete;
+
+    const reasonEl = inner?.shadowRoot?.querySelector('[data-dismiss-reason]');
+    expect(reasonEl?.textContent).toBe(payload);
+    expect(reasonEl?.querySelector('img, script, strong')).toBeNull();
+    expect((window as unknown as { __pwned?: number }).__pwned).toBeUndefined();
+    expect(flagged()).toEqual([]);
+    // The dismissal line uses Lit text bindings only — not even DOMPurify parses it.
+    expect(sinkState.calls.filter((c) => c.policy === 'dompurify')).toEqual([]);
   });
 });

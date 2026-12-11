@@ -42,7 +42,68 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-var doctorVerbose bool
+var (
+	doctorVerbose  bool
+	doctorSections []string
+)
+
+const (
+	doctorSectionGeneral  = "general"
+	doctorSectionHub      = "hub"
+	doctorSectionPlatform = "platform"
+	doctorSectionRuntime  = "runtime"
+)
+
+var doctorValidSections = []string{
+	doctorSectionGeneral,
+	doctorSectionHub,
+	doctorSectionPlatform,
+	doctorSectionRuntime,
+}
+
+type doctorSectionSet struct {
+	general  bool
+	hub      bool
+	platform bool
+	runtime  bool
+}
+
+func allDoctorSections() doctorSectionSet {
+	return doctorSectionSet{
+		general:  true,
+		hub:      true,
+		platform: true,
+		runtime:  true,
+	}
+}
+
+func parseDoctorSections(raw []string, changed bool) (doctorSectionSet, error) {
+	if !changed && len(raw) == 0 {
+		return allDoctorSections(), nil
+	}
+	if len(raw) == 0 {
+		return doctorSectionSet{}, newUsageError("invalid --section value %q; valid sections are: %s", "", strings.Join(doctorValidSections, ", "))
+	}
+	var s doctorSectionSet
+	for _, item := range raw {
+		for _, part := range strings.Split(item, ",") {
+			name := strings.ToLower(strings.TrimSpace(part))
+			switch name {
+			case doctorSectionGeneral:
+				s.general = true
+			case doctorSectionHub:
+				s.hub = true
+			case doctorSectionPlatform:
+				s.platform = true
+			case doctorSectionRuntime:
+				s.runtime = true
+			default:
+				return doctorSectionSet{}, newUsageError("invalid --section value %q; valid sections are: %s", part, strings.Join(doctorValidSections, ", "))
+			}
+		}
+	}
+	return s, nil
+}
 
 var doctorCmd = &cobra.Command{
 	Use:   "doctor",
@@ -73,9 +134,24 @@ Sections:
                    permission (hub admins). Without it the section shows
                    "requires hub.health.read" and the Hub Health section
                    checks brokers and agents from the lists you can see.
-  Runtime          The active container runtime. For Kubernetes runtimes
-                   this includes cluster connectivity, namespace access,
-                   RBAC permissions and CSI driver availability.
+  Runtime          The active container runtime, plus read-only Runtime Broker
+                   layout checks on this host (broker-private-state and
+                   broker-retired-markers). For Kubernetes runtimes this
+                   includes cluster connectivity, namespace access, RBAC
+                   permissions and CSI driver availability.
+
+Broker layout and manual downgrade reversal:
+  Automatic broker layout repair runs at agent launch time while experiment
+  broker.layout_repair is enabled, backing up each removed retired .scion
+  marker to <globalDir>/project-configs/<slug>__<id8>/.scion/retired-workspace-marker.
+  If you manually downgrade to a binary older than the downgrade floor that
+  still requires regular-file markers, restore each project's marker with:
+
+    cp <globalDir>/project-configs/<slug>__<id8>/.scion/retired-workspace-marker \
+      <globalDir>/projects/<slug>/.scion
+
+Use --section (repeatable or comma-separated: general, hub, platform, runtime)
+to run only selected sections. Without --section, all sections run.
 
 To run Platform Health without an interactive login, a hub admin can mint
 a hub-boundary token and use it with no stored login (see "scion hub token
@@ -102,13 +178,14 @@ but ok means the platform was not checked. The Hub's health summary is
 under "healthSummary", byte for byte, when it was readable. The full
 shape and the reason codes are in the CLI reference ("scion doctor").`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		return runDoctor()
+		return runDoctor(cmd)
 	},
 }
 
 func init() {
 	rootCmd.AddCommand(doctorCmd)
 	doctorCmd.Flags().BoolVar(&doctorVerbose, "verbose", false, "Show the full runtime broker and Hub instance tables in Platform Health")
+	doctorCmd.Flags().StringArrayVar(&doctorSections, "section", nil, "Diagnostic section(s) to run (repeatable or comma-separated: general, hub, platform, runtime; default: all)")
 }
 
 // doctorReport collects every check doctor runs, by section, and prints
@@ -443,83 +520,169 @@ func cutDoctorQueryFragment(s string) string {
 	return s
 }
 
-func runDoctor() error {
+type doctorDeps struct {
+	generalChecks       func() []scionruntime.CheckResult
+	resolveHub          func() (hubEP string, client hubclient.Client, authSource string, linkedProjectID string)
+	localSettingsChecks func(r *doctorReport)
+	runtimeSection      func(r *doctorReport)
+}
+
+func defaultDoctorDeps() doctorDeps {
+	return doctorDeps{
+		generalChecks: func() []scionruntime.CheckResult {
+			return []scionruntime.CheckResult{checkGit(), checkTmux()}
+		},
+		resolveHub: func() (string, hubclient.Client, string, string) {
+			gp := projectPath
+			if gp == "" && globalMode {
+				gp = "global"
+			}
+			resolvedSettingsPath, _, _ := config.ResolveProjectPath(gp)
+			settings, err := config.LoadSettings(resolvedSettingsPath)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: failed to load settings: %v\n", err)
+			}
+			if settings == nil {
+				settings = &config.Settings{}
+			}
+
+			hubEP := invocationHubEndpoint()
+
+			// Create the authenticated client for the Hub checks if a Hub endpoint
+			// is configured.
+			var hubClient hubclient.Client
+			var authSource string
+			if hubEP != "" {
+				// The credential source is reported only for a client that was
+				// built: no request is sent otherwise.
+				if c, source, err := getHubClientWithAuthSource(settings); err == nil {
+					hubClient = c
+					authSource = source
+				}
+			}
+			var linkedProjectID string
+			if settings.Hub != nil {
+				linkedProjectID = settings.Hub.ProjectID
+			}
+			return hubEP, hubClient, authSource, linkedProjectID
+		},
+		localSettingsChecks: func(r *doctorReport) {
+			r.localSettingsChecks()
+		},
+		runtimeSection: func(r *doctorReport) {
+			resolved, err := resolveActiveProjectPath()
+			if err != nil {
+				r.addNoProjectCheck()
+				r.brokerLayoutChecks()
+				return
+			}
+
+			rt := scionruntime.GetRuntime(resolved, profile)
+			var diag scionruntime.Diagnosable
+			var opts scionruntime.DiagnosticOpts
+			if d, ok := rt.(scionruntime.Diagnosable); ok {
+				diag = d
+				projectDir, _ := config.GetResolvedProjectDir(resolved)
+				if vs, _, err := config.LoadEffectiveSettings(projectDir); err == nil && vs != nil {
+					if rtConfig, _, rtErr := vs.ResolveRuntime(profile); rtErr == nil {
+						opts.Namespace = rtConfig.Namespace
+						opts.GKEMode = rtConfig.GKE
+					}
+					var srv *config.V1ServerConfig
+					if gs, _, gErr := config.LoadGlobalSettingsWithOverlay(); gErr == nil && gs != nil {
+						srv = gs.Server
+						opts.CreateServiceAccounts = doctorCreateServiceAccounts(vs, gs, profile)
+					}
+					opts.SharedDirStorageClass, opts.SharedDirStorageShared = doctorSharedDirStorage(vs, srv, profile)
+					opts.Server = srv
+				}
+			}
+			r.runtimeSection(rt.Name(), diag, opts)
+			r.brokerLayoutChecks()
+		},
+	}
+}
+
+func runDoctor(cmd *cobra.Command) error {
+	sections, err := parseDoctorSections(doctorSections, cmd != nil && cmd.Flags().Changed("section"))
+	if err != nil {
+		return err
+	}
 	r := newDoctorReport()
-	r.text(fmt.Sprintf("%sScion Doctor%s\n\n", util.Bold, util.Reset))
+	return r.execute(sections, defaultDoctorDeps())
+}
 
-	// General checks
-	r.text(fmt.Sprintf("%sGeneral%s\n", util.Bold, util.Reset))
-	r.add(&r.General, checkGit())
-	r.add(&r.General, checkTmux())
+func (r *doctorReport) execute(sections doctorSectionSet, deps doctorDeps) error {
+	r.text(fmt.Sprintf("%sScion Doctor%s\n", util.Bold, util.Reset))
 
-	// Resolve settings and hub endpoint
-	gp := projectPath
-	if gp == "" && globalMode {
-		gp = "global"
-	}
-	resolvedSettingsPath, _, _ := config.ResolveProjectPath(gp)
-	settings, err := config.LoadSettings(resolvedSettingsPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: failed to load settings: %v\n", err)
-	}
-	if settings == nil {
-		settings = &config.Settings{}
-	}
-
-	hubEP := invocationHubEndpoint()
-
-	// Create the authenticated client for the Hub checks if a Hub endpoint
-	// is configured.
-	var hubClient hubclient.Client
-	if hubEP != "" {
-		// The credential source is reported only for a client that was
-		// built: no request is sent otherwise.
-		if c, source, err := getHubClientWithAuthSource(settings); err == nil {
-			hubClient = c
-			r.authSource = source
+	if sections.general {
+		r.heading("General")
+		for _, c := range deps.generalChecks() {
+			r.add(&r.General, c)
 		}
 	}
-	var linkedProjectID string
-	if settings.Hub != nil {
-		linkedProjectID = settings.Hub.ProjectID
-	}
 
-	r.heading("Hub Health")
-	ph := r.hubChecks(hubEP, hubClient, linkedProjectID)
-	// Checks of this machine's settings, reported with the Hub checks.
-	r.localSettingsChecks()
+	if sections.hub || sections.platform {
+		hubEP, hubClient, authSource, linkedProjectID := deps.resolveHub()
+		r.authSource = authSource
 
-	r.heading("Platform Health")
-	r.platformHealthSection(ph)
-
-	// Resolve the active runtime
-	r.heading("Runtime")
-	resolved, err := resolveActiveProjectPath()
-	if err != nil {
-		return r.noProject()
-	}
-
-	rt := scionruntime.GetRuntime(resolved, profile)
-	var diag scionruntime.Diagnosable
-	var opts scionruntime.DiagnosticOpts
-	if d, ok := rt.(scionruntime.Diagnosable); ok {
-		diag = d
-		projectDir, _ := config.GetResolvedProjectDir(resolved)
-		if vs, _, err := config.LoadEffectiveSettings(projectDir); err == nil && vs != nil {
-			if rtConfig, _, rtErr := vs.ResolveRuntime(profile); rtErr == nil {
-				opts.Namespace = rtConfig.Namespace
-				opts.GKEMode = rtConfig.GKE
-			}
-			var srv *config.V1ServerConfig
-			if gs, _, gErr := config.LoadGlobalSettings(); gErr == nil && gs != nil {
-				srv = gs.Server
-			}
-			opts.SharedDirStorageClass, opts.SharedDirStorageShared = doctorSharedDirStorage(vs, srv, profile)
-			opts.Server = srv
+		switch {
+		case sections.hub && sections.platform:
+			r.heading("Hub Health")
+			ph := r.runHubChecks(hubEP, hubClient, linkedProjectID, true)
+			// Checks of this machine's settings, reported with the Hub checks.
+			deps.localSettingsChecks(r)
+			r.heading("Platform Health")
+			r.platformHealthSection(ph)
+		case sections.hub:
+			r.heading("Hub Health")
+			r.runHubChecks(hubEP, hubClient, linkedProjectID, false)
+			deps.localSettingsChecks(r)
+			r.platformHealthNotSelected()
+		case sections.platform:
+			// Platform Health depends on the Hub connectivity probe and health summary
+			// read, without emitting Hub Health checks.
+			d1, healthz := probeDoctorHubConnectivity(hubEP, hubClient)
+			hubConnected := d1.Status == "pass" || d1.Status == "warn"
+			ph := fetchDoctorPlatformHealth(hubEP, hubConnected || healthz.answered, hubClient)
+			r.hub = doctorHubContext(hubEP, r.authSource, healthz, ph.summary)
+			r.heading("Platform Health")
+			r.platformHealthSection(ph)
 		}
+	} else {
+		r.platformHealthNotSelected()
 	}
-	r.runtimeSection(rt.Name(), diag, opts)
+
+	if sections.runtime {
+		r.heading("Runtime")
+		deps.runtimeSection(r)
+	}
 	return r.finish()
+}
+
+func (r *doctorReport) platformHealthNotSelected() {
+	r.platformState = doctorJSONPlatformHealth{
+		State:   doctorPHStateSkipped,
+		Reason:  doctorPHReasonNotSelected,
+		Message: "Platform Health section was not selected",
+	}
+}
+
+// doctorCreateServiceAccounts reports whether the active profile's runtime
+// entry sets create_service_accounts in the broker's global settings (with DB
+// overlay), never from a project's own settings.yaml.
+func doctorCreateServiceAccounts(vs, gs *config.VersionedSettings, profileName string) bool {
+	if vs == nil || gs == nil {
+		return false
+	}
+	if profileName == "" {
+		profileName = vs.ActiveProfile
+	}
+	p, ok := vs.Profiles[profileName]
+	if !ok || p.Runtime == "" {
+		return false
+	}
+	return gs.Runtimes[p.Runtime].CreateServiceAccounts
 }
 
 // hubChecks runs the Hub checks (D1-D4, D9) and reads the health summary
@@ -527,6 +690,10 @@ func runDoctor() error {
 // replaces the list-based broker (D3) and agent (D4) checks; otherwise
 // those run as a fallback.
 func (r *doctorReport) hubChecks(hubEP string, client hubclient.Client, linkedProjectID string) doctorPlatformHealth {
+	return r.runHubChecks(hubEP, client, linkedProjectID, true)
+}
+
+func (r *doctorReport) runHubChecks(hubEP string, client hubclient.Client, linkedProjectID string, fetchPlatform bool) doctorPlatformHealth {
 	// D1: Hub Connectivity
 	d1, healthz := probeDoctorHubConnectivity(hubEP, client)
 	r.add(&r.HubChecks, d1)
@@ -539,10 +706,13 @@ func (r *doctorReport) hubChecks(hubEP string, client hubclient.Client, linkedPr
 		r.add(&r.HubChecks, doctorHubCredentialCheck(r.authSource))
 	}
 
-	// The summary is read whenever the Hub answered, even if its /healthz
-	// reports unhealthy: the summary says why, and a Hub that cannot read
-	// its database answers 503, which has its own message.
-	ph := fetchDoctorPlatformHealth(hubEP, hubConnected || hubAnswered, client)
+	var ph doctorPlatformHealth
+	if fetchPlatform {
+		// The summary is read whenever the Hub answered, even if its /healthz
+		// reports unhealthy: the summary says why, and a Hub that cannot read
+		// its database answers 503, which has its own message.
+		ph = fetchDoctorPlatformHealth(hubEP, hubConnected || hubAnswered, client)
+	}
 	if ph.summary != nil {
 		r.add(&r.HubChecks, scionruntime.CheckResult{Name: "broker-connectivity", Status: "skip", Message: "Reported under Platform Health"})
 		r.add(&r.HubChecks, scionruntime.CheckResult{Name: "agent-health", Status: "skip", Message: "Reported under Platform Health"})
@@ -694,11 +864,29 @@ func (r *doctorReport) localSettingsChecks() {
 	if d14, ok := checkDoctorLegacyPlacementPreflightHere(); ok {
 		r.add(&r.HubChecks, d14)
 	}
+	// D15: flat Cloud Run instance diagnostics (local check, read-only):
+	// checks each flat cloudrun instance's credentials_file, API
+	// reachability, and iam.serviceAccounts.actAs across all configured
+	// agent service accounts using the instance's credentials.
+	var doctorServerCfg *config.V1ServerConfig
+	if nfsErr == nil && nfsSettings != nil {
+		doctorServerCfg = nfsSettings.Server
+	}
+	for _, c := range checkDoctorFlatCloudRunInstancesHere(doctorServerCfg) {
+		r.add(&r.HubChecks, c)
+	}
+
+	// D16: agent git config pre-upgrade check (local check, read-only):
+	// lists existing agents whose checkouts agent start would refuse under
+	// the repository git config rules.
+	r.add(&r.HubChecks, checkDoctorAgentGitConfigPreflightHere())
 
 	// D6: Telemetry Pipeline (local check)
 	r.add(&r.HubChecks, checkDoctorTelemetry())
 	// D7: Container Images (local check)
-	r.add(&r.HubChecks, checkDoctorContainerImages())
+	for _, c := range checkDoctorContainerImagesHere(nfsSettings) {
+		r.add(&r.HubChecks, c)
+	}
 	// D8: Credential Validity (local check)
 	r.add(&r.HubChecks, checkDoctorCredentialValidity())
 }
@@ -750,33 +938,28 @@ func (r *doctorReport) runtimeSection(rtName string, diag scionruntime.Diagnosab
 	}
 }
 
-// noProject reports that no project was found, so the runtime checks are
-// skipped, and finishes the report.
-func (r *doctorReport) noProject() error {
+func (r *doctorReport) addNoProjectCheck() {
 	r.add(&r.Checks, scionruntime.CheckResult{
 		Name: "project", Status: "warn",
 		Message:     "No project found — skipping runtime checks",
 		Remediation: "Run 'scion init' to create a project.",
 	})
+}
+
+// noProject reports that no project was found, so the runtime checks are
+// skipped, and finishes the report.
+func (r *doctorReport) noProject() error {
+	r.addNoProjectCheck()
 	return r.finish()
 }
 
-// stripControlChars removes C0 and C1 control characters and DEL from s,
-// keeping newlines, so text from the Hub cannot carry terminal escape
-// sequences.
+// stripControlChars removes C0 and C1 control characters, DEL, and Unicode
+// format/bidi characters (category Cf, excluding U+200C ZWNJ and U+200D ZWJ
+// needed for scripts such as Persian and emoji sequences) from s, keeping
+// newlines, so text from the Hub cannot carry terminal escape sequences or
+// reorder rendered output.
 func stripControlChars(s string) string {
-	clean := func(r rune) bool {
-		return r != '\n' && (r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f))
-	}
-	if strings.IndexFunc(s, clean) < 0 {
-		return s
-	}
-	return strings.Map(func(r rune) rune {
-		if clean(r) {
-			return -1
-		}
-		return r
-	}, s)
+	return util.StripControlChars(s)
 }
 
 func resolveActiveProjectPath() (string, error) {
@@ -1308,74 +1491,6 @@ func checkDoctorTelemetry() scionruntime.CheckResult {
 		Name:    "telemetry",
 		Status:  "pass",
 		Message: fmt.Sprintf("Telemetry endpoint %s is reachable", endpoint),
-	}
-}
-
-// checkDoctorContainerImages performs D7: Container images check (local).
-// Note: This is a simplified check that scans for any images with "scion" in
-// the name. The design specifies checking per-configured-harness images, but
-// that requires loading the project's harness config which adds complexity.
-// A future enhancement could load harness configs and verify each image.
-func checkDoctorContainerImages() scionruntime.CheckResult {
-	// Find a container CLI (docker or podman)
-	var containerCLI string
-	for _, cli := range []string{"docker", "podman"} {
-		if _, err := exec.LookPath(cli); err == nil {
-			containerCLI = cli
-			break
-		}
-	}
-
-	if containerCLI == "" {
-		return scionruntime.CheckResult{
-			Name:    "container-images",
-			Status:  "skip",
-			Message: "No container runtime CLI found (docker/podman)",
-		}
-	}
-
-	imgCtx, imgCancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer imgCancel()
-	out, err := exec.CommandContext(imgCtx, containerCLI, "images", "--format", "{{.Repository}}:{{.Tag}}").Output()
-	if err != nil {
-		return scionruntime.CheckResult{
-			Name:    "container-images",
-			Status:  "skip",
-			Message: fmt.Sprintf("Could not list %s images: %v", containerCLI, err),
-		}
-	}
-
-	imageOutput := strings.TrimSpace(string(out))
-	if imageOutput == "" {
-		return scionruntime.CheckResult{
-			Name:        "container-images",
-			Status:      "warn",
-			Message:     fmt.Sprintf("No scion container images found via %s", containerCLI),
-			Remediation: "Pull scion images or check image_registry configuration",
-		}
-	}
-
-	images := strings.Split(imageOutput, "\n")
-	scionImageCount := 0
-	for _, img := range images {
-		if strings.Contains(img, "scion") {
-			scionImageCount++
-		}
-	}
-
-	if scionImageCount == 0 {
-		return scionruntime.CheckResult{
-			Name:        "container-images",
-			Status:      "warn",
-			Message:     fmt.Sprintf("No scion container images found via %s", containerCLI),
-			Remediation: "Pull scion images or check image_registry configuration",
-		}
-	}
-
-	return scionruntime.CheckResult{
-		Name:    "container-images",
-		Status:  "pass",
-		Message: fmt.Sprintf("%d scion image(s) found via %s", scionImageCount, containerCLI),
 	}
 }
 

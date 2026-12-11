@@ -28,6 +28,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -280,6 +281,7 @@ func TestAgentPendingConfig_LegacyCountClear(t *testing.T) {
 		row := pendingReloadAgent(t, s, agent.ID)
 		row.Phase = string(state.PhaseStopped)
 		require.NoError(t, s.UpdateAgent(context.Background(), row))
+		require.NoError(t, s.UpdateAgentStatus(context.Background(), row.ID, store.AgentStatusUpdate{Phase: string(state.PhaseStopped)}))
 		_, code, body := patchAgentBody(t, srv, agent.ID, map[string]interface{}{"config": map[string]interface{}{"max_turns": 0}})
 		require.Equal(t, http.StatusUnprocessableEntity, code, body)
 	})
@@ -370,6 +372,7 @@ func TestAgentPendingConfig_UnlimitedWaitsForCapableBroker(t *testing.T) {
 		row := pendingReloadAgent(t, s, agent.ID)
 		row.Phase = string(state.PhaseStopped)
 		require.NoError(t, s.UpdateAgent(context.Background(), row))
+		require.NoError(t, s.UpdateAgentStatus(context.Background(), row.ID, store.AgentStatusUpdate{Phase: string(state.PhaseStopped)}))
 		resp := patchPending(t, srv, agent.ID, map[string]interface{}{"config": map[string]interface{}{"system_prompt": "p"}})
 		assert.True(t, containsSubstring(resp.Warnings, "config.max_turns: Unlimited waits for a runtime broker that supports it"), "%v", resp.Warnings)
 		stored := pendingReloadAgent(t, s, agent.ID)
@@ -490,6 +493,7 @@ func waitingUnlimitedFixture(t *testing.T) (*Server, store.Store, *inlineCapture
 	row := pendingReloadAgent(t, s, agent.ID)
 	row.Phase = string(state.PhaseStopped)
 	require.NoError(t, s.UpdateAgent(context.Background(), row))
+	require.NoError(t, s.UpdateAgentStatus(context.Background(), row.ID, store.AgentStatusUpdate{Phase: string(state.PhaseStopped)}))
 	return srv, s, disp, pendingReloadAgent(t, s, agent.ID)
 }
 
@@ -589,6 +593,7 @@ func TestHTTPAgentDispatcher_UnlimitedWarningOnCreateAndStart(t *testing.T) {
 func TestAgentConfigPatch_UnlimitedLookupErrorWritesNothing(t *testing.T) {
 	disp := &inlineCaptureDispatcher{reincarnateTestDispatcher: newReincarnateTestDispatcher()}
 	srv, s, project, broker := setupReincarnateTestServer(t, disp)
+	setServerExperimentDefault(t, srv, experiments.AgentEditHeld, false)
 	_, fault := installBrokerReadFault(t, srv)
 	agent := newEditTestAgent(t, s, project, broker, state.PhaseStopped)
 	fault.Arm()

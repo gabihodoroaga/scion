@@ -15,11 +15,13 @@
 package util
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -997,10 +999,21 @@ func TestToHTTPSCloneURL(t *testing.T) {
 		// ssh:// → HTTPS
 		{"ssh://git@github.com/org/repo", "https://github.com/org/repo.git"},
 		{"ssh://git@github.com/org/repo.git", "https://github.com/org/repo.git"},
+		{"ssh://git@gitlab.example.com:2222/g/r.git", "https://gitlab.example.com/g/r.git"},
+		{"ssh://git@gitlab.example.com:2222/g/r", "https://gitlab.example.com/g/r.git"},
+		{"ssh://git@gerrit.example.com:29418/project/repo.git", "https://gerrit.example.com/project/repo.git"},
+		{"ssh://user@gerrit.example.com:29418/project/repo", "https://gerrit.example.com/project/repo.git"},
+		{"ssh://gerrit.example.com:29418/project/repo.git", "https://gerrit.example.com/project/repo.git"},
+		{"ssh://git@github.com:22/org/repo.git", "https://github.com/org/repo.git"},
+		{"ssh://git@[::1]:2222/org/repo", "https://[::1]/org/repo.git"},
+		{"ssh://git@[::1]/org/repo.git", "https://[::1]/org/repo.git"},
+		{"SSH://git@gitlab.example.com:2222/g/r.git", "https://gitlab.example.com/g/r.git"},
 
 		// HTTPS passthrough
 		{"https://github.com/org/repo.git", "https://github.com/org/repo.git"},
 		{"https://github.com/org/repo", "https://github.com/org/repo.git"},
+		{"https://git.example.com:8443/org/repo", "https://git.example.com:8443/org/repo.git"},
+		{"https://git@git.example.com:8443/org/repo", "https://git.example.com:8443/org/repo.git"},
 
 		// git:// → HTTPS
 		{"git://github.com/org/repo.git", "https://github.com/org/repo.git"},
@@ -1012,8 +1025,14 @@ func TestToHTTPSCloneURL(t *testing.T) {
 		{"https://dev.azure.com/org/project/_git/repo", "https://dev.azure.com/org/project/_git/repo"},
 		// ADO with erroneous .git suffix — must be stripped
 		{"https://dev.azure.com/org/project/_git/repo.git", "https://dev.azure.com/org/project/_git/repo"},
-		// ADO via visualstudio.com
+		// ADO with org@ userinfo and .git suffix
+		{"https://org@dev.azure.com/org/project/_git/repo.git", "https://dev.azure.com/org/project/_git/repo"},
+		// ADO via visualstudio.com (with and without .git)
 		{"https://myorg.visualstudio.com/project/_git/repo", "https://myorg.visualstudio.com/project/_git/repo"},
+		{"https://myorg.visualstudio.com/project/_git/repo.git", "https://myorg.visualstudio.com/project/_git/repo"},
+		// ADO SSH shorthand and ssh:// with port
+		{"git@ssh.dev.azure.com:v3/org/project/repo.git", "https://ssh.dev.azure.com/v3/org/project/repo"},
+		{"ssh://git@ssh.dev.azure.com:22/v3/org/project/repo.git", "https://ssh.dev.azure.com/v3/org/project/repo"},
 
 		// Empty
 		{"", ""},
@@ -1068,6 +1087,17 @@ func TestNormalizeGitRemote(t *testing.T) {
 		{"uppercase host", "https://GitHub.COM/org/repo.git", "github.com/org/repo"},
 		{"https trailing slash", "https://github.com/org/repo/", "github.com/org/repo"},
 		{"https trailing slash with .git", "https://github.com/org/repo.git/", "github.com/org/repo"},
+		{"ssh scheme with port", "ssh://git@gitlab.example.com:2222/g/r.git", "gitlab.example.com:2222/g/r"},
+		{"ssh scheme with port no .git", "ssh://git@gitlab.example.com:2222/g/r", "gitlab.example.com:2222/g/r"},
+		{"ssh scheme gerrit port", "ssh://git@gerrit.example.com:29418/project/repo.git", "gerrit.example.com:29418/project/repo"},
+		{"ssh scheme non-git user with port", "ssh://user@gerrit.example.com:29418/project/repo.git", "gerrit.example.com:29418/project/repo"},
+		{"ssh scheme no user with port", "ssh://gerrit.example.com:29418/project/repo.git", "gerrit.example.com:29418/project/repo"},
+		{"ssh scheme default port 22", "ssh://git@github.com:22/org/repo.git", "github.com:22/org/repo"},
+		{"ssh scheme ipv6 with port", "ssh://git@[::1]:2222/g/r.git", "[::1]:2222/g/r"},
+		{"ssh scheme password with port", "ssh://git:secret@gitlab.example.com:2222/g/r.git", "gitlab.example.com:2222/g/r"},
+		{"ssh scheme uppercase with port and trailing slash", "SSH://Git@GitLab.Example.COM:2222/Org/Repo.GIT/", "gitlab.example.com:2222/org/repo"},
+		{"https with port", "https://git.example.com:8443/org/repo.git", "git.example.com:8443/org/repo"},
+		{"https with git user and port", "https://git@git.example.com:8443/org/repo.git", "git.example.com:8443/org/repo"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1405,6 +1435,11 @@ func TestClassifyGitError(t *testing.T) {
 		{"could not read username", "fatal: could not read Username for 'https://github.com'", GitErrAuth},
 		{"not found", "fatal: repository 'https://github.com/org/repo.git/' not found", GitErrNotFound},
 		{"404", "ERROR: Repository not found. 404", GitErrNotFound},
+		{"ado TF401019 with not found", "remote: TF401019: The Git repository with name or identifier repo.git does not exist or you do not have permissions for the operation you are attempting.\nfatal: repository 'https://dev.azure.com/org/proj/_git/repo.git/' not found", GitErrNotFound},
+		{"ado TF401019 alone", "remote: TF401019: The Git repository with name or identifier repo.git does not exist.", GitErrNotFound},
+		{"embedded 401 digits not auth", "fatal: commit 12340156 not found", GitErrNotFound},
+		{"embedded 403 digits not auth", "remote: TF403000: something does not exist", GitErrNotFound},
+		{"standalone 401 still auth", "fatal: unable to access 'https://dev.azure.com/org/proj/_git/repo/': The requested URL returned error: 401", GitErrAuth},
 		{"network error", "fatal: unable to access: Could not resolve host: github.com", GitErrNetwork},
 		{"connection refused", "fatal: unable to connect: connection refused", GitErrNetwork},
 		{"timed out", "fatal: unable to access: timed out", GitErrNetwork},
@@ -1423,6 +1458,98 @@ func TestClassifyGitError(t *testing.T) {
 				t.Errorf("ClassifyGitError(%q).Message = %q, want %q", tt.stderr, gitErr.Message, tt.stderr)
 			}
 		})
+	}
+}
+
+func TestClassifyGitError_RemoteHostAndGuidance(t *testing.T) {
+	t.Run("ADO TF401019 not found names dev.azure.com without GitHub", func(t *testing.T) {
+		stderr := "remote: TF401019: The Git repository with name or identifier repo.git does not exist.\nfatal: repository 'https://dev.azure.com/org/proj/_git/repo.git/' not found"
+		gitErr := ClassifyGitError(stderr)
+		if gitErr.Kind != GitErrNotFound {
+			t.Fatalf("Kind = %v, want GitErrNotFound", gitErr.Kind)
+		}
+		if gitErr.RemoteHost != "dev.azure.com" {
+			t.Fatalf("RemoteHost = %q, want %q", gitErr.RemoteHost, "dev.azure.com")
+		}
+		guidance := gitErr.UserGuidance()
+		if !strings.Contains(guidance, "dev.azure.com") {
+			t.Errorf("UserGuidance() = %q, want it to name dev.azure.com", guidance)
+		}
+		if strings.Contains(guidance, "GitHub") || strings.Contains(guidance, "GITHUB_TOKEN") {
+			t.Errorf("UserGuidance() = %q, must not mention GitHub/GITHUB_TOKEN for ADO", guidance)
+		}
+	})
+
+	t.Run("ADO auth failure names dev.azure.com without GitHub", func(t *testing.T) {
+		stderr := "fatal: Authentication failed for 'https://dev.azure.com/org/proj/_git/repo/'"
+		gitErr := ClassifyGitError(stderr)
+		if gitErr.Kind != GitErrAuth {
+			t.Fatalf("Kind = %v, want GitErrAuth", gitErr.Kind)
+		}
+		if gitErr.RemoteHost != "dev.azure.com" {
+			t.Fatalf("RemoteHost = %q, want %q", gitErr.RemoteHost, "dev.azure.com")
+		}
+		guidance := gitErr.UserGuidance()
+		if !strings.Contains(guidance, "dev.azure.com") {
+			t.Errorf("UserGuidance() = %q, want it to name dev.azure.com", guidance)
+		}
+		if strings.Contains(guidance, "GitHub") || strings.Contains(guidance, "GITHUB_TOKEN") {
+			t.Errorf("UserGuidance() = %q, must not mention GitHub/GITHUB_TOKEN for ADO", guidance)
+		}
+	})
+
+	t.Run("GitHub auth failure names github.com and GitHub credentials", func(t *testing.T) {
+		stderr := "fatal: Authentication failed for 'https://github.com/org/repo.git/'"
+		gitErr := ClassifyGitError(stderr)
+		if gitErr.Kind != GitErrAuth {
+			t.Fatalf("Kind = %v, want GitErrAuth", gitErr.Kind)
+		}
+		if gitErr.RemoteHost != "github.com" {
+			t.Fatalf("RemoteHost = %q, want %q", gitErr.RemoteHost, "github.com")
+		}
+		guidance := gitErr.UserGuidance()
+		if !strings.Contains(guidance, "github.com") || !strings.Contains(guidance, "GITHUB_TOKEN") {
+			t.Errorf("UserGuidance() = %q, want github.com and GITHUB_TOKEN", guidance)
+		}
+	})
+
+	t.Run("ClassifyGitErrorForURL sets host when stderr omits URL", func(t *testing.T) {
+		gitErr := ClassifyGitErrorForURL("fatal: Invalid credentials", "https://myorg.visualstudio.com/proj/_git/repo")
+		if gitErr.Kind != GitErrAuth {
+			t.Fatalf("Kind = %v, want GitErrAuth", gitErr.Kind)
+		}
+		if gitErr.RemoteHost != "myorg.visualstudio.com" {
+			t.Fatalf("RemoteHost = %q, want %q", gitErr.RemoteHost, "myorg.visualstudio.com")
+		}
+		guidance := gitErr.UserGuidance()
+		if !strings.Contains(guidance, "myorg.visualstudio.com") {
+			t.Errorf("UserGuidance() = %q, want myorg.visualstudio.com", guidance)
+		}
+		if strings.Contains(guidance, "GitHub") || strings.Contains(guidance, "GITHUB_TOKEN") {
+			t.Errorf("UserGuidance() = %q, must not mention GitHub/GITHUB_TOKEN", guidance)
+		}
+	})
+}
+
+func TestCloneURLHost(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		{"https://dev.azure.com/org/proj/_git/repo", "dev.azure.com"},
+		{"https://org@dev.azure.com:443/org/proj/_git/repo", "dev.azure.com"},
+		{"https://MyOrg.VisualStudio.com/proj/_git/repo", "myorg.visualstudio.com"},
+		{"https://github.com/org/repo.git", "github.com"},
+		{"git@gitlab.com:org/repo.git", "gitlab.com"},
+		{"ssh://git@ssh.dev.azure.com:22/v3/org/proj/repo", "ssh.dev.azure.com"},
+		{"dev.azure.com/org/proj/_git/repo", "dev.azure.com"},
+		{"/tmp/local-repo", ""},
+		{"", ""},
+	}
+	for _, tt := range tests {
+		if got := CloneURLHost(tt.input); got != tt.want {
+			t.Errorf("CloneURLHost(%q) = %q, want %q", tt.input, got, tt.want)
+		}
 	}
 }
 
@@ -1513,6 +1640,48 @@ func TestCheckGitVersion_Gate(t *testing.T) {
 		t.Setenv("SCION_GIT_BINARY", fakeGitBinary(t, "2.49.0"))
 		if err := CheckGitVersion(); err != nil {
 			t.Errorf("CheckGitVersion() = %v, want nil for git 2.49.0", err)
+		}
+	})
+
+	t.Run("GetGitVersionContext sees newer git installed earlier in PATH", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("shell-script fake git binary requires unix")
+		}
+		brewDir := t.TempDir()
+		sysDir := t.TempDir()
+		writeGit := func(dir, ver string) {
+			t.Helper()
+			p := filepath.Join(dir, "git")
+			if err := os.WriteFile(p, []byte(fmt.Sprintf("#!/bin/sh\necho 'git version %s'\n", ver)), 0o755); err != nil {
+				t.Fatalf("write fake git: %v", err)
+			}
+		}
+		writeGit(sysDir, "2.39.5")
+		t.Setenv("SCION_GIT_BINARY", "")
+		t.Setenv("PATH", brewDir+string(os.PathListSeparator)+sysDir)
+
+		ver1, _, err := GetGitVersionContext(context.Background())
+		if err != nil {
+			t.Fatalf("initial GetGitVersionContext() error = %v", err)
+		}
+		if ver1 != "2.39.5" {
+			t.Fatalf("initial version = %q, want 2.39.5", ver1)
+		}
+		if err := CheckGitVersionString(ver1); err == nil {
+			t.Fatal("CheckGitVersionString(2.39.5) = nil, want error")
+		}
+
+		writeGit(brewDir, "2.56.0")
+
+		ver2, _, err := GetGitVersionContext(context.Background())
+		if err != nil {
+			t.Fatalf("re-check GetGitVersionContext() error = %v", err)
+		}
+		if ver2 != "2.56.0" {
+			t.Fatalf("re-check version = %q, want 2.56.0", ver2)
+		}
+		if err := CheckGitVersionString(ver2); err != nil {
+			t.Errorf("CheckGitVersionString(2.56.0) = %v, want nil", err)
 		}
 	})
 }

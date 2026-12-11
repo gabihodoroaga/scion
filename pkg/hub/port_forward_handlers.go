@@ -30,6 +30,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/conduit/router"
+	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/portforward"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/logging"
@@ -52,6 +53,7 @@ const (
 var deniedExposedPorts = map[int]string{
 	9810:  "scion hub API",
 	18380: "scion metadata server",
+	18381: "scion startup listener",
 }
 
 var errNoPortTunnel = errors.New("no active port-forward tunnel")
@@ -398,11 +400,11 @@ func (s *Server) proxyAgentPort(w http.ResponseWriter, r *http.Request, agentID 
 	}
 	exposed := findExposedPort(agent.ExposedPorts, port)
 	if exposed == nil {
-		writePortNotExposed(w, r)
+		s.writePortNotExposed(w, r)
 		return
 	}
 	if s.config.ConduitPolicy.PortDenied(exposed.Port) {
-		writePortDenied(w, r)
+		s.writePortDenied(w, r)
 		return
 	}
 	// The bare proxy URL (.../proxy, no trailing slash) is answered with a
@@ -449,9 +451,13 @@ type portProxyPolicy struct {
 
 // writePortNotExposed answers a request for a port the agent has not
 // exposed: the proxy error page for a browser, else a JSON 404.
-func writePortNotExposed(w http.ResponseWriter, r *http.Request) {
+func (s *Server) writePortNotExposed(w http.ResponseWriter, r *http.Request) {
+	writePortNotExposedWithBranding(w, r, s.ResolvedBranding())
+}
+
+func writePortNotExposedWithBranding(w http.ResponseWriter, r *http.Request, b *config.ResolvedBranding) {
 	if isBrowserRequest(r) {
-		writeProxyErrorHTML(w, http.StatusNotFound, "Port Not Available",
+		writeProxyErrorHTMLWithBranding(w, b, http.StatusNotFound, "Port Not Available",
 			"The requested port is not exposed on this agent.")
 		return
 	}
@@ -460,9 +466,13 @@ func writePortNotExposed(w http.ResponseWriter, r *http.Request) {
 
 // writePortDenied answers a request for a port denied by operator policy:
 // the proxy error page for a browser, else a JSON 403.
-func writePortDenied(w http.ResponseWriter, r *http.Request) {
+func (s *Server) writePortDenied(w http.ResponseWriter, r *http.Request) {
+	writePortDeniedWithBranding(w, r, s.ResolvedBranding())
+}
+
+func writePortDeniedWithBranding(w http.ResponseWriter, r *http.Request, b *config.ResolvedBranding) {
 	if isBrowserRequest(r) {
-		writeProxyErrorHTML(w, http.StatusForbidden, "Port Not Available",
+		writeProxyErrorHTMLWithBranding(w, b, http.StatusForbidden, "Port Not Available",
 			"The operator does not allow access to this port.")
 		return
 	}
@@ -542,7 +552,7 @@ func (s *Server) proxyToAgentPort(w http.ResponseWriter, r *http.Request, identi
 	// answered (served) or the tunnel could not reach it (offline).
 	transport, outcome = portViewTransportLegacy, portViewRequestRefused
 	if s.config.ConduitPolicy.PortDenied(port) {
-		writePortDenied(w, r)
+		s.writePortDenied(w, r)
 		return
 	}
 	// No path without a target-side deadline (design §3.5 Q14, v2.21.46):
@@ -555,7 +565,7 @@ func (s *Server) proxyToAgentPort(w http.ResponseWriter, r *http.Request, identi
 	if isWebSocketUpgrade(r) {
 		if conduitOn && !s.portTunnels.has(agent.ID) {
 			outcome = portViewRequestOffline
-			writeAgentOffline(w, r)
+			s.writeAgentOffline(w, r)
 			return
 		}
 		writeError(w, http.StatusNotImplemented, ErrCodeInvalidRequest, "WebSocket port forwarding is not supported in this revision", nil)
@@ -605,11 +615,11 @@ func (s *Server) proxyToAgentPort(w http.ResponseWriter, r *http.Request, identi
 		outcome = portViewRequestOffline
 		if errors.Is(err, errNoPortTunnel) {
 			if conduitOn {
-				writeAgentOffline(w, r)
+				s.writeAgentOffline(w, r)
 				return
 			}
 			if isBrowserRequest(r) {
-				writeProxyErrorHTML(w, http.StatusServiceUnavailable, "Service Unavailable",
+				writeProxyErrorHTMLWithBranding(w, s.ResolvedBranding(), http.StatusServiceUnavailable, "Service Unavailable",
 					"No active port-forward tunnel for this agent. The agent may not be running or the tunnel has not been established yet.")
 			} else {
 				writeError(w, http.StatusServiceUnavailable, ErrCodeRuntimeError, "No active port-forward tunnel for this agent", nil)
@@ -677,18 +687,18 @@ func (s *Server) proxyToAgentPort(w http.ResponseWriter, r *http.Request, identi
 	)
 }
 
-// writeProxyErrorHTML writes a self-contained HTML error page for browser requests
-// to proxy endpoints. It delegates to the shared renderErrorPage template.
-func writeProxyErrorHTML(w http.ResponseWriter, status int, title, message string) {
+// writeProxyErrorHTMLWithBranding writes a self-contained HTML error page for
+// browser requests to proxy endpoints with Hub branding applied.
+func writeProxyErrorHTMLWithBranding(w http.ResponseWriter, b *config.ResolvedBranding, status int, title, message string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
-	_, _ = fmt.Fprint(w, proxyErrorPageHTML(title, message))
+	_, _ = fmt.Fprint(w, proxyErrorPageHTMLWithBranding(b, title, message))
 }
 
-// proxyErrorPageHTML returns a self-contained HTML error page with the given
-// title and message, using the shared renderErrorPage template.
-func proxyErrorPageHTML(title, message string) string {
-	return renderErrorPage("Scion - "+title, "&#9888;&#65039;", "error", title, message)
+// proxyErrorPageHTMLWithBranding returns a self-contained HTML error page with
+// the given title, message, and Hub branding, using the shared renderErrorPage template.
+func proxyErrorPageHTMLWithBranding(b *config.ResolvedBranding, title, message string) string {
+	return renderErrorPageWithBranding(b, brandPageTitle(b, title), "&#9888;&#65039;", "error", title, message)
 }
 
 func (s *Server) handleAgentPortTunnel(w http.ResponseWriter, r *http.Request, agentID string) {
@@ -720,6 +730,10 @@ func (s *Server) authorizePortAccess(w http.ResponseWriter, r *http.Request, age
 			writeError(w, http.StatusForbidden, ErrCodeForbidden, "Agents can only access their own port registrations", nil)
 			return nil, false
 		}
+		if isShellAgent(agent) && action == ActionPortAccess {
+			writeError(w, http.StatusForbidden, ErrCodeForbidden, "execution container: port exposure and port access are not allowed", nil)
+			return nil, false
+		}
 		return agent, true
 	}
 	if userIdent := GetUserIdentityFromContext(ctx); userIdent != nil {
@@ -737,6 +751,9 @@ func (s *Server) authorizePortAccess(w http.ResponseWriter, r *http.Request, age
 // user take action on agent's ports. The page view route
 // (portViewIdentity) makes the same decision.
 func (s *Server) userPortAccessAllowed(ctx context.Context, user UserIdentity, agent *store.Agent, action Action) bool {
+	if isShellAgent(agent) && action == ActionPortAccess {
+		return false
+	}
 	return s.authzService.CheckAccess(ctx, user, agentResource(agent), action).Allowed
 }
 
@@ -854,57 +871,26 @@ func hopByHopHeader(k string) bool {
 	}
 }
 
-// stripFromProxyResponse reports whether a header from the proxied agent
-// response must not be relayed onto the hub origin: these are set by the
-// hub itself (or intentionally omitted) so the response is sandboxed and
-// cannot set or clear cookies, storage, or cache on the hub origin. CORS
-// response headers are owned by the hub's corsMiddleware; relaying the
-// agent's copies would duplicate them, which browsers reject. The page
-// headers the web server sets on every response (X-Frame-Options,
-// X-XSS-Protection, Referrer-Policy, Permissions-Policy; see
-// securityHeadersMiddleware) are the hub's too, so the hub's own page
-// headers are not combined with the proxied app's.
-func stripFromProxyResponse(k string) bool {
-	switch strings.ToLower(k) {
-	case "set-cookie", "set-cookie2", "content-security-policy", "x-content-type-options", "clear-site-data":
-		return true
-	case "x-frame-options", "x-xss-protection", "referrer-policy", "permissions-policy":
-		return true
-	case "access-control-allow-origin", "access-control-allow-credentials", "access-control-allow-methods",
-		"access-control-allow-headers", "access-control-allow-private-network", "access-control-expose-headers",
-		"access-control-max-age":
-		return true
-	default:
-		return false
-	}
-}
-
-// portProxyPolicyHeaders are the response headers applyPortProxyResponsePolicy
-// always sets. A transport that merges the app's headers into a response
-// writer removes them from the writer first, so each is sent once.
-// TestPortProxyPolicyHeadersMatchPolicy keeps the list equal to what the
-// policy sets.
-var portProxyPolicyHeaders = [...]string{"Content-Security-Policy", "Permissions-Policy", "X-Content-Type-Options"}
-
-// applyPortProxyResponsePolicy sets the hub's response policy on h, the
-// headers of a proxied app response after stripFromProxyResponse, for both
-// port proxy transports: the page view rules (portViewModifyResponse) when
-// policy.portView, then the sandbox policy with its Permissions-Policy, and
-// nosniff. The last two are set unconditionally and last: nothing sets them
-// on a proxied answer after this, so the app cannot replace them.
-func applyPortProxyResponsePolicy(h http.Header, policy portProxyPolicy) {
-	if policy.portView {
-		portViewModifyResponse(h)
-	}
-	setUntrustedContentHeaders(h, agentServedPageSandboxCSP)
-	h.Set("X-Content-Type-Options", "nosniff")
+// agentPortPolicyMiddleware applies the sandbox page policy to every response
+// on agent-port proxy routes before auth or routing runs, so every
+// hub-generated response (sign-in required, not found, forbidden, agent
+// offline, upstream errors, redirects) carries the policy even on a hub-only
+// listener without WebServer.securityHeadersMiddleware. Proxied app responses
+// replace these headers via portProxyPolicyHeaders and
+// applyPortProxyResponsePolicy without duplicating them.
+func agentPortPolicyMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isProxyRoute(r.URL.Path) {
+			setAgentPortPagePolicy(w.Header())
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // sensitiveHeader reports whether a request header is removed before a
 // request proxied to an agent's port reaches the app, on both port proxy
 // transports: the hub's credential headers, the federation token
-// (FederationTokenHeader) and the trusted-proxy identity headers
-// (extractProxyUser). The hub reads them for its own authentication; the
+// (FederationTokenHeader) and the X-Forwarded-User-* headers. The
 // agent's app never receives them.
 func sensitiveHeader(k string) bool {
 	switch strings.ToLower(k) {
@@ -1072,11 +1058,13 @@ func encodeLocationQuery(q string) string {
 // no-credentials answer points to.
 const portProxyMultiFileDocsURL = "https://googlecloudplatform.github.io/scion/hosted/user/port-forwarding/#multi-file-apps"
 
-// portProxyNoCredentialsBody is the static body of the no-credentials
-// answer on proxy routes (writePortProxyNoCredentials).
-const portProxyNoCredentialsBody = "Scion port proxy: pages opened through this URL can only use what is " +
+const portProxyNoCredentialsBodySuffix = " port proxy: pages opened through this URL can only use what is " +
 	"inside the page itself; separate scripts, stylesheets and requests back to the app are not served. " +
 	"Serve a single self-contained page. See " + portProxyMultiFileDocsURL + ".\n"
+
+// portProxyNoCredentialsBody is the default static body of the no-credentials
+// answer on proxy routes (writePortProxyNoCredentials).
+const portProxyNoCredentialsBody = config.DefaultBrandName + portProxyNoCredentialsBodySuffix
 
 // Headers of the no-credentials answer on proxy routes.
 const (
@@ -1086,14 +1074,15 @@ const (
 	portProxyHintSandboxedSub  = "sandboxed-subresource"
 )
 
-// writePortProxyNoCredentials answers a request to a port proxy route that
-// carries no credential and is not a page navigation (a script,
-// stylesheet, image or fetch requested by a proxied page) with a
-// plain-text 401 the browser can show and the page can read, instead of
-// the hub's JSON 401, which browsers report only as a MIME type error.
-// The body is static. It reports whether the request looked like a
-// sub-request from a proxied page (Origin "null" or a cross-site fetch).
-func writePortProxyNoCredentials(w http.ResponseWriter, r *http.Request) (hinted bool) {
+// writePortProxyNoCredentialsWithBranding answers a request to a port proxy
+// route that carries no credential and is not a page navigation (a script,
+// stylesheet, image or fetch requested by a proxied page) with a plain-text
+// 401 the browser can show and the page can read, instead of the hub's JSON
+// 401, which browsers report only as a MIME type error. It reports whether the
+// request looked like a sub-request from a proxied page (Origin "null" or a
+// cross-site fetch).
+func writePortProxyNoCredentialsWithBranding(w http.ResponseWriter, r *http.Request, b *config.ResolvedBranding) (hinted bool) {
+	b = brandOrDefault(b)
 	h := w.Header()
 	h.Set("Content-Type", "text/plain; charset=utf-8")
 	h.Set("X-Content-Type-Options", "nosniff")
@@ -1106,7 +1095,11 @@ func writePortProxyNoCredentials(w http.ResponseWriter, r *http.Request) (hinted
 	if hinted {
 		h.Set(portProxyHintHeader, portProxyHintSandboxedSub)
 	}
+	body := portProxyNoCredentialsBody
+	if b.Name != config.DefaultBrandName {
+		body = b.Name + portProxyNoCredentialsBodySuffix
+	}
 	w.WriteHeader(http.StatusUnauthorized)
-	_, _ = io.WriteString(w, portProxyNoCredentialsBody)
+	_, _ = io.WriteString(w, body)
 	return hinted
 }

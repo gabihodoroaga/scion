@@ -28,10 +28,21 @@ import (
 // accessor, never the s.experiments field directly, because many pkg/hub
 // tests build &Server{...} by struct literal without New() (ptone/scion#2217).
 func (s *Server) experimentRegistry() *experiments.Registry {
-	if s.experiments == nil {
+	s.experimentsMu.RLock()
+	reg := s.experiments
+	s.experimentsMu.RUnlock()
+	if reg == nil {
 		return experiments.Default()
 	}
-	return s.experiments
+	return reg
+}
+
+// setExperimentRegistry swaps the server's compiled experiment registry
+// safely with respect to concurrent experimentRegistry() readers.
+func (s *Server) setExperimentRegistry(reg *experiments.Registry) {
+	s.experimentsMu.Lock()
+	s.experiments = reg
+	s.experimentsMu.Unlock()
 }
 
 // experimentsSnapshot returns the cached experiments settings view, or an
@@ -52,11 +63,66 @@ func (s *Server) experimentEnabled(name string) bool {
 	return s.experimentEnabledIn(s.experimentsSnapshot(), name)
 }
 
+// conduitDeploymentDefault holds a startup-computed deployment default for
+// hub.conduit (SetConduitDeploymentDefault).
+type conduitDeploymentDefault struct {
+	on     bool
+	reason string
+}
+
+// SetConduitDeploymentDefault sets the deployment default for hub.conduit
+// (and its diagnostic reason when off). Call once at startup after
+// newCommandBus and before startConduit. Stored overrides and a malformed
+// experiments document still take precedence.
+func (s *Server) SetConduitDeploymentDefault(on bool, reason string) {
+	s.conduitDeploymentDefault.Store(&conduitDeploymentDefault{
+		on:     on,
+		reason: reason,
+	})
+}
+
+// ConduitDeploymentDefaultReason returns the diagnostic reason recorded by
+// SetConduitDeploymentDefault, or "" when no deployment default was set.
+func (s *Server) ConduitDeploymentDefaultReason() string {
+	if def := s.conduitDeploymentDefault.Load(); def != nil {
+		return def.reason
+	}
+	return ""
+}
+
+// SetConduitEarlyResolveGuardForTest arms or disarms a test-only guard that
+// panics if hub.conduit is resolved before SetConduitDeploymentDefault runs.
+func (s *Server) SetConduitEarlyResolveGuardForTest(on bool) {
+	s.conduitGuardEarlyResolve.Store(on)
+}
+
+// ConduitOverrideState reports the stored override state of hub.conduit
+// without resolving its effective value or reading the deployment default:
+//   - val, true, false when a non-malformed experiments document has an
+//     explicit override for hub.conduit;
+//   - false, false, true when the experiments document is malformed;
+//   - false, false, false when no override is stored.
+//
+// Startup code that runs before SetConduitDeploymentDefault (such as
+// newCommandBus) uses this to detect an explicit operator opt-in without
+// resolving hub.conduit early.
+func (s *Server) ConduitOverrideState() (val, explicit, malformed bool) {
+	snap := s.experimentsSnapshot()
+	if snap.Malformed {
+		return false, false, true
+	}
+	v, ok := snap.Overrides[conduitExperiment]
+	return v, ok, false
+}
+
 // experimentEnabledIn is the single resolution function. Callers that report
 // several values (resolvedExperiments, the admin responses in 1a-ii) take one
 // snapshot and resolve every name from it, so a concurrent refresh cannot
 // produce a mixed answer (ptone/scion#2217).
 func (s *Server) experimentEnabledIn(snap ExperimentsSnapshot, name string) bool {
+	if name == conduitExperiment && s.conduitGuardEarlyResolve.Load() && s.conduitDeploymentDefault.Load() == nil {
+		panic("hub.conduit resolved before SetConduitDeploymentDefault")
+	}
 	overrides := snap.Overrides
 	if _, set := overrides[name]; !set {
 		if def, ok := s.deploymentExperimentDefault(name); ok {
@@ -73,15 +139,14 @@ func (s *Server) experimentEnabledIn(snap ExperimentsSnapshot, name string) bool
 // this deployment when it differs by deployment from the compiled default,
 // with ok true; otherwise ok is false and the compiled default applies.
 //
-// hub.attachment_artifacts defaults on wherever the artifact service is
-// ready (attachmentArtifactsReady), local blob storage included
-// (ptone/scion#5828), and on every hub whose resource storage is an object
-// store (ptone/scion#5827): uploads then go to the artifact service and
-// reach each recipient agent through inbox delivery, so a workstation or
-// single-node hub needs no object storage for attachments.
+// hub.conduit uses the startup deployment default recorded via
+// SetConduitDeploymentDefault when set (e.g. off in hosted HA stage 1).
 func (s *Server) deploymentExperimentDefault(name string) (bool, bool) {
-	if name == experiments.AttachmentArtifacts && (s.objectStorageConfigured() || s.attachmentArtifactsReady()) {
-		return true, true
+	if name == conduitExperiment {
+		if def := s.conduitDeploymentDefault.Load(); def != nil {
+			return def.on, true
+		}
+		return false, false
 	}
 	return false, false
 }
@@ -139,8 +204,35 @@ func (s *Server) requireExperiment(name string, next http.HandlerFunc) http.Hand
 
 // dispatchExperimentNames are the server-layer experiments whose state the
 // hub sends with each agent dispatch, because they change what the broker
-// does. hub.conduit is added separately (see dispatchExperiments).
-var dispatchExperimentNames = []string{experiments.K8sNFSHome, experiments.AgentPlugins, experiments.CloudRunNativeIdentity}
+// does. hub.conduit, hub.conduit_deliver, hub.exec_schedules and
+// hub.command_requests are added separately (see dispatchExperiments).
+//
+// It also lists every experiment a platform skill gates on (experiment:
+// frontmatter or a scion:experiment block, ptone/scion#7830): the broker
+// evaluates those gates from the dispatched state. A test fails when a
+// skill names an experiment that is missing here.
+var dispatchExperimentNames = []string{
+	experiments.K8sNFSHome,
+	experiments.K8sWorkloadIdentitySetup,
+	experiments.AgentPlugins,
+	experiments.CloudRunNativeIdentity,
+	experiments.CloudRunEphemeralAgents,
+	experiments.BrokerLayoutRepair,
+	experiments.Decisions,
+	experiments.Artifacts,
+	experiments.MessagePolicies,
+	experiments.CodeSpanMentions,
+	experiments.AgentSecrets,
+	experiments.AgentPolicyDurationBackstop,
+	experiments.Triggers,
+	experiments.GitHubTriggers,
+	experiments.JiraIntegration,
+	experiments.RuleProposals,
+	experiments.SystemOne,
+	experiments.ChatTriggers,
+	experiments.TriggersTargetAgentRead,
+	experiments.MessageDeliveryStatus,
+}
 
 // dispatchExperiments returns the dispatch experiments that are enabled
 // now, resolved from one snapshot, or nil when none is. hub.conduit is a
@@ -158,6 +250,25 @@ func (s *Server) dispatchExperiments() []string {
 	}
 	if s.conduitServingIn(snap) || s.conduitIngressServingIn(snap) {
 		out = append(out, conduitExperiment)
+		// hub.conduit_deliver needs hub.conduit (gap G6 of the v2.22
+		// freeze): it reaches the broker and the agent only while conduit
+		// is served. The agent registers deliver-message from it at
+		// launch; the broker routes the agent's deliveries over conduit
+		// only for agents launched with it.
+		if s.experimentEnabledIn(snap, experiments.ConduitDeliver) {
+			out = append(out, experiments.ConduitDeliver)
+		}
+		// hub.exec_schedules needs hub.conduit too (design D8): the agent
+		// registers exec-start and exec-status from it at launch.
+		if s.experimentEnabledIn(snap, experiments.ExecSchedules) {
+			out = append(out, experiments.ExecSchedules)
+		}
+		// hub.command_requests needs hub.conduit too: shell execution
+		// containers register exec-start and exec-status from it at launch
+		// (LLM agents ignore it).
+		if s.experimentEnabledIn(snap, experiments.CommandRequests) {
+			out = append(out, experiments.CommandRequests)
+		}
 	}
 	return out
 }

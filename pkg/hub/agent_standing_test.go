@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -59,13 +60,18 @@ func TestStanding_HeldAndChainHeld(t *testing.T) {
 }
 
 func TestStanding_InactiveRootDenied(t *testing.T) {
-	f := newMSFixture(t, "inactive-root")
-	ctx := context.Background()
-	u, err := f.s.GetUser(ctx, f.userID)
-	require.NoError(t, err)
-	u.Status = "suspended"
-	require.NoError(t, f.s.UpdateUser(ctx, u))
-	requireStandingReason(t, f.srv.agentStanding(ctx, f.agentA.ID), standingReasonRootInactive)
+	for _, status := range []string{store.UserStatusSuspended, store.UserStatusInvited} {
+		t.Run(status, func(t *testing.T) {
+			f := newMSFixture(t, "inactive-root-"+status)
+			ctx := context.Background()
+			require.NoError(t, f.srv.agentStanding(ctx, f.agentA.ID))
+			u, err := f.s.GetUser(ctx, f.userID)
+			require.NoError(t, err)
+			u.Status = status
+			require.NoError(t, f.s.UpdateUser(ctx, u))
+			requireStandingReason(t, f.srv.agentStanding(ctx, f.agentA.ID), standingReasonRootInactive)
+		})
+	}
 }
 
 // An agent with no edge, no owner, no ancestry and no creator has no
@@ -125,8 +131,7 @@ func TestStanding_DeletedAgentDenied(t *testing.T) {
 	ctx := context.Background()
 	a, err := f.s.GetAgent(ctx, f.agentA.ID)
 	require.NoError(t, err)
-	a.DeletedAt = time.Now()
-	require.NoError(t, f.s.UpdateAgent(ctx, a))
+	markAgentSoftDeletedAt(t, ctx, f.s, a.ID, time.Now())
 	requireStandingReason(t, f.srv.agentStanding(ctx, f.agentA.ID), standingReasonAgentDeleted)
 	requireStandingReason(t, f.srv.agentStanding(ctx, f.childC.ID), standingReasonChainDeleted)
 }
@@ -186,12 +191,12 @@ func (s *standingFaultStore) ListRoleBindingsForPrincipals(ctx context.Context, 
 func installStandingFaults(t *testing.T, f *msFixture) *standingFaultStore {
 	t.Helper()
 	fs := &standingFaultStore{Store: f.s}
-	origSrv, origAuthz := f.srv.store, f.srv.authzService.store
+	origSrv, origAuthz := f.srv.store, f.srv.authzService.Store()
 	f.srv.store = fs
-	f.srv.authzService.store = fs
+	f.srv.setTestAuthzStore(fs)
 	t.Cleanup(func() {
 		f.srv.store = origSrv
-		f.srv.authzService.store = origAuthz
+		f.srv.setTestAuthzStore(origAuthz)
 	})
 	return fs
 }
@@ -298,7 +303,7 @@ func TestStandingGates_RemovedRootDenied(t *testing.T) {
 	})
 	t.Run("tokenMint", func(t *testing.T) {
 		_, err := f.srv.AuthorizeAgentToken(ctx, f.agentA)
-		require.ErrorIs(t, err, errAgentNotInStanding)
+		require.ErrorIs(t, err, authz.ErrAgentNotInStanding)
 	})
 	t.Run("selfMessage", func(t *testing.T) {
 		ok, reason, _ := f.srv.authorizeAgentMessage(ctx, f.agentIdentity(f.agentA), f.agentA, false)
@@ -321,11 +326,11 @@ func TestStandingGates_RemovedRootDenied(t *testing.T) {
 	})
 	t.Run("scheduledAuthorAgent", func(t *testing.T) {
 		evt := store.ScheduledEvent{ID: "evt", EventType: "message", ProjectID: f.projectID, CreatedBy: f.agentA.ID}
-		require.Error(t, f.srv.scheduledFireStanding(ctx, evt, f.childC))
+		require.Error(t, fireStandingForTest(ctx, f.srv, evt, f.childC))
 	})
 	t.Run("scheduledDispatchAuthor", func(t *testing.T) {
 		evt := store.ScheduledEvent{ID: "evt2", EventType: "dispatch_agent", ProjectID: f.projectID, CreatedBy: f.agentA.ID}
-		require.Error(t, f.srv.scheduledFireStanding(ctx, evt, nil))
+		require.Error(t, fireStandingForTest(ctx, f.srv, evt, nil))
 	})
 	t.Run("agentCreatesChild", func(t *testing.T) {
 		rec := doRequestWithAgentToken(t, f.srv, http.MethodPost, "/api/v1/agents",
@@ -335,7 +340,7 @@ func TestStandingGates_RemovedRootDenied(t *testing.T) {
 	t.Run("ceilingUserHop", func(t *testing.T) {
 		u, err := f.s.GetUser(ctx, f.userID)
 		require.NoError(t, err)
-		ok, _, err := f.srv.authzService.userRelationshipAuthority(ctx, u, agentResource(f.agentA), ActionRead, "agent.read")
+		ok, _, err := f.srv.authzService.UserRelationshipAuthority(ctx, u, agentResource(f.agentA), ActionRead, "agent.read")
 		require.NoError(t, err)
 		assert.False(t, ok, "the removed user's owner relationship must not grant authority")
 	})
@@ -374,6 +379,19 @@ func TestStandingGates_RemovedRootDenied(t *testing.T) {
 		_ = json.Unmarshal(rec.Body.Bytes(), &body)
 		assert.Equal(t, "Insufficient permissions", body.Error.Message, "refused by the standing check, before the assignment lookup")
 	})
+	t.Run("oidcIdentityToken", func(t *testing.T) {
+		installTestOIDCKeyManager(t, f.srv)
+		f.srv.oidcTokenLifetime = 15 * time.Minute
+		claims, err := f.srv.agentTokenService.ValidateAgentToken(f.agentToken(f.agentA, ScopeIdentityToken))
+		require.NoError(t, err)
+		rec := doIdentityTokenRequest(t, f.srv, claims, identityTokenRequest{Audience: "https://api.example.com"})
+		isForbidden(t, rec)
+		var body struct {
+			Error struct{ Message string } `json:"error"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &body)
+		assert.Equal(t, "Insufficient permissions", body.Error.Message)
+	})
 }
 
 // Gates that read the hold itself: one fixture with A held, U still a member.
@@ -390,17 +408,6 @@ func TestStandingGates_HeldAgent(t *testing.T) {
 		require.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
 		assert.Equal(t, agentTokenRefusedBody, rec.Body.String())
 	})
-	t.Run("legacyToken", func(t *testing.T) {
-		legacyService, err := NewAgentTokenService(AgentTokenConfig{
-			SigningKey:    f.srv.agentTokenService.config.SigningKey,
-			TokenDuration: time.Hour,
-		})
-		require.NoError(t, err)
-		legacy, err := legacyService.GenerateAgentToken(f.agentA.ID, f.projectID, ScopesForRole(AgentRoleFull), nil)
-		require.NoError(t, err)
-		rec := doRequestWithAgentToken(t, f.srv, http.MethodGet, "/api/v1/agents/"+f.agentA.ID, nil, legacy)
-		require.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
-	})
 	// No new external token for a held agent.
 	t.Run("noGitHubTokenAfterHold", func(t *testing.T) {
 		rec := doRequestWithAgentToken(t, f.srv, http.MethodPost, "/api/v1/agents/"+f.agentA.ID+"/refresh-token", nil, tokA)
@@ -411,6 +418,20 @@ func TestStandingGates_HeldAgent(t *testing.T) {
 			rec := doRequestWithAgentToken(t, f.srv, http.MethodPost, path, map[string]interface{}{}, tokA)
 			require.Equal(t, http.StatusUnauthorized, rec.Code, path+": "+rec.Body.String())
 		}
+	})
+	t.Run("noOIDCIdentityTokenAfterHold", func(t *testing.T) {
+		oidcSrv := testOIDCServerWithRoutes(t)
+		t.Cleanup(func() { _ = oidcSrv.Shutdown(context.Background()) })
+		oidcF := newMSFixtureOn(t, "gates-held-oidc", oidcSrv, oidcSrv.store)
+		oidcTok := oidcF.agentToken(oidcF.agentA, append(append([]AgentTokenScope{}, ScopesForRole(AgentRoleFull)...), ScopeIdentityToken)...)
+		oidcF.hold(oidcF.agentA.ID, oidcF.userID)
+		rec := doRequestWithAgentToken(t, oidcF.srv, http.MethodPost, "/api/v1/agent/identity-token", map[string]string{"audience": "https://api.example.com"}, oidcTok)
+		require.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
+		// And even if a caller reaches the handler directly with claims in context, standing refuses.
+		claims, err := oidcF.srv.agentTokenService.ValidateAgentToken(oidcTok)
+		require.NoError(t, err)
+		directRec := doIdentityTokenRequest(t, oidcF.srv, claims, identityTokenRequest{Audience: "https://api.example.com"})
+		require.Equal(t, http.StatusForbidden, directRec.Code, directRec.Body.String())
 	})
 	t.Run("standingForbiddenHelperRefusesHeld", func(t *testing.T) {
 		rec := httptest.NewRecorder()
@@ -431,10 +452,10 @@ func TestStandingGates_HeldAgent(t *testing.T) {
 		}, f.ownerID)
 		// Control: every precondition other than the hold admits the send,
 		// so the refusal below comes from the held target.
-		auth, identity, err := f.srv.resolveScheduledAuthority(ctx, evt)
+		auth, identity, err := resolveScheduledAuthorityForTest(ctx, f.srv, evt)
 		require.NoError(t, err)
-		require.NoError(t, f.srv.authorizeScheduledMessageFire(ctx, evt, auth, identity, f.agentA))
-		err = f.srv.messageEventHandler()(ctx, evt)
+		require.NoError(t, f.srv.authorizeMessageFire(ctx, evt.ProjectID, auth, identity, f.agentA))
+		err = fireScheduledActionForTest(ctx, f.srv, "message", evt)
 		require.Error(t, err)
 		assert.Equal(t, errScheduledMessageRefused.Error(), err.Error())
 	})
@@ -443,7 +464,7 @@ func TestStandingGates_HeldAgent(t *testing.T) {
 			ID: tid("ms-held-dispatch-evt"), ProjectID: f.projectID, EventType: "dispatch_agent",
 			Payload: `{"agentName":"ms-held-sched-child","task":"t"}`, CreatedBy: f.agentA.ID,
 		}, f.agentA.ID)
-		err := f.srv.dispatchAgentEventHandler()(ctx, evt)
+		err := fireScheduledActionForTest(ctx, f.srv, "dispatch_agent", evt)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "scheduled dispatch refused")
 		_, getErr := f.s.GetAgentBySlug(ctx, f.projectID, "ms-held-sched-child")
@@ -499,9 +520,19 @@ func TestStandingGates_HeldAgent(t *testing.T) {
 		assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 	})
 	t.Run("reconcileDelivery", func(t *testing.T) {
-		err := f.srv.deliverMessage(ctx, &store.Message{AgentID: f.agentA.ID, Msg: "hi"})
+		argsJSON, err := MarshalDispatchArgs(&MessageDispatchArgs{Message: "hi"})
+		require.NoError(t, err)
+		_, err = f.srv.execDispatchMessage(ctx, store.BrokerDispatch{
+			ID:       tid("reconcile-dispatch"),
+			BrokerID: f.agentA.RuntimeBrokerID,
+			AgentID:  f.agentA.ID,
+			Op:       brokerDispatchOpMessage,
+			Args:     argsJSON,
+		})
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "suspended")
+		var heldErr *errAgentIdleSuspending
+		require.ErrorAs(t, err, &heldErr)
+		assert.Equal(t, string(state.PhaseSuspended), heldErr.agent.Phase)
 	})
 	t.Run("suspendedPrimaryWakeable", func(t *testing.T) {
 		a := *f.agentA
@@ -511,10 +542,10 @@ func TestStandingGates_HeldAgent(t *testing.T) {
 	})
 	t.Run("scheduledTargetHeld", func(t *testing.T) {
 		evt := store.ScheduledEvent{ID: "evt3", EventType: "message", ProjectID: f.projectID, CreatedBy: f.ownerID}
-		require.ErrorIs(t, f.srv.scheduledFireStanding(ctx, evt, f.agentA), errScheduledMessageRefused)
+		require.ErrorIs(t, fireStandingForTest(ctx, f.srv, evt, f.agentA), errScheduledMessageRefused)
 	})
 	t.Run("ceilingAgentHop", func(t *testing.T) {
-		_, _, err := f.srv.authzService.checkAgentHoldsPermission(ctx, f.agentA.ID, "agent.read", store.RoleScopeProject, f.projectID)
+		_, _, err := f.srv.authzService.CheckAgentHoldsPermission(ctx, f.agentA.ID, "agent.read", store.RoleScopeProject, f.projectID)
 		require.ErrorIs(t, err, store.ErrNotFound)
 	})
 	t.Run("heldMemberStillRefused", func(t *testing.T) {
@@ -538,7 +569,7 @@ func TestHeldAgent_RefusedWithoutDispatcherHook(t *testing.T) {
 	f.hold(f.agentA.ID, f.userID)
 
 	_, err := f.srv.AuthorizeAgentToken(ctx, f.agentA)
-	require.ErrorIs(t, err, errAgentNotInStanding)
+	require.ErrorIs(t, err, authz.ErrAgentNotInStanding)
 	rec := doRequestWithAgentToken(t, f.srv, http.MethodGet, "/api/v1/agents/"+f.agentA.ID, nil, tokA)
 	require.Equal(t, http.StatusUnauthorized, rec.Code)
 	ok, _, _ := f.srv.authorizeAgentMessage(ctx, f.agentIdentity(f.agentA), f.childC, false)

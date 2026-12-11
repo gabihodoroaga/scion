@@ -22,6 +22,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -35,6 +36,7 @@ import (
 func TestAgentConfigPatch_ClearsReachTheStart(t *testing.T) {
 	disp := &inlineCaptureDispatcher{reincarnateTestDispatcher: newReincarnateTestDispatcher()}
 	srv, s, project, broker := setupReincarnateTestServer(t, disp)
+	setServerExperimentDefault(t, srv, experiments.AgentEditHeld, false)
 	agent := newReincarnateTestAgent(t, s, project, broker, func(a *store.Agent) {
 		a.Phase = string(state.PhaseStopped)
 		a.AppliedConfig.InlineConfig = &api.ScionConfig{Harness: "claude", Env: map[string]string{"FOO": "1", "BAR": "2"}}
@@ -50,6 +52,7 @@ func TestAgentConfigPatch_ClearsReachTheStart(t *testing.T) {
 		require.NoError(t, err)
 		row.Phase = string(state.PhaseStopped)
 		require.NoError(t, s.UpdateAgent(t.Context(), row))
+		require.NoError(t, s.UpdateAgentStatus(t.Context(), row.ID, store.AgentStatusUpdate{Phase: string(state.PhaseStopped)}))
 		return starts[len(starts)-1]
 	}
 
@@ -67,7 +70,7 @@ func TestAgentConfigPatch_ClearsReachTheStart(t *testing.T) {
 	resp, code, body := patchAgentBody(t, srv, agent.ID, map[string]interface{}{
 		"config": map[string]interface{}{
 			"max_turns": nil, "thinking_level": nil, "system_prompt": "", "resources": nil,
-			"env": map[string]string{"BAR": "2"},
+			"env": map[string]interface{}{"FOO": nil, "BAR": "2"},
 		},
 	})
 	require.Equal(t, http.StatusOK, code, body)

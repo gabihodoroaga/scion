@@ -141,10 +141,11 @@ Each agent gets its own branch named `scion/<agent-name>`. This prevents conflic
 
 By default, git projects use a shallow clone with `depth=1` for fast startup. 
 
-- **Full Clones on Startup:** If an agent needs full git history for operations like `git log` or `git blame` from the very start, you can configure `depth: 0` (or set `SCION_GIT_DEPTH=0`). The `GitCloneConfig` API treats a depth of `0` as an explicit instruction to perform a complete, non-shallow clone.
-- **Unshallowing Later:** Alternatively, an agent with a shallow clone (`depth=1`) can unshallow itself later inside its session by running:
+- **Full or Deeper Clones on Startup:** If an agent needs git history for operations like `git diff main...HEAD`, `git merge-base`, `git log`, or `git blame` from the start, set `clone_depth: full` (or an integer `N`) on the agent's template or [profile](/scion/reference/orchestrator-settings/#profiles-profiles) (see [Agent Configuration](/scion/reference/agent-config/)). At the API/env level, `GitCloneConfig` (`depth: 0`) and `SCION_GIT_DEPTH=0` represent a full, non-shallow clone.
+- **Deepening Later:** Every per-agent clone container receives `SCION_GIT_DEPTH` (`1` by default, `N` for depth `N`, or `0` for full) and is oriented at startup that per-agent clones default to shallow depth 1. An agent with a shallow clone can deepen on demand inside its session:
   ```bash
-  git fetch --unshallow
+  git fetch --deepen=50 origin main   # reach a merge base incrementally
+  git fetch --unshallow               # fetch complete history
   ```
 
 #### Environment Variables
@@ -154,6 +155,7 @@ By default, git projects use a shallow clone with `depth=1` for fast startup.
 | `SCION_GIT_CLONE_URL` | URL of the repository to clone. Set by the broker from the project's clone settings only; a value in agent, settings or harness-config env is ignored | *(set by the broker)* |
 | `SCION_GIT_BRANCH` | Branch to clone | `main` |
 | `SCION_GIT_DEPTH` | Clone depth (set to `0` for full clone, omission defaults to shallow depth `1`) | `1` |
+| `SCION_GIT_CHECKOUT_WORKERS` | Parallel worker count passed to `git -c checkout.workers=<N>` by commands that write a work tree. The `sciontool init` workspace checkout reads it from the agent environment. The broker's host-side shared-workspace clone and `git worktree add` read it from the broker process's own environment. The Kubernetes NFS provisioning init container is not passed it and always uses the default `16`. Values: `0` uses the CPU count `git` detects, which in containers may be the host's rather than the container's limit; `1` forces sequential checkout; `2`–`64` sets an explicit worker count | `16` |
 | `SCION_GIT_TOKEN_REMOTE` | The project's git remote, as the Hub recorded it. Set by the broker only | *(none)* |
 
 Authentication is handled via the `GITHUB_TOKEN` environment variable, injected from the project's secrets, a GitHub App installation, or your personal environment through the env-gather flow. The clone uses the token only when the clone URL is HTTPS and names the project's git remote (the same host and owner/repository as `SCION_GIT_TOKEN_REMOTE`). A personal token (a user-scoped `GITHUB_TOKEN`, an agent or storage environment variable, a token collected through env-gather, or a broker/hub-scoped secret) is offered only when the project's recorded remote is on the GitHub host (`github.com`, or the host of `github_app.api_base_url` for GitHub Enterprise), whereas a project-bound credential (the project's GitHub App installation token or a project-scoped `GITHUB_TOKEN` secret) applies to the project's recorded remote on any host. A clone URL that names another host or repository, for example through a `scion.dev/clone-url` label, is cloned without the token, and no credential helper is configured for it. On every start of an existing clone-per-agent workspace, `sciontool init` reconciles `~/.gitconfig` to remove any unscoped `credential.helper` and any stale host-scoped helper when no token is offered, and agent-start clones run without host credential helpers, extra HTTP headers, or askpass. The same rule applies to the Kubernetes workspace-provisioning init container.
@@ -178,7 +180,7 @@ this git repository is not a scion project yet; run 'scion init' here first (or 
 A `.scion`-less repository inside another scion project is not refused: it links that parent
 project, so run `scion init` in the repository itself.
 
-`scion init` adds an untracked `.scion/` to your checkout and, unless it is already ignored, appends `.scion/agents/` to your `.gitignore`.
+`scion init` adds an untracked `.scion/` to your checkout and, unless it is already ignored, appends `.scion/agents/` to your `.gitignore`. When a remote Hub is selected, `scion init` skips local container-runtime detection and does not require `scion init --machine` first.
 
 #### On the local workstation Hub: a worktree of your checkout
 
@@ -276,11 +278,15 @@ project, whichever broker an agent lands on.
   Using hub, cloning repo https://github.com/org/repo.git
   ```
 - **The agent works from the remote's state**, not from your checkout, and its branch reaches you only after it pushes. Merge agent work via git push and pull request.
+- **Clones are shallow (`depth=1`) by default.** The Runtime Broker sets `SCION_GIT_DEPTH` (`1` by default, `N`, or `0` for full) in the container. Agents whose work needs history from the start (such as reviewers or investigators) can either deepen on demand (`git fetch --deepen=<N>` or `git fetch --unshallow`) or use `clone_depth: full` (or `N`) on their template or [profile](/scion/reference/orchestrator-settings/#profiles-profiles).
 
 To give agents on a remote Hub git worktrees instead of separate clones, create the project with the
 `worktree-per-agent` [workspace sharing mode](/scion/local/workspaces-and-sharing/): the broker then
 makes a worktree per agent of its own shared clone. The mode is set when the project is created on
-the Hub and cannot be changed later.
+the Hub and cannot be changed later. `worktree-per-agent` is not supported on shared (`nfs`) project
+storage for Docker, Podman, or Apple `container` runtimes (agent create, start, and restart are
+refused with `412 unsupported_capability`): use `clone-per-agent` on NFS, or run the project on a
+Runtime Broker using local `project_storage`.
 
 #### Git that Scion runs on the host
 
@@ -313,9 +319,14 @@ the agent start or workspace pull rather than being ignored.
 - **Refused on both** (so an agent cannot make the broker's or your own git run a command): any
   `credential.*`, `url.*.insteadOf`, `http.*`, `gpg.*` program/signing-file keys, any `*.program`,
   `alias.*`, `core.sshCommand`/`editor`, a remote's `uploadpack`/`receivepack`/`proxy`, diff/merge
-  command or textconv drivers, non-standard `filter.*` drivers, and any key not on the list. If a
-  command is refused, the error names the key; remove it from the repository's `.git/config` (or
-  `config.worktree`).
+  command or textconv drivers, non-standard `filter.*` drivers, and any key not on the list.
+  Host-side git (including `git worktree add` and branch lookups during agent creation on a linked
+  checkout) always refuses command keys outside the four pinned keys above (`core.hooksPath`,
+  `core.fsmonitor`, `core.pager`, `submodule.recurse`). If a command is refused, the error names
+  the offending key; remove it from the repository's `.git/config` (or `config.worktree`), and
+  instead set personal git preferences in your global git config (`~/.gitconfig` /
+  `git config --global`) or pass them per command with `git -c <key>=<val>` (for example,
+  `git -c core.editor=vim ...`).
 - **Partial clones:** a partial clone made by current git (`git clone --filter=...`, which records
   `remote.<name>.promisor` and `remote.<name>.partialclonefilter`) is allowed; git then fetches
   missing objects from that remote's own URL. `extensions.partialClone` (written by older git) and
@@ -451,7 +462,11 @@ either way; git cannot persist the upstream (the private `.git/config` is read-o
 `error:`, but the push still succeeds.
 That copy also disables automatic housekeeping (`gc.auto=0`, `maintenance.auto=false`) so routine
 commands do not try to write lock files in the read-only root. Personal git preferences inside the
-agent go in the agent's own global git config, which is writable, not in the repository config. On the
+agent go in the agent's own global git config, which is writable, not in the repository config. On
+startup, `sciontool init` adds scoped `safe.directory` entries (`<root>` and `<root>/*`) to the
+agent's global `~/.gitconfig` for its mounted workspace root (`/workspace`, `SCION_WORKSPACE_PATH`,
+or `/repo-root` when mounted) — never `*` and never in repository `.git/config` — so git commands
+work in project-storage trees and worktrees owned by another UID. On the
 Apple runtime agents read the repository's git config directly (the runtime cannot bind a single
 private file), so the private-copy settings above (credential stripping, the push pre-seed, the
 housekeeping defaults) do not apply there; keep credentials out of repository git config (use a
@@ -487,7 +502,149 @@ init` lists `.scion/agents/` in `.gitignore`) and start the agent again.
 
 On Kubernetes, git projects that share one repository across agents (worktree-per-agent or
 shared-workspace on NFS) are not supported: use a clone-per-agent workspace, where each agent gets
-its own clone of the repository, or run the project on a local or Docker Runtime Broker.
+its own clone of the repository, or run the project on a local or Docker, Podman, or Apple Runtime
+Broker. On shared (`nfs`) project storage, Docker, Podman, and Apple `container` also refuse
+`worktree-per-agent` at create, start, and restart (`412 unsupported_capability`); use
+`clone-per-agent` on NFS, or run `worktree-per-agent` on a Runtime Broker using local
+`project_storage`.
+
+---
+
+## Migrating a shared project to clone per agent
+
+A Hub-managed project created in the `shared-plain` workspace sharing mode (either non-git or git-backed) can be migrated in place to `clone-per-agent`. This feature is gated by the [`hub.workspace_migration`](/scion/reference/experiments/#server-experiments-with-notes) experiment (alpha, off by default) and requires `project.update` permission on the project (project owner or project admin; user identities only).
+
+### What migration does
+
+- **Preserves your existing workspace unchanged:** the Hub moves the existing shared workspace directory into a read-write [shared directory](#5-project-shared-directories) named `orig-workspace` by default (mounted inside every agent container at `/scion-volumes/orig-workspace`). All files, including `.git`, uncommitted edits, and unpushed branches, remain intact.
+- **Switches the project to `clone-per-agent`:** sets (or keeps) the project's Git remote and default branch, and updates every non-deleted agent's stored workspace configuration so its next start, restart, resume, or reincarnation clones the remote onto `scion/<agent-name>` with `/scion-volumes/orig-workspace` mounted.
+- **Keeps project state:** agents, agent homes, history, settings, secrets, and templates stay in place.
+
+### Prerequisites
+
+- **Remote must already have the default branch:** migration never creates branches or pushes your existing workspace content to the remote. Create the repository and push its default branch before migrating.
+- **Configure Git credentials beforehand:** credential setup is not part of the migration flow. Configure your project's GitHub App installation, project-scoped `GITHUB_TOKEN` secret, or project Git SSH key through the project's settings pages before starting. If the only available credential is a user-scoped secret resolved at agent dispatch time, the Hub cannot verify remote reachability during preflight and reports a `credentials_unverified` warning instead of blocking.
+
+### Migrating from the Web Dashboard
+
+1. Open the project in the Web Dashboard. In the project header, open the **Clone** dropdown menu (labelled **Migrate** if you hold `project.update` without Hub `project.create`) and choose **Migrate to Git (clone per agent)…**.
+2. Enter the **Git remote URL** (shown read-only if the project already has one) and an optional **Default branch** (if omitted, the Hub resolves the remote's `HEAD` branch, falling back to the project's `default-branch` label or `main`). If a shared directory named `orig-workspace` already exists, a **Preserve workspace as** field appears prefilled with `orig-workspace-2`.
+3. Review the live preflight checks. Blocking checks appear in red with fix links (such as the project's credentials pages, a rename field, or a retry prompt); warnings appear in amber.
+4. Under **After migrating, reincarnate:**, choose whether to batch-reincarnate running agents, all agents, or none (the dialog defaults to **running** when any agent is running, and **none** otherwise).
+5. Check the confirmation box and click **Migrate**. A progress stepper tracks checking, moving workspace, updating project, and (if chosen) reincarnating agents, then reloads the project once complete. While a migration is running, the project page also shows a **Workspace migration in progress** banner with a **View progress** button.
+
+### Migrating from the CLI
+
+Use `scion project migrate-workspace` (not available in agent mode; available on Windows):
+
+```bash
+# Preview preflight checks without making changes
+scion project migrate-workspace --to clone-per-agent \
+  --git-remote https://github.com/org/repo --dry-run
+
+# Migrate and switch agents on their next restart (CLI defaults to --reincarnate none)
+scion project migrate-workspace --to clone-per-agent \
+  --git-remote https://github.com/org/repo --yes
+
+# Migrate and immediately batch-reincarnate running agents
+scion project migrate-workspace --to clone-per-agent \
+  --git-remote https://github.com/org/repo --reincarnate running --yes
+
+# Later, batch-reincarnate any running agents still on the old workspace
+scion project migrate-workspace --reincarnate-stale --yes
+```
+
+Key flags:
+
+| Flag | Description |
+| --- | --- |
+| `--to clone-per-agent` | Target workspace sharing mode (required unless `--reincarnate-stale` is set). |
+| `--git-remote <url>` | Git remote URL (`https://`, `ssh://`, `git@host:path`, or `git://`; no embedded credentials). Required for non-git projects; must match the existing remote for git shared projects. |
+| `--branch <name>` | Optional default branch. Resolved from the remote's `HEAD` when omitted. |
+| `--preserve-as <name>` | Shared directory name for the preserved workspace (default: `orig-workspace`). |
+| `--reincarnate <scope>` | Post-commit batch reincarnation scope: `none` (CLI default), `running`, or `all`. With `--reincarnate-stale`, accepts `running` (default) or `all`. |
+| `--reincarnate-stale` | Batch-reincarnate running agents still on the old workspace from the latest completed migration. Cannot be combined with `--dry-run`, `--to`, `--git-remote`, `--branch`, or `--preserve-as`. |
+| `--dry-run` | Run preflight checks and print the preflight table without migrating. |
+| `-y`, `--yes` | Skip the interactive confirmation prompt (required when non-interactive or with `--json` / `--format json`). |
+| `--no-wait` | Return as soon as the Hub accepts the migration instead of polling to completion. |
+| `--json`, `--format json` | Emit structured JSON output. |
+
+Exit codes:
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Migration completed, accepted with `--no-wait`, or `--dry-run` passed with no blocking checks. |
+| `1` | General error (invalid flags, authentication or network failure, or `hub.workspace_migration` disabled). |
+| `2` | Preflight blocked (HTTP `409`, or a blocking check during `--dry-run`). |
+| `3` | Migration completed with warnings (`completed_with_warnings`). Prints `Error Code`, `Error Detail`, and any per-agent reincarnation table; when `Error Code` is `reincarnate_requires_user`, prints a `Next Step` hint to run `scion project migrate-workspace --reincarnate-stale`. |
+| `4` | Migration failed and rolled back (`failed`). |
+| `5` | Migration requires administrator attention (`needs_attention`). |
+
+### How agents are affected
+
+- **Stopped and suspended agents:** their stored workspace configuration is rewritten when the migration commits. On their next start, resume, or reincarnation, each agent receives a fresh clone on `scion/<agent-name>` with `/scion-volumes/orig-workspace` mounted while keeping its agent home and history.
+- **Transitioning agents:** any agent currently starting, stopping, suspending, deleting, or reincarnating blocks preflight with `agents_transitioning` (and aborts the migration if detected after the claim is taken). Wait a few seconds for transitions to settle and retry. While a migration claim is active, new agent creates, starts, restarts, and reincarnations are rejected with HTTP `409 workspace_migration_in_progress`.
+- **Running agents:** on supported runtime and storage combinations, running agents stay running on their existing `/workspace` mount (which becomes `orig-workspace` on disk, so their reads and writes continue there) until their next restart or reincarnation, reporting a `running_agents` warning in preflight. On the `local` backend, the Hub copies `.scion` back to the project's local path while leaving `.scion` (and an empty `.scion/agents`) inside `orig-workspace` so running container mounts stay attached. Migrating with agents running is supported only for:
+  - **Docker and Podman** on the `local` storage backend (without legacy split storage flags) or on a shared `nfs` backend positively identified as **NFSv3** (empty `server.project_storage.nfs.mount_options`, which uses Scion's built-in `vers=3` default, or custom `mount_options` explicitly setting `vers=3` / `nfsvers=3` with no other NFS version, and a non-empty `mount_root`), **only when the agent's Runtime Broker host OS is known to be Linux** (currently reported only for the Hub's co-located embedded Runtime Broker; macOS/darwin, unknown, and remote Runtime Brokers fail closed).
+  - **Kubernetes** on a shared `nfs` backend positively identified as **NFSv3** where every declared share specifies a `pv_name` (claim-backed PVC `subPath` mount).
+  - Every other runtime or storage configuration (Cloud Run, Apple Container, `cloudrun-volume`, `gke-shared-volume` / Filestore CSI, NFSv4.x, custom NFS `mount_options` omitting `vers=3`/`nfsvers=3`, legacy split storage flags, or non-Linux / unknown-OS Runtime Brokers) fails closed and blocks preflight with `running_unsupported_runtime`, so stop those running agents before migrating.
+
+### Batch reincarnation and "still on the old workspace"
+
+When you opt into batch reincarnation (`running` or `all`), the Hub runs a post-commit step (up to 4 agents concurrently) that stops each target agent, re-resolves its configuration, and starts a new generation with the same agent ID and slug. Each reincarnated agent receives a handoff note pointing to `/scion-volumes/<preserveAs>` for its previous workspace and noting that `/workspace` is now a fresh clone on `scion/<agent-name>`.
+
+- Agents you do not have lifecycle permission to reincarnate are skipped and reported rather than failing the batch.
+- A failed reincarnation never rolls back a committed migration. The migration finishes in state `completed_with_warnings`, lists the affected agents, and offers a **Retry** button in the dialog. On the project page, a `completed_with_warnings` migration shows a **Workspace migration completed with warnings** banner (with **View details** and **Retry** buttons) when no stale running agents remain, or a **Workspace migration completed; batch reincarnation needs your confirmation** banner (with a **Reincarnate** button) if background recovery committed the migration without a user context (`reincarnate_requires_user`).
+- Any running agent whose container started before the migration's `completed_at` timestamp is tracked as **still on the old workspace**. While any such agents remain, the project page shows a **Reincarnate N agents still on the old workspace** banner with a **Reincarnate** button, and the CLI offers `scion project migrate-workspace --reincarnate-stale`.
+
+### Preflight checks and fixes
+
+#### Blocking checks
+
+| Check | Cause | Fix |
+| --- | --- | --- |
+| `linked_project` | The project is a Linked project rather than a Hub-managed project. | Linked projects cannot be migrated in place. Create a Hub-managed git project if you want clone-per-agent provisioning. |
+| `not_shared_workspace` | The project is not in `shared-plain` workspace sharing mode. | No migration needed (or the project is already `clone-per-agent`, `worktree-per-agent`, or `empty-per-agent`). |
+| `remote_invalid` | Missing or invalid Git remote URL, or the URL does not match an existing git shared project's remote. | Supply a valid `https://`, `ssh://`, `git@host:path`, or `git://` URL with no embedded credentials, matching the existing remote if one is set. |
+| `remote_unreachable` | The Hub could not reach the remote via `git ls-remote` with the project's credentials. | Verify the remote URL and configure project credentials (GitHub App, project `GITHUB_TOKEN` secret, or project Git SSH key). |
+| `branch_missing` | The requested or resolved default branch does not exist on the remote. | Push the default branch to the remote or specify an existing branch with `--branch`. |
+| `migration_active` | Another workspace migration is already active on this project. | Wait for the active migration to finish, or resolve it if it is in `needs_attention`. |
+| `storage_migration_running` | A Hub project storage migration is currently running. | Retry after the storage migration completes. |
+| `agents_transitioning` | One or more agents are starting, stopping, suspending, deleting, or reincarnating (or have a failed deletion). | Wait for transitions to finish (or clear failed deletions) and retry. |
+| `running_unsupported_runtime` | One or more agents are running on a runtime or storage configuration that does not support in-place migration while running (only Linux co-located Docker/Podman on `local` or NFSv3-identified `nfs` with `mount_root`, and Kubernetes on NFSv3 with claim-backed `pv_name` shares, are supported). | Stop the listed running agents before migrating. |
+| `preserve_dir_conflict` | A shared directory named `orig-workspace` (or your `--preserve-as` value) is already declared on the project or exists on disk. | Choose a different name with **Preserve workspace as** / `--preserve-as` (for example `orig-workspace-2`). |
+| `source_missing` | The project's shared workspace directory does not exist on disk. | Verify the project's storage layout before retrying. |
+| `cross_filesystem` | The project workspace and `shared-dirs/` directory sit on different filesystems. | Cross-filesystem migration is not supported in v1; ensure both paths reside on the same filesystem. |
+
+#### Warning checks
+
+| Check | Meaning |
+| --- | --- |
+| `uncommitted_changes` | The git shared workspace has uncommitted files. All files are preserved in `orig-workspace`; nothing is pushed. |
+| `unpushed_commits` | The git shared workspace has commits not pushed to its upstream branch. Local git history is preserved in `orig-workspace`; nothing is pushed. |
+| `workspace_git_inspect_skipped` | Read-only git inspection of the workspace was skipped or could not run, so uncommitted changes and unpushed commits could not be verified. Emitted for non-git projects (which never run hub-side `git status`), for git projects while any agent is running, transitioning, or has a failed/held deletion, or when inspection cannot run. |
+| `credentials_unverified` | Only a user-scoped git secret is configured (resolved at agent dispatch), so the Hub could not verify remote reachability ahead of time. |
+| `running_agents` | Lists running agents that will keep using the old workspace mount (now `orig-workspace`) until they restart or are reincarnated. |
+| `local_backend_single_broker` | On the `local` storage backend, `orig-workspace` exists only on the Hub host and its co-located Runtime Broker (see caveat below). |
+| `permissions_irregular` | Some files or directories in the workspace may not be writable by the agent group after moving. |
+
+### Failure, rollback, and `needs_attention`
+
+- **Automatic rollback before commit:** if an error occurs before the database commit succeeds, the Hub renames `<preserveAs>` back to the original workspace path (and cleans up the copied `.scion` on the `local` backend) and marks the migration `failed` with no lasting changes.
+- **Leases and crash recovery:** active migration workers hold a renewable lease (30-second default TTL, renewed every 10 seconds); another Hub replica never touches a row with a live lease. If a Hub restarts or crashes mid-migration, the startup and periodic reconciler acquires expired leases and inspects on-disk state to deterministically roll forward (finalizing the move and committing if the rename already completed), roll back (if the rename did not start or failed during rollback), or escalate to `needs_attention` (`resume_ambiguous_state`) if the on-disk state is ambiguous. When background recovery rolls forward a migration that requested batch reincarnation (`running` or `all`), it has no caller identity for per-agent authorization and settles directly to `completed_with_warnings` with error code `reincarnate_requires_user` so an authorized user can trigger reincarnation via the UI banner or `scion project migrate-workspace --reincarnate-stale`.
+- **No automatic rollback after commit:** once the database commit succeeds, the project is in `clone-per-agent` mode.
+- **`needs_attention`:** if rollback itself fails, the migration enters `needs_attention` and **keeps the project's migration claim held** so no agent can start and no project mutation can run against a half-migrated layout. The project page displays a **Workspace migration needs administrator attention** banner showing both paths.
+- **Resolving `needs_attention`:** an operator with an interactive user session and the `hub.maintenance.execute` permission can resolve the migration via the banner's **Retry** / **Abandon** buttons or `POST /api/v1/projects/{id}/workspace-migrations/{mid}/resolve` (`{"action":"retry"}` to re-attempt rollback, or `{"action":"abandon"}` to release the claim and mark the migration `failed` after manual recovery). Note that the `hub-admin` role does **not** hold `hub.maintenance.execute`; resolving requires a role that grants `hub.maintenance.execute` (such as super-admin).
+
+:::caution[Local-backend multi-broker caveat]
+On shared project storage backends (`nfs`, `cloudrun-volume`, `gke-shared-volume`), every Runtime Broker sees the preserved `orig-workspace` directory on the next agent start. On the `local` storage backend, however, `orig-workspace` exists **only on the Hub host and its co-located Runtime Broker**. After migrating to `clone-per-agent`, remote Runtime Brokers are allowed to run the project's agents, and an agent scheduled on a remote Runtime Broker will see an **empty** `/scion-volumes/orig-workspace` directory (consistent with all shared directories on the `local` backend).
+:::
+
+### Non-goals
+
+- **Linked projects** are not supported (blocked with `linked_project`).
+- **Nothing is pushed** to the remote repository; uncommitted changes and unpushed commits stay in `orig-workspace`.
+- **Cross-filesystem moves** are not supported in v1.
 
 ---
 

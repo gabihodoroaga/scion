@@ -511,7 +511,7 @@ func TestVersionedEnvKeyMapper_DeepServerNesting(t *testing.T) {
 		// Hub server keys
 		{"SCION_SERVER_HUB_PORT", "server.hub.port"},
 		{"SCION_SERVER_HUB_HOST", "server.hub.host"},
-		{"SCION_SERVER_HUB_ENDPOINT", "server.hub.public_url"},
+		{"SCION_SERVER_HUB_ENDPOINT", ""},   // Layer-1: dropped from SCION_SERVER_*
 		{"SCION_SERVER_HUB_PUBLIC_URL", ""}, // inert (ptone/scion#3905)
 		{"SCION_SERVER_HUB_READ_TIMEOUT", "server.hub.read_timeout"},
 		{"SCION_SERVER_HUB_WRITE_TIMEOUT", "server.hub.write_timeout"},
@@ -530,7 +530,7 @@ func TestVersionedEnvKeyMapper_DeepServerNesting(t *testing.T) {
 		{"SCION_SERVER_AUTH_DEV_MODE", "server.auth.dev_mode"},
 		{"SCION_SERVER_AUTH_DEV_TOKEN", "server.auth.dev_token"},
 		{"SCION_SERVER_AUTH_DEV_TOKEN_FILE", "server.auth.dev_token_file"},
-		{"SCION_SERVER_AUTH_AUTHORIZED_DOMAINS", "server.auth.authorized_domains"},
+		{"SCION_SERVER_AUTH_AUTHORIZED_DOMAINS", ""}, // Layer-1: dropped from SCION_SERVER_*
 		// OAuth keys
 		{"SCION_SERVER_OAUTH_WEB_GOOGLE_CLIENT_ID", "server.oauth.web.google.client_id"},
 		{"SCION_SERVER_OAUTH_WEB_GOOGLE_CLIENT_SECRET", "server.oauth.web.google.client_secret"},
@@ -550,6 +550,7 @@ func TestVersionedEnvKeyMapper_DeepServerNesting(t *testing.T) {
 		// JWT proxy auth provider keys
 		{"SCION_SERVER_AUTH_PROXY_PROVIDER", "server.auth.proxy.provider"},
 		{"SCION_SERVER_AUTH_PROXY_JWT_HEADER", "server.auth.proxy.jwt.header"},
+		{"SCION_SERVER_AUTH_PROXY_JWT_IDENTITY_HEADERS", "server.auth.proxy.jwt.identity_headers"},
 		{"SCION_SERVER_AUTH_PROXY_JWT_ALGORITHM", "server.auth.proxy.jwt.algorithm"},
 		{"SCION_SERVER_AUTH_PROXY_JWT_ISSUER", "server.auth.proxy.jwt.issuer"},
 		{"SCION_SERVER_AUTH_PROXY_JWT_AUDIENCE", "server.auth.proxy.jwt.audience"},
@@ -631,6 +632,14 @@ func TestSchedulerMaxConcurrency_ExplicitZeroRoundTrips(t *testing.T) {
 }
 
 func TestVersionedEnvKeyMapper_Scheduler(t *testing.T) {
+	// Scheduler keys are not in Layer0Prefixes (not Layer-1 either); simulate
+	// the registered opsettings classifier where they are not Layer-1.
+	layer1ClassifierMu.RLock()
+	prev := layer1Classifier
+	layer1ClassifierMu.RUnlock()
+	RegisterLayer1Classifier(func(string) bool { return false })
+	t.Cleanup(func() { RegisterLayer1Classifier(prev) })
+
 	tests := []struct {
 		env  string
 		want string
@@ -665,6 +674,35 @@ func TestConvertV1ServerToGlobalConfig_StalledThresholdInvalidIgnored(t *testing
 	gc := ConvertV1ServerToGlobalConfig(v1)
 	// Invalid duration string should be ignored; StalledThreshold stays at zero value.
 	assert.Equal(t, time.Duration(0), gc.Hub.StalledThreshold)
+}
+
+func TestConvertV1ServerToGlobalConfig_IdleSuspendSettings(t *testing.T) {
+	enabled := true
+	v1 := &V1ServerConfig{
+		Hub: &V1ServerHubConfig{
+			AutoSuspendIdle:  &enabled,
+			IdleSuspendAfter: "20m",
+		},
+	}
+	gc := ConvertV1ServerToGlobalConfig(v1)
+	assert.True(t, gc.Hub.AutoSuspendIdle)
+	assert.Equal(t, 20*time.Minute, gc.Hub.IdleSuspendAfter)
+
+	back := ConvertGlobalToV1ServerConfig(gc)
+	require.NotNil(t, back.Hub)
+	require.NotNil(t, back.Hub.AutoSuspendIdle)
+	assert.True(t, *back.Hub.AutoSuspendIdle)
+	assert.Equal(t, "20m0s", back.Hub.IdleSuspendAfter)
+}
+
+func TestConvertV1ServerToGlobalConfig_IdleSuspendAfterInvalidIgnored(t *testing.T) {
+	v1 := &V1ServerConfig{
+		Hub: &V1ServerHubConfig{
+			IdleSuspendAfter: "not-a-duration",
+		},
+	}
+	gc := ConvertV1ServerToGlobalConfig(v1)
+	assert.Equal(t, time.Duration(0), gc.Hub.IdleSuspendAfter)
 }
 
 // --- Federation conversion tests ---
@@ -951,4 +989,42 @@ server:
 	gc := ConvertV1ServerToGlobalConfig(vs.Server)
 	assert.Equal(t, "info", gc.LogLevel)
 	assert.Empty(t, ConvertGlobalToV1ServerConfig(gc).LogFormat)
+}
+
+func TestV1JWTAuthConfig_IdentityHeaders_SchemaAndRoundTrip(t *testing.T) {
+	data := []byte(`
+schema_version: "1"
+server:
+  auth:
+    mode: proxy
+    proxy:
+      provider: jwt
+      jwt:
+        header: X-Custom-JWT
+        identity_headers:
+          - X-Proxy-User-Email
+          - X-Proxy-User-Id
+        algorithm: RS256
+        jwks_url: https://auth.example.com/.well-known/jwks.json
+`)
+	_, err := ValidateSettings(data, "1")
+	require.NoError(t, err)
+
+	var vs VersionedSettings
+	require.NoError(t, yaml.Unmarshal(data, &vs))
+	require.NotNil(t, vs.Server)
+	require.NotNil(t, vs.Server.Auth)
+	require.NotNil(t, vs.Server.Auth.Proxy)
+	require.NotNil(t, vs.Server.Auth.Proxy.JWT)
+	assert.Equal(t, []string{"X-Proxy-User-Email", "X-Proxy-User-Id"}, vs.Server.Auth.Proxy.JWT.IdentityHeaders)
+
+	gc := ConvertV1ServerToGlobalConfig(vs.Server)
+	require.NotNil(t, gc.Auth.Proxy)
+	require.NotNil(t, gc.Auth.Proxy.JWT)
+	assert.Equal(t, []string{"X-Proxy-User-Email", "X-Proxy-User-Id"}, gc.Auth.Proxy.JWT.IdentityHeaders)
+
+	rt := ConvertGlobalToV1ServerConfig(gc)
+	require.NotNil(t, rt.Auth.Proxy)
+	require.NotNil(t, rt.Auth.Proxy.JWT)
+	assert.Equal(t, []string{"X-Proxy-User-Email", "X-Proxy-User-Id"}, rt.Auth.Proxy.JWT.IdentityHeaders)
 }

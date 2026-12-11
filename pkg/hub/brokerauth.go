@@ -23,7 +23,9 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -214,6 +216,7 @@ type CreateBrokerRegistrationRequest struct {
 	BrokerID     string            `json:"brokerId,omitempty"` // Optional stable broker UUID supplied by the client
 	Name         string            `json:"name"`
 	AutoProvide  bool              `json:"autoProvide,omitempty"`
+	AdminManaged bool              `json:"adminManaged,omitempty"`
 	Capabilities []string          `json:"capabilities,omitempty"`
 	Labels       map[string]string `json:"labels,omitempty"`
 
@@ -242,6 +245,14 @@ type CreateBrokerRegistrationRequest struct {
 	// its creator or a super-admin presenting an interactive session or dev
 	// credential.
 	PreserveSettings bool `json:"preserveSettings,omitempty"`
+
+	// Force allows re-registering a broker that is currently online,
+	// replacing its credentials (which disconnects the running broker).
+	// When false and the matched broker is online, registration is refused
+	// with 409 Conflict (broker_online). Not required for PreserveSettings
+	// join-token re-mints, which are explicit named operations that do not
+	// disconnect the broker until the token is redeemed.
+	Force bool `json:"force,omitempty"`
 }
 
 // Join token lifetime bounds for CreateBrokerRegistrationRequest.JoinTokenTTLSeconds.
@@ -288,6 +299,7 @@ type BrokerJoinRequest struct {
 	JoinToken    string                `json:"joinToken"`
 	Hostname     string                `json:"hostname"`
 	Version      string                `json:"version"`
+	HostOS       string                `json:"hostOs,omitempty"`
 	Capabilities []string              `json:"capabilities,omitempty"`
 	Profiles     []store.BrokerProfile `json:"profiles,omitempty"`
 	// WorkspaceStorage is the broker's workspace storage descriptor. An
@@ -324,6 +336,30 @@ const JoinTokenPrefix = "scion_join_"
 func capabilitiesFromStrings(names []string) *store.BrokerCapabilities {
 	caps := &store.BrokerCapabilities{}
 	for _, name := range names {
+		// "reprovisionResetHome:<runtime>" adds one runtime to
+		// ReprovisionResetHomeRuntimes (ptone/scion#7757).
+		if rt, ok := strings.CutPrefix(strings.TrimSpace(name), "reprovisionResetHome:"); ok {
+			if rt != "" && !slices.Contains(caps.ReprovisionResetHomeRuntimes, rt) {
+				caps.ReprovisionResetHomeRuntimes = append(caps.ReprovisionResetHomeRuntimes, rt)
+			}
+			continue
+		}
+		// "restartingRuntime:<runtime>" adds one runtime to
+		// RestartingRuntimes (ptone/scion#7928).
+		if rt, ok := strings.CutPrefix(strings.TrimSpace(name), "restartingRuntime:"); ok {
+			if rt != "" && !slices.Contains(caps.RestartingRuntimes, rt) {
+				caps.RestartingRuntimes = append(caps.RestartingRuntimes, rt)
+			}
+			continue
+		}
+		// "scmSkillProvider:<provider>" adds one provider to
+		// SCMSkillProviders (ptone/scion#1421).
+		if p, ok := strings.CutPrefix(strings.TrimSpace(name), "scmSkillProvider:"); ok {
+			if p != "" && !slices.Contains(caps.SCMSkillProviders, p) {
+				caps.SCMSkillProviders = append(caps.SCMSkillProviders, p)
+			}
+			continue
+		}
 		switch strings.ToLower(strings.TrimSpace(name)) {
 		case "webpty", "web_pty":
 			caps.WebPTY = true
@@ -339,12 +375,24 @@ func capabilitiesFromStrings(names []string) *store.BrokerCapabilities {
 			caps.AsyncStart = true
 		case "emptyperagentworkspace", "empty_per_agent_workspace":
 			caps.EmptyPerAgentWorkspace = true
+		case "ephemeralpersistence", "ephemeral_persistence":
+			caps.EphemeralPersistence = true
 		case "agentmove", "agent_move":
 			caps.AgentMove = true
 		case "agentmoverecreate", "agent_move_recreate":
 			caps.AgentMoveRecreate = true
+		case "agentmovebundle", "agent_move_bundle":
+			caps.AgentMoveBundle = true
 		case "attachmentdelivery", "attachment_delivery":
 			caps.AttachmentDelivery = true
+		case "homefiles", "home_files":
+			caps.HomeFiles = true
+		case "githubtokeninstallationonly", "github_token_installation_only":
+			caps.GitHubTokenInstallationOnly = true
+		case "hubghcredentialref", "hub_gh_credential_ref":
+			caps.HubGHCredentialRef = true
+		case "appsnapshots", "app_snapshots", "app-snapshots":
+			caps.AppSnapshots = true
 		case "reprovisionemptyperagent", "reprovision_empty_per_agent":
 			caps.ReprovisionEmptyPerAgent = true
 		case "changedfields", "changed_fields":
@@ -353,12 +401,20 @@ func capabilitiesFromStrings(names []string) *store.BrokerCapabilities {
 			caps.ClearedFields = true
 		case "unlimitedcountlimits", "unlimited_count_limits":
 			caps.UnlimitedCountLimits = true
+		case "limitceilings", "limit_ceilings":
+			caps.LimitCeilings = true
 		case "clearedresourcesubfields", "cleared_resource_subfields":
 			caps.ClearedResourceSubfields = true
 		case "startsinflight", "starts_in_flight":
 			caps.StartsInFlight = true
 		case "templatetiers", "template_tiers":
 			caps.TemplateTiers = true
+		case "witargetsv1", "wi_targets_v1":
+			caps.WITargetsV1 = true
+		case "gitsshkey", "git_ssh_key":
+			caps.GitSSHKey = true
+		case "capturehold", "capture_hold":
+			caps.CaptureHold = true
 		}
 	}
 	return caps
@@ -426,6 +482,50 @@ var ErrBrokerRegistrationAuthorizationStale = errors.New("broker registration au
 // CreateBrokerRegistrationRequest.JoinTokenTTLSeconds is outside the
 // accepted range.
 var ErrJoinTokenTTLOutOfRange = fmt.Errorf("joinTokenTtlSeconds must be between %d and %d", MinJoinTokenTTLSeconds, MaxJoinTokenTTLSeconds)
+
+// ErrBrokerOnline is returned when a broker re-registration matches an existing
+// broker that is currently online and CreateBrokerRegistrationRequest.Force is
+// false.
+var ErrBrokerOnline = errors.New("matched broker is currently online")
+
+// BrokerOnlineError wraps ErrBrokerOnline with the matched broker's identity
+// and status so callers can report which online broker would be replaced.
+type BrokerOnlineError struct {
+	BrokerID   string
+	BrokerName string
+	Status     string
+}
+
+func (e *BrokerOnlineError) Error() string {
+	return fmt.Sprintf("broker %q (ID: %s) is currently online; re-registering will replace its credentials and disconnect it. Pass force=true (CLI: --force) to proceed, or use a different broker name",
+		e.BrokerName, e.BrokerID)
+}
+
+func (e *BrokerOnlineError) Unwrap() error {
+	return ErrBrokerOnline
+}
+
+// brokerOnlineHeartbeatWindow matches the stale-broker reaper threshold
+// (reaper.go): a broker marked online whose last heartbeat is older than this
+// window is treated as stale rather than actively online.
+const brokerOnlineHeartbeatWindow = 5 * time.Minute
+
+// isBrokerRecordOnline reports whether a stored broker record indicates the
+// broker is currently online based on its affinity/heartbeat freshness and
+// stored status.
+func isBrokerRecordOnline(b *store.RuntimeBroker, now time.Time) bool {
+	if b == nil {
+		return false
+	}
+	if b.ConnectedHubID != nil && *b.ConnectedHubID != "" &&
+		!b.LastHeartbeat.IsZero() && now.Sub(b.LastHeartbeat) < defaultAffinityFreshness {
+		return true
+	}
+	if b.Status == store.BrokerStatusOnline {
+		return b.LastHeartbeat.IsZero() || now.Sub(b.LastHeartbeat) < brokerOnlineHeartbeatWindow
+	}
+	return false
+}
 
 // CreateBrokerRegistration creates a new broker with a join token.
 // Requires admin authentication.
@@ -558,6 +658,18 @@ func (s *BrokerAuthService) createBrokerRegistration(ctx context.Context, req Cr
 	if existingBroker.IsFlat() {
 		return nil, runtimeTargetChangedRefusal(existingBroker.ID, existingBroker.RuntimeTarget.ID, "")
 	}
+	// Service-layer backstop for the handler's online-broker guard
+	// (isBrokerOnlineForReregister), catching TOCTOU races and direct service
+	// callers. PreserveSettings re-mints ('scion hub brokers join-token create')
+	// are exempt because they are explicit, named, owner-only token mints that
+	// do not disconnect the broker until the token is redeemed.
+	if existingBroker != nil && !req.PreserveSettings && !req.Force && isBrokerRecordOnline(existingBroker, time.Now()) {
+		return nil, &BrokerOnlineError{
+			BrokerID:   existingBroker.ID,
+			BrokerName: existingBroker.Name,
+			Status:     existingBroker.Status,
+		}
+	}
 	if existingBroker == nil {
 		if err := legacyRegistrationNameConflict(ctx, s.store, req.Name, slugify(req.Name), req.BrokerID); err != nil {
 			return nil, err
@@ -567,10 +679,17 @@ func (s *BrokerAuthService) createBrokerRegistration(ctx context.Context, req Cr
 	var kept []KeptSetting
 	var gcp registrationGCPHostResult
 	if existingBroker != nil && req.PreserveSettings {
-		// Reuse existing broker and leave its record as it is: only a new
-		// join token is issued below.
+		// Reuse existing broker and leave its metadata as it is, except when
+		// an authorized adminManaged stamp upgrades an existing row (e.g.
+		// 'scion hub brokers join-token create --admin-managed', only while
+		// broker_policy.admin_managed_only is off).
 		brokerID = existingBroker.ID
 		reregistered = true
+		if req.AdminManaged {
+			if _, err := s.store.SetRuntimeBrokerAdminManaged(ctx, brokerID, true); err != nil {
+				return nil, fmt.Errorf("failed to update existing broker: %w", err)
+			}
+		}
 	} else if existingBroker != nil {
 		// Reuse existing broker - update its metadata. Labels are added
 		// when the key is absent; the GCP host pair is filled below only
@@ -592,6 +711,11 @@ func (s *BrokerAuthService) createBrokerRegistration(ctx context.Context, req Cr
 		if err := s.store.UpdateRuntimeBroker(ctx, existingBroker); err != nil {
 			return nil, fmt.Errorf("failed to update existing broker: %w", err)
 		}
+		if req.AdminManaged {
+			if _, err := s.store.SetRuntimeBrokerAdminManaged(ctx, brokerID, true); err != nil {
+				return nil, fmt.Errorf("failed to update existing broker: %w", err)
+			}
+		}
 		if gcp, err = fillRegistrationGCPHost(ctx, s.store, brokerID, req.GCPHostServiceAccountEmail, req.GCPHostProjectID, hostSA); err != nil {
 			return nil, err
 		}
@@ -611,6 +735,7 @@ func (s *BrokerAuthService) createBrokerRegistration(ctx context.Context, req Cr
 			Slug:                       slugify(req.Name),
 			Status:                     store.BrokerStatusOffline,
 			AutoProvide:                req.AutoProvide,
+			AdminManaged:               req.AdminManaged,
 			Labels:                     labels,
 			GCPHostServiceAccountEmail: req.GCPHostServiceAccountEmail,
 			GCPHostProjectID:           req.GCPHostProjectID,
@@ -875,6 +1000,17 @@ func applyBrokerJoinRequest(broker *store.RuntimeBroker, req BrokerJoinRequest, 
 	// untagged build, which must show as unknown rather than keep a stale
 	// token from an earlier join (ptone/scion#5972).
 	broker.Version = brokerVersionToken(req.Version)
+	// HostOS is normalised to a bounded lowercase ASCII token; empty or
+	// invalid values store "" so older or re-joined brokers do not keep a
+	// stale host OS. Compatibility metadata only.
+	broker.HostOS = api.NormalizeBrokerHostOS(req.HostOS)
+	if broker.Version == "" || broker.Version == "unknown" {
+		slog.Warn("Runtime broker joined without a build version",
+			"broker_id", broker.ID,
+			"broker_name", broker.Name,
+			"version", broker.Version,
+		)
+	}
 	broker.Status = store.BrokerStatusOnline
 	broker.ConnectionState = "connected"
 	broker.LastHeartbeat = now
@@ -910,11 +1046,23 @@ func applyBrokerJoinRequest(broker *store.RuntimeBroker, req BrokerJoinRequest, 
 }
 
 // GenerateAndStoreSecret returns the broker's stored HMAC secret, or
-// generates and stores one when there is none. Its callers are in-process
-// (the co-located and plugin brokers), which share one key across
-// restarts and instances; the co-located flat Runtime Broker activation
-// uses ReplaceBrokerSecret instead, and a response to a remote caller uses
-// MintSecretIfAbsent, which never returns a stored secret.
+// generates and stores one when there is none. Co-located flat Runtime
+// Broker instances (cmd/server_flat_host.go, guarded single-process per
+// instance ID) use ReplaceBrokerSecret instead, and responses to remote
+// callers use MintSecretIfAbsent, which never returns a stored secret.
+// All three remaining callers of GenerateAndStoreSecret (audited in
+// ptone/scion#7625) intentionally retain reuse-if-present semantics for
+// multi-replica or mid-session shared-DB compatibility:
+//   - startRuntimeBroker (cmd/server_foreground.go) — legacy single-broker
+//     co-located mode shared across replicated Hub instances until Phase 6;
+//   - provisionInProcessPluginBrokerSecret (cmd/server_foreground.go) —
+//     Hub-spawned subprocess plugins sharing a deterministic UUIDv5 across
+//     Hub replicas (enforcing scion.io/plugin label ownership);
+//   - getPluginHubCredsChecked / ensurePluginBroker
+//     (pkg/hub/handlers_integrations.go) — mid-session plugin reloads and
+//     self-managed standalone bridges across replicas (enforcing
+//     pluginBrokerLabel ownership).
+//
 // Returns the base64-encoded secret key.
 func (s *BrokerAuthService) GenerateAndStoreSecret(ctx context.Context, brokerID string) (string, error) {
 	if brokerID == "" {
@@ -1094,6 +1242,15 @@ func (s *BrokerAuthService) requireLiveBroker(ctx context.Context, brokerID stri
 	}
 	return nil
 }
+
+// maxBrokerSignedJSONBodySize matches the 2 MiB HMAC signed-request ceiling
+// enforced by BrokerAuthMiddleware (apiclient.MaxSignedRequestBodyBytes) so
+// broker-authenticated JSON ingest endpoints never silently drop below the
+// signed ceiling.
+const (
+	maxBrokerSignedJSONBodySize = apiclient.MaxSignedRequestBodyBytes
+	brokerSignedBodyTooLargeMsg = apiclient.SignedBodyTooLargeMessage
+)
 
 // limitBrokerAuthBody bounds r's body before the verifier reads it to build
 // the canonical string. The verifiers have no response writer, so the cap is
@@ -1523,11 +1680,9 @@ func (svc *BrokerAuthService) resolveOnBehalfOf(ctx context.Context, r *http.Req
 		return nil, http.StatusForbidden, fmt.Errorf("on-behalf-of principal not found")
 	}
 
-	// C2b containment: fail closed on any non-active status. The original
-	// check compared against the string literal "suspended"; this version
-	// uses the store constant and inverts the test so that any future
-	// non-active status (e.g. "invited", "deactivated") also fails closed.
-	if user.Status != store.UserStatusActive {
+	// C2b containment: fail closed on any non-active status via the shared
+	// account-status rule so any future non-active status also fails closed.
+	if !userAccountActive(user) {
 		return nil, http.StatusForbidden, fmt.Errorf("on-behalf-of principal is not active (status: %s)", user.Status)
 	}
 	if emailResolvedPrincipalRefused(identifier, user) {
@@ -1594,13 +1749,25 @@ func (svc *BrokerAuthService) applyOnBehalfOf(ctx context.Context, w http.Respon
 func BrokerAuthMiddleware(svc *BrokerAuthService) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Layer 4 hard-stop (ptone/scion#11037): never execute broker HMAC
+			// authentication on public-ingress requests.
+			if IsPublicIngressRequest(r.Context()) {
+				next.ServeHTTP(w, r)
+				return
+			}
+
 			// Skip if broker auth service is not configured
 			if svc == nil || !svc.config.Enabled {
 				next.ServeHTTP(w, r)
 				return
 			}
 
-			// Skip if not a broker-authenticated request
+			// Skip if not a broker-authenticated request, or if targeting SCIM 2.0
+			// (which is authenticated exclusively by UnifiedAuthMiddleware Step 0).
+			if isSCIMPath(r.URL.Path) {
+				next.ServeHTTP(w, r)
+				return
+			}
 			brokerID := r.Header.Get(HeaderBrokerID)
 			if brokerID == "" {
 				next.ServeHTTP(w, r)
@@ -1633,7 +1800,9 @@ func writeBrokerAuthError(w http.ResponseWriter, message string) {
 }
 
 // writeBrokerAuthFailure answers a failed broker signature check: 413 for a
-// body over apiclient.MaxSignedRequestBodyBytes, otherwise the 401 of
+// body over apiclient.MaxSignedRequestBodyBytes, 401 broker_deregistered for
+// an unknown/deregistered broker (so the broker treats it as terminal and
+// stops retrying), otherwise the 401 broker_auth_failed of
 // writeBrokerAuthError.
 // The HTTP error code "payload_too_large" follows the hub's existing 413
 // responses; the audit failure code for the same refusal is "malformed"
@@ -1641,6 +1810,10 @@ func writeBrokerAuthError(w http.ResponseWriter, message string) {
 func writeBrokerAuthFailure(w http.ResponseWriter, err error) {
 	if errors.Is(err, errBrokerAuthBodyTooLarge) {
 		writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", err.Error(), nil)
+		return
+	}
+	if errors.Is(err, errBrokerAuthUnknownBroker) {
+		writeError(w, http.StatusUnauthorized, ErrCodeBrokerDeregistered, err.Error(), nil)
 		return
 	}
 	writeBrokerAuthError(w, err.Error())

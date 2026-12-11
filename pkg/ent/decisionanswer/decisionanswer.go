@@ -31,6 +31,10 @@ const (
 	FieldChoiceID = "choice_id"
 	// FieldChoiceLabel holds the string denoting the choice_label field in the database.
 	FieldChoiceLabel = "choice_label"
+	// FieldOtherText holds the string denoting the other_text field in the database.
+	FieldOtherText = "other_text"
+	// FieldComment holds the string denoting the comment field in the database.
+	FieldComment = "comment"
 	// FieldAnsweredByUserID holds the string denoting the answered_by_user_id field in the database.
 	FieldAnsweredByUserID = "answered_by_user_id"
 	// FieldAnsweredByName holds the string denoting the answered_by_name field in the database.
@@ -41,6 +45,8 @@ const (
 	FieldProvenance = "provenance"
 	// FieldOutcome holds the string denoting the outcome field in the database.
 	FieldOutcome = "outcome"
+	// FieldDismissReason holds the string denoting the dismiss_reason field in the database.
+	FieldDismissReason = "dismiss_reason"
 	// FieldInterpretedByAgentID holds the string denoting the interpreted_by_agent_id field in the database.
 	FieldInterpretedByAgentID = "interpreted_by_agent_id"
 	// FieldSourceMessageID holds the string denoting the source_message_id field in the database.
@@ -59,6 +65,8 @@ const (
 	FieldBatchID = "batch_id"
 	// FieldMatchedDefault holds the string denoting the matched_default field in the database.
 	FieldMatchedDefault = "matched_default"
+	// FieldFacetIndexed holds the string denoting the facet_indexed field in the database.
+	FieldFacetIndexed = "facet_indexed"
 	// FieldCreatedAt holds the string denoting the created_at field in the database.
 	FieldCreatedAt = "created_at"
 	// Table holds the table name of the decisionanswer in the database.
@@ -76,11 +84,14 @@ var Columns = []string{
 	FieldQuestionText,
 	FieldChoiceID,
 	FieldChoiceLabel,
+	FieldOtherText,
+	FieldComment,
 	FieldAnsweredByUserID,
 	FieldAnsweredByName,
 	FieldAnsweredByEmail,
 	FieldProvenance,
 	FieldOutcome,
+	FieldDismissReason,
 	FieldInterpretedByAgentID,
 	FieldSourceMessageID,
 	FieldSurface,
@@ -90,6 +101,7 @@ var Columns = []string{
 	FieldIdempotencyKey,
 	FieldBatchID,
 	FieldMatchedDefault,
+	FieldFacetIndexed,
 	FieldCreatedAt,
 }
 
@@ -118,6 +130,8 @@ var (
 	IdempotencyKeyValidator func(string) error
 	// DefaultMatchedDefault holds the default value on creation for the "matched_default" field.
 	DefaultMatchedDefault bool
+	// DefaultFacetIndexed holds the default value on creation for the "facet_indexed" field.
+	DefaultFacetIndexed bool
 	// DefaultCreatedAt holds the default value on creation for the "created_at" field.
 	DefaultCreatedAt func() time.Time
 	// DefaultID holds the default value on creation for the "id" field.
@@ -158,6 +172,7 @@ const (
 	OutcomeAnswer   Outcome = "answer"
 	OutcomeConfirm  Outcome = "confirm"
 	OutcomeOverride Outcome = "override"
+	OutcomeDismiss  Outcome = "dismiss"
 )
 
 func (o Outcome) String() string {
@@ -167,7 +182,7 @@ func (o Outcome) String() string {
 // OutcomeValidator is a validator for the "outcome" field enum values. It is called by the builders before save.
 func OutcomeValidator(o Outcome) error {
 	switch o {
-	case OutcomeAnswer, OutcomeConfirm, OutcomeOverride:
+	case OutcomeAnswer, OutcomeConfirm, OutcomeOverride, OutcomeDismiss:
 		return nil
 	default:
 		return fmt.Errorf("decisionanswer: invalid enum value for outcome field: %q", o)
@@ -179,13 +194,15 @@ type Surface string
 
 // Surface values.
 const (
-	SurfaceNative     Surface = "native"
-	SurfaceSlack      Surface = "slack"
-	SurfaceGoogleChat Surface = "google_chat"
-	SurfaceDiscord    Surface = "discord"
-	SurfaceTelegram   Surface = "telegram"
-	SurfaceTeams      Surface = "teams"
-	SurfaceOther      Surface = "other"
+	SurfaceNative        Surface = "native"
+	SurfaceDecisionsPage Surface = "decisions_page"
+	SurfaceInbox         Surface = "inbox"
+	SurfaceSlack         Surface = "slack"
+	SurfaceGoogleChat    Surface = "google_chat"
+	SurfaceDiscord       Surface = "discord"
+	SurfaceTelegram      Surface = "telegram"
+	SurfaceTeams         Surface = "teams"
+	SurfaceOther         Surface = "other"
 )
 
 func (s Surface) String() string {
@@ -195,7 +212,7 @@ func (s Surface) String() string {
 // SurfaceValidator is a validator for the "surface" field enum values. It is called by the builders before save.
 func SurfaceValidator(s Surface) error {
 	switch s {
-	case SurfaceNative, SurfaceSlack, SurfaceGoogleChat, SurfaceDiscord, SurfaceTelegram, SurfaceTeams, SurfaceOther:
+	case SurfaceNative, SurfaceDecisionsPage, SurfaceInbox, SurfaceSlack, SurfaceGoogleChat, SurfaceDiscord, SurfaceTelegram, SurfaceTeams, SurfaceOther:
 		return nil
 	default:
 		return fmt.Errorf("decisionanswer: invalid enum value for surface field: %q", s)
@@ -250,6 +267,16 @@ func ByChoiceLabel(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldChoiceLabel, opts...).ToFunc()
 }
 
+// ByOtherText orders the results by the other_text field.
+func ByOtherText(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldOtherText, opts...).ToFunc()
+}
+
+// ByComment orders the results by the comment field.
+func ByComment(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldComment, opts...).ToFunc()
+}
+
 // ByAnsweredByUserID orders the results by the answered_by_user_id field.
 func ByAnsweredByUserID(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldAnsweredByUserID, opts...).ToFunc()
@@ -273,6 +300,11 @@ func ByProvenance(opts ...sql.OrderTermOption) OrderOption {
 // ByOutcome orders the results by the outcome field.
 func ByOutcome(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldOutcome, opts...).ToFunc()
+}
+
+// ByDismissReason orders the results by the dismiss_reason field.
+func ByDismissReason(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldDismissReason, opts...).ToFunc()
 }
 
 // ByInterpretedByAgentID orders the results by the interpreted_by_agent_id field.
@@ -318,6 +350,11 @@ func ByBatchID(opts ...sql.OrderTermOption) OrderOption {
 // ByMatchedDefault orders the results by the matched_default field.
 func ByMatchedDefault(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldMatchedDefault, opts...).ToFunc()
+}
+
+// ByFacetIndexed orders the results by the facet_indexed field.
+func ByFacetIndexed(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldFacetIndexed, opts...).ToFunc()
 }
 
 // ByCreatedAt orders the results by the created_at field.

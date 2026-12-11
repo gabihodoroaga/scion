@@ -34,11 +34,26 @@ var (
 	ErrRevisionConflict = errors.New("revision conflict")
 	ErrQuotaExceeded    = errors.New("quota exceeded")
 
+	// ErrMessageHoldCapReached is returned by HoldMessageAwaitingSession when
+	// holding a message for a suspended agent (HoldKind=suspended) would exceed
+	// MaxHeld (ptone/scion#8363).
+	ErrMessageHoldCapReached = errors.New("agent message hold queue is full")
+
 	// ErrInvalidCursor is returned for every pagination cursor a list call
 	// cannot use: malformed, bound to another list, or naming no row. It
 	// wraps ErrInvalidInput, so checks for that still match; the hub maps it
 	// to 400 invalid_cursor (ptone/scion#3062).
 	ErrInvalidCursor = fmt.Errorf("%w: invalid cursor", ErrInvalidInput)
+
+	// ErrSystemOneAllowlistLimitExceeded is returned when a project's System One
+	// instance allowlist would exceed MaxProjectSystemOneInstances entries. It
+	// wraps ErrInvalidInput.
+	ErrSystemOneAllowlistLimitExceeded = fmt.Errorf("%w: project System One instance allowlist exceeds maximum of %d entries", ErrInvalidInput, MaxProjectSystemOneInstances)
+
+	// ErrSystemOneInstanceNotFound is returned when a project allowlist mutation
+	// references a hub System One instance name that does not exist. It wraps
+	// ErrNotFound.
+	ErrSystemOneInstanceNotFound = fmt.Errorf("%w: system one instance not found", ErrNotFound)
 
 	// ErrActiveReservationExists is returned by CreateUsageReservation when
 	// the resource already holds an active (released_at IS NULL)
@@ -104,6 +119,17 @@ var (
 	// ErrVersionConflict.
 	ErrHarnessConfigConflict = fmt.Errorf("harness config content changed: %w", ErrVersionConflict)
 
+	// ErrShellAgentOwnerImmutable is returned by UpdateAgent when an attempt
+	// is made to change or clear owner_id on an execution container (shell
+	// harness; ptone/scion#8812 §3.4 S8). It wraps ErrInvalidInput.
+	ErrShellAgentOwnerImmutable = fmt.Errorf("%w: execution container ownership cannot be changed", ErrInvalidInput)
+
+	// ErrWorkspaceMigrationInProgress is returned when a project write, agent
+	// start, or concurrent migration conflicts with an active workspace
+	// migration claim on the project (ptone/scion#10857). It wraps
+	// ErrVersionConflict so HTTP error mapping treats it as 409 Conflict.
+	ErrWorkspaceMigrationInProgress = fmt.Errorf("workspace migration in progress: %w", ErrVersionConflict)
+
 	// ErrSuperAdminBindingRestricted is returned when a non-reconciler caller
 	// attempts to create a role binding for the super-admin role definition.
 	// Super-admin authority is conferred exclusively via User.Role (out-of-band)
@@ -146,6 +172,17 @@ var (
 	// synchronous send on this error (design §3.4, NB-1); it means a
 	// concurrent write (e.g. a stop) landed first.
 	ErrInvalidPhase = errors.New("agent phase is not eligible for this launch")
+
+	// ErrScheduledExecOverlap is returned by CreateScheduledExecRun when a
+	// recurring schedule already has an unfinished exec run whose DB lease
+	// has not ended (ptone/scion#7884).
+	ErrScheduledExecOverlap = errors.New("scheduled exec run overlap")
+
+	// ErrScheduledExecEventClosed is returned by CreateScheduledExecRun when
+	// the parent scheduled event is not in a claimed (fired or expired) state,
+	// for example after unadmitted-event recovery or shutdown already marked
+	// it failed (ptone/scion#8210).
+	ErrScheduledExecEventClosed = errors.New("scheduled exec event is not open for admission")
 )
 
 // SystemReconcileCreatedBy is the CreatedBy sentinel that identifies the
@@ -163,6 +200,13 @@ const SystemBackfillCreatedBy = "system-backfill"
 // These bindings are NOT touched by ReconcileSuperAdminBindings, making
 // UI-promoted admins immune to AdminEmails config changes.
 const AdminAPICreatedBy = "admin-api"
+
+// SystemDefaultRoleCreatedBy is the legacy CreatedBy sentinel previously used
+// for direct per-user system-scope custom default user role bindings. Custom
+// default user roles are now bound directly to the hub-members group, and
+// startup migration re-adds any users holding this sentinel binding to
+// hub-members and deletes the sentinel binding.
+const SystemDefaultRoleCreatedBy = "system-default-role"
 
 // IsSuperAdminBindingAllowed reports whether the given CreatedBy value is
 // permitted to create a super-admin role binding. Only the system reconciler,
@@ -299,6 +343,19 @@ type Store interface {
 	// account. It is safe to call on the store passed to WithTx.
 	LinkPendingFederatedUser(ctx context.Context, userID, issuer, subject, email string) (*User, error)
 
+	// ListFederatedWorkloads returns a page of federated workload accounts
+	// (UserKindFederated with a workload marker FederatedEmail), paired with
+	// their linked federation subject, ordered by created_at ascending then ID
+	// ascending. Pagination uses opts.Limit (default 50, max 200) and an opaque
+	// keyset opts.Cursor; malformed cursors return ErrInvalidCursor (which wraps
+	// ErrInvalidInput). TotalCount is populated unless opts.SkipTotalCount is true.
+	ListFederatedWorkloads(ctx context.Context, opts ListOptions) (*ListResult[FederatedWorkload], error)
+
+	// GetFederationSubjectsByUserIDs returns the linked federation subject
+	// (Provider == FederationIdentityProvider) for each user ID in userIDs that
+	// has one, using batched queries.
+	GetFederationSubjectsByUserIDs(ctx context.Context, userIDs []string) (map[string]string, error)
+
 	// CreateProjectVisitorRule creates a project visitor rule. It requires
 	// a ProjectID, an Issuer (normalized with NormalizeFederatedIssuer) and
 	// a Domain (normalized with NormalizeVisitorRuleDomain) that passes
@@ -425,6 +482,9 @@ type Store interface {
 	// BrokerDispatch operations (multi-node command dispatch)
 	BrokerDispatchStore
 
+	// Hold-until-session re-drive operations (ptone/scion#7881)
+	MessageHoldStore
+
 	// Template operations
 	TemplateStore
 
@@ -436,6 +496,9 @@ type Store interface {
 
 	// UserTerminalWorkspace operations
 	UserTerminalWorkspaceStore
+
+	// UserExecContainer operations (ptone/scion#8817)
+	UserExecContainerStore
 
 	// ProjectProvider operations
 	ProjectProviderStore
@@ -458,6 +521,9 @@ type Store interface {
 	// User Access Token operations
 	UserAccessTokenStore
 
+	// SCIM 2.0 bearer token operations
+	SCIMTokenStore
+
 	// Forced user deletion tombstones (ptone/scion#2143)
 	UserDeletionStore
 
@@ -473,11 +539,23 @@ type Store interface {
 	// Schedule operations (Recurring Schedules)
 	ScheduleStore
 
+	// Scheduled exec run operations (ptone/scion#7883)
+	ScheduledExecRunStore
+
+	// Trigger and webhook endpoint operations (ptone/scion#7961)
+	TriggerStore
+
 	// GCP Service Account operations (GCP Identity for Agents)
 	GCPServiceAccountStore
 
 	// GitHub App Installation operations
 	GitHubInstallationStore
+
+	// Jira Atlassian Service Account pool operations (ptone/scion#10054)
+	JiraServiceAccountStore
+
+	// Jira project link and binding operations (ptone/scion#10054, Phase A3)
+	JiraProjectLinkStore
 
 	// Message operations (Bidirectional Human-Agent Messaging)
 	MessageStore
@@ -571,8 +649,63 @@ type Store interface {
 	// Workload-bound issuer delegations (test identities, ptone/scion#4240)
 	TestIdentityDelegationStore
 
-	// Choice prompt decisions and answers (choices, ptone/scion#7514)
+	// Decision prompt decisions and answers (ptone/scion#7514)
 	DecisionStore
+
+	// Agent-to-human secret requests (ptone/scion#8747)
+	SecretRequestStore
+
+	// Human-approved command requests and runs (ptone/scion#9278)
+	CommandRequestStore
+
+	// System One provider instances (ptone/scion#8044)
+	SystemOneInstanceStore
+
+	// Project-scoped message admission policies and decisions (ptone/scion#8047)
+	MessagePolicyStore
+
+	// Consumer-neutral agent rule proposals (ptone/scion#10464)
+	RuleProposalStore
+
+	// Conversation chat trigger bindings (ptone/scion#10048)
+	ChatTriggerBindingStore
+
+	// Tokenomics Track 1 operational usage ledger (ptone/scion#9233)
+	UsageLedgerStore
+
+	// Tokenomics Hub pricing overrides and aliases (ptone/scion#9266)
+	PricingConfigStore
+
+	// Tokenomics Track 2 raw trajectory segments (ptone/scion#9250)
+	TrajectorySegmentStore
+
+	// Tokenomics Track 2 broker harvest outcome records (ptone/scion#9253)
+	TrajectoryHarvestStore
+
+	// Pre-suspend terminal screen snapshots (ptone/scion#8530)
+	AgentSuspendScreenStore
+
+	// Resumable chunked web upload sessions (ptone/scion#8654)
+	UploadSessionStore
+
+	// Per-project Git SSH key metadata and pinned known_hosts (ptone/scion#1421)
+	ProjectGitSSHKeyStore
+
+	// Scion Applications snapshots and per-project bindings (ptone/scion#11027)
+	AppSnapshotStore
+	ProjectAppBindingStore
+
+	// In-place project workspace mode migrations (ptone/scion#10857)
+	ProjectWorkspaceMigrationStore
+}
+
+// StallCutoffs holds the activity-age cutoffs used by MarkStalledAgents.
+// Running agents eligible for stall detection use Activity, except activity
+// "thinking", which uses Thinking so slow model calls are not prematurely
+// marked stalled.
+type StallCutoffs struct {
+	Activity time.Time // now - StalledThreshold: every included activity except thinking
+	Thinking time.Time // now - effectiveThinkingThreshold
 }
 
 // AgentStore defines agent-related persistence operations.
@@ -604,12 +737,27 @@ type AgentStore interface {
 	// DeletedAt is set. Missing or malformed IDs are silently skipped.
 	GetAgentsByIDsIncludingDeleted(ctx context.Context, ids []string) (map[string]*Agent, error)
 
-	// UpdateAgent updates an existing agent.
-	// Uses optimistic locking via StateVersion.
-	// Returns ErrNotFound if agent doesn't exist.
-	// Returns ErrVersionConflict if the version doesn't match.
-	// It never writes soft_delete_op_id (see SetAgentSoftDeleteOpID).
+	// UpdateAgent updates an existing non-deleted agent's config, identity,
+	// metadata, and reincarnation fields using optimistic locking via StateVersion.
+	// Returns ErrVersionConflict if the version doesn't match (including when
+	// a concurrent soft delete bumped StateVersion).
+	// Returns ErrNotFound if the agent doesn't exist, or if StateVersion
+	// matches on a soft-deleted row.
+	// It never writes runtime status columns (phase, activity, tool_name,
+	// connection_state, container_status, runtime_state, stalled_from_activity,
+	// exit_code, exit_reason, message, last_activity_event, activity_since;
+	// see UpdateAgentStatus), launch_* columns, soft_delete_op_id (see
+	// SetAgentSoftDeleteOpID), deleted_at (see UpdateAgentDeletion /
+	// FinalizeAgentDeletion / RestoreAgent), or last_seen (see CreateAgent /
+	// UpdateAgentStatus).
 	UpdateAgent(ctx context.Context, agent *Agent) error
+
+	// RestoreAgent clears deleted_at on a soft-deleted agent, compare-and-set
+	// on expectedVersion, and bumps state_version. It is the only post-create
+	// path that clears deleted_at. Returns the new state version; ErrNotFound
+	// if the agent does not exist or is not soft-deleted; ErrVersionConflict
+	// if the version does not match.
+	RestoreAgent(ctx context.Context, id string, expectedVersion int64) (int64, error)
 
 	// UpdateAgentConfig writes only the agent's applied config (and its
 	// harness_config shadow) and pending config, compare-and-set on
@@ -622,6 +770,29 @@ type AgentStore interface {
 	// soft-deleted; ErrVersionConflict if the version doesn't match.
 	UpdateAgentConfig(ctx context.Context, agentID string, expectedVersion int64, applied *AgentAppliedConfig, pending *AgentPendingConfig) (int64, error)
 
+	// UpdateAgentAppliedConfigMaintenance writes only the agent's applied
+	// config (and its harness_config shadow) for maintenance migrations,
+	// compare-and-set on expectedVersion, and bumps state_version. Unlike
+	// UpdateAgent and UpdateAgentConfig, it permits soft-deleted rows (no
+	// deleted_at IS NULL predicate) so maintenance sweeps scanning
+	// IncludeDeleted: true can rewrite persisted config on retained
+	// soft-deleted agents without touching deleted_at, last_seen, phase,
+	// status, or pending_config. Preserves the row's recorded native Cloud
+	// Run decision. Returns the new state version; ErrNotFound if the agent
+	// does not exist; ErrVersionConflict if expectedVersion does not match.
+	UpdateAgentAppliedConfigMaintenance(ctx context.Context, agentID string, expectedVersion int64, applied *AgentAppliedConfig) (int64, error)
+
+	// FailSoftDeletedAgentReincarnation records reincarnation_state="failed"
+	// (and, when applied is non-nil, restores applied_config and its
+	// harness_config shadow; when moveRestore is non-nil, restores the source
+	// broker assignment and optional runtime/placement) on a soft-deleted
+	// agent, compare-and-set on expectedVersion, and bumps state_version. It
+	// matches only rows with deleted_at IS NOT NULL and never writes
+	// deleted_at, last_seen, phase, status, or pending_config. Returns the new
+	// state version; ErrNotFound if the agent does not exist or is not
+	// soft-deleted; ErrVersionConflict if expectedVersion does not match.
+	FailSoftDeletedAgentReincarnation(ctx context.Context, agentID string, expectedVersion int64, applied *AgentAppliedConfig, now time.Time, moveRestore *MoveRestore) (int64, error)
+
 	// SetAgentSoftDeleteOpID sets the agent's soft_delete_op_id to opID, or
 	// clears it to NULL when opID is empty. It is the only writer of that
 	// column: UpdateAgent and CreateAgent leave it untouched. It does not
@@ -629,6 +800,37 @@ type AgentStore interface {
 	// same transaction as the guarded row write it belongs to.
 	// Returns ErrNotFound if the agent doesn't exist.
 	SetAgentSoftDeleteOpID(ctx context.Context, agentID, opID string) error
+
+	// SetAgentSuspendPolicy sets the agent's suspend_policy ("auto" or "never")
+	// if it differs from the stored value, reporting whether the row actually
+	// transitioned. It is the single-purpose post-create writer for the column;
+	// generic UpdateAgent must not write it. Like SetAgentSoftDeleteOpID, it
+	// neither checks nor bumps state_version. Refuses soft-deleted rows
+	// (deleted_at IS NULL predicate). Returns ErrInvalidInput if policy is not
+	// a valid suspend policy, or ErrNotFound if the agent does not exist or is
+	// soft-deleted.
+	SetAgentSuspendPolicy(ctx context.Context, agentID, policy string) (changed bool, err error)
+
+	// CountRunningNeverSuspendAgents returns the number of non-deleted agents
+	// in the running phase with suspend_policy = "never", grouped by project
+	// and runtime broker.
+	CountRunningNeverSuspendAgents(ctx context.Context) ([]RunningNeverSuspendCount, error)
+
+	// CountNeverSuspendAgentsInProject returns the number of non-deleted agents
+	// (in any phase) in projectID with suspend_policy = "never". Used for
+	// row-only enforcement of LimitMaxNeverSuspendAgentsPerProject inside the
+	// writer transaction.
+	CountNeverSuspendAgentsInProject(ctx context.Context, projectID string) (int64, error)
+
+	// CountNeverSuspendAgents returns the total number of non-deleted agents
+	// (in any phase) across all projects with suspend_policy = "never". Used
+	// by the admin usage summary view.
+	CountNeverSuspendAgents(ctx context.Context) (int64, error)
+
+	// ListNeverSuspendAgents returns a narrow summary of every non-deleted
+	// agent (in any phase) with suspend_policy = "never". Used by the admin
+	// usage-by-limit view.
+	ListNeverSuspendAgents(ctx context.Context) ([]NeverSuspendAgentSummary, error)
 
 	// DeleteAgent removes an agent by ID.
 	// It does not deactivate the agent's delegation edges or service-account
@@ -674,7 +876,7 @@ type AgentStore interface {
 	// sorted-mode total order for (sort, dir): sort="updated" orders by
 	// COALESCE(last_activity_event, updated) dir, then created DESC, id
 	// DESC; sort="created" orders by created dir, then id DESC. Each row
-	// carries exactly the fields agentResource (pkg/hub/capabilities.go)
+	// carries exactly the fields agentResource (pkg/hub/authz_capabilities.go)
 	// reads, plus Phase/Created/Updated/LastActivityEvent for positioning
 	// and stats — see AgentMember.
 	//
@@ -784,10 +986,11 @@ type AgentStore interface {
 	// f.ToRunID, clearing PreviousRunIDs, applied only while the row still
 	// holds f.FromRunID as both run_id and launch_run_id, run_id_updated_at
 	// is set and no later than f.UnchangedSince, launch_id, runtime_broker_id
-	// and generation equal the fence's, and the row is not soft-deleted and
-	// held by no delete (WP1 slice 3b, ptone/scion#5927). It is observed as a
-	// run_adopt with adoption_source cas. It reports whether it swapped; a
-	// missing agent reports false with no error.
+	// and generation equal the fence's, reincarnation_state is none or failed,
+	// and the row is not soft-deleted and held by no delete (WP1 slice 3b,
+	// ptone/scion#5927, ptone/scion#7200). It is observed as a run_adopt with
+	// adoption_source cas. It reports whether it swapped; a missing agent
+	// reports false with no error.
 	SettleLaunchedRun(ctx context.Context, agentID string, f LaunchSettleFence) (bool, error)
 
 	// RecordBrokerReportedRuns records that brokerID, which is not the
@@ -799,6 +1002,42 @@ type AgentStore interface {
 	// row was just removed) is skipped and reported in the returned error;
 	// the others are still recorded.
 	RecordBrokerReportedRuns(ctx context.Context, brokerID string, runs []BrokerReportedRun, seenAt, pruneBefore time.Time) error
+
+	// RecordRuntimeOrphans records the instance orphans one complete
+	// heartbeat inventory of brokerID reported (ptone/scion#7930). Each
+	// orphan whose RuntimeTarget is in completeTargets is upserted on its
+	// identity (kind, broker, target, project, slug, agent ID) with
+	// last_seen_at = now and missed_inventories 0; a new row also gets
+	// first_seen_at = now and is returned in created. Every other instance
+	// row of brokerID on a target in completeTargets has missed_inventories
+	// incremented and is deleted once it reaches removeAfter. Orphans on
+	// other targets are ignored, and rows on other targets are untouched.
+	// A failed write does not stop the others; the errors are joined.
+	RecordRuntimeOrphans(ctx context.Context, brokerID string, completeTargets []string, orphans []RuntimeOrphan, now time.Time, removeAfter int) (created []RuntimeOrphan, err error)
+
+	// RecordNFSOrphans records the kind=nfs_tree orphans observed by a hub
+	// scan of shared NFS project storage (ptone/scion#7932). Every row is
+	// recorded with kind=nfs_tree and broker_id="hub" (RuntimeOrphanBrokerHub);
+	// runtime_target identifies the tree kind ("agent-root", "agent-home", or
+	// "agent-secrets", share-qualified as "<share>/<tree>" when the hub's
+	// workspace and shared-dir layouts use separate mounts) so home-<agentID>
+	// and secrets-<agentID> for the same orphaned agent ID do not collide on
+	// the unique index (kind, broker_id, runtime_target, project_id, slug,
+	// agent_id). Each observed orphan is upserted with last_seen_at = now; a
+	// new row also gets first_seen_at = now and is returned in created.
+	// Existing kind=nfs_tree rows absent from orphans are removed ONLY when
+	// complete is true (the scan finished without hitting the per-run
+	// directory bound or skipping projects due to errors). Instance rows are
+	// never touched. A failed write does not stop the others; errors are joined.
+	RecordNFSOrphans(ctx context.Context, orphans []RuntimeOrphan, now time.Time, complete bool) (created []RuntimeOrphan, err error)
+
+	// ListRuntimeOrphans returns the runtime orphans filter selects,
+	// ordered by first_seen_at.
+	ListRuntimeOrphans(ctx context.Context, filter RuntimeOrphanFilter) ([]RuntimeOrphan, error)
+
+	// CountRuntimeOrphans returns the number of runtime orphans per
+	// broker, kind and reason.
+	CountRuntimeOrphans(ctx context.Context) ([]RuntimeOrphanCount, error)
 
 	// AgentRunReportedSince reports whether a broker other than the
 	// agent's assigned broker reported an entry of agentID carrying runID
@@ -833,11 +1072,89 @@ type AgentStore interface {
 	MarkStaleAgentsOffline(ctx context.Context, threshold time.Time) ([]Agent, error)
 
 	// MarkStalledAgents marks running agents as stalled when their last activity
-	// event is older than activityThreshold but they have a recent heartbeat
+	// event and last stall-suppressing live work predate the applicable cutoff
+	// (cutoffs.Thinking for activity "thinking", cutoffs.Activity for all other
+	// included activities) while they still have a recent heartbeat
 	// (last_seen >= heartbeatRecency). Only affects agents with phase=running
 	// whose activity is not a terminal sticky state or already stalled/offline.
 	// Returns the updated agent records for event publishing.
-	MarkStalledAgents(ctx context.Context, activityThreshold, heartbeatRecency time.Time) ([]Agent, error)
+	MarkStalledAgents(ctx context.Context, cutoffs StallCutoffs, heartbeatRecency time.Time) ([]Agent, error)
+
+	// ListIdleSuspendCandidates returns non-deleted running agents holding a
+	// suspend-eligible activity (state.SuspendEligibleActivities) whose
+	// activity_since is non-NULL and predates cutoff, whose heartbeat
+	// (last_seen) is at or after heartbeatRecency, and whose
+	// last_live_process_at is NULL or predates liveWorkCutoff, ordered by
+	// activity_since ascending (and id ascending as tiebreaker). When after is
+	// non-nil, only rows strictly after (after.ActivitySince, after.ID) are
+	// returned so sweeps can advance past non-resumable or already-queued rows.
+	// Rows whose idle_suspend_claim_until is at or after backoffCutoff are not
+	// returned: an abandoned idle suspend leaves its stamp (run_intent back to
+	// running) as the backoff marker. A zero backoffCutoff disables that skip.
+	// Offline agents and rows with a NULL activity_since are never returned. When
+	// excludeNeverSuspend is true (lifecycle.never_suspend is on), rows with
+	// suspend_policy = 'never' are excluded. A positive limit bounds the number of
+	// rows returned.
+	ListIdleSuspendCandidates(ctx context.Context, cutoff, heartbeatRecency, liveWorkCutoff, backoffCutoff time.Time, after *IdleSuspendCursor, limit int, excludeNeverSuspend bool) ([]Agent, error)
+
+	// ClaimIdleSuspend atomically checks that agentID still satisfies cond on
+	// the locked row (phase=running, matching run_id/activity/activity_since
+	// past grace, recent heartbeat when HeartbeatRecency > 0, stale live work,
+	// no start/delete/reincarnation claim, and no delivery since
+	// activity_since), swaps run_intent to stopped, and sets
+	// idle_suspend_claim_until to storeNow+cond.ClaimTTL (returned as
+	// claimUntil). Returns ErrIdleSuspendPrecondition when any guard fails.
+	ClaimIdleSuspend(ctx context.Context, agentID string, cond IdleSuspendCondition) (prior RunIntent, at time.Time, claimUntil time.Time, err error)
+
+	// ClaimStalledSuspend atomically checks that agentID still satisfies cond on
+	// the locked row (phase=running, activity=stalled, stalled_from_activity !=
+	// initializing, matching run_id, stale live work, no start/delete/
+	// reincarnation/active auto-suspend claim, and suspend_policy != never when
+	// RequireSuspendPolicyAuto is true), swaps run_intent to stopped, sets
+	// idle_suspend_claim_until to storeNow+cond.ClaimTTL, and records
+	// auto_suspend_claim_reason="stalled". Returns ErrAgentNeverSuspend when
+	// blocked by never_suspend, or ErrIdleSuspendPrecondition when any other
+	// guard fails (ptone/scion#9593).
+	ClaimStalledSuspend(ctx context.Context, agentID string, cond StalledSuspendCondition) (prior RunIntent, at time.Time, claimUntil time.Time, err error)
+
+	// ListExpiredIdleSuspendClaims returns non-deleted agents whose
+	// idle_suspend_claim_until is set and has expired on the store clock, with
+	// run_intent=stopped and phase stopping, stopped or error: idle suspends
+	// whose stop landed but whose suspended(idle) record did not (commit write
+	// failure, hub restart, unknown stop outcome). Ordered by claim expiry, then
+	// id. A positive limit bounds the rows returned. The caller records each one
+	// with AgentStatusUpdate.IfIdleSuspendRecover.
+	ListExpiredIdleSuspendClaims(ctx context.Context, limit int) ([]Agent, error)
+
+	// ListAbandonedIdleSuspendClaims returns non-deleted agents still in phase
+	// running whose idle_suspend_claim_until expired at least expiredFor ago on
+	// the store clock, with run_intent=stopped: idle suspends whose stop never
+	// landed. Ordered by claim expiry, then id; a positive limit bounds the
+	// rows. Only rows with a heartbeat (last_seen) after the claim stamp are
+	// returned: a heartbeat since proves the container is alive. The caller
+	// abandons each with AbandonIdleSuspend.
+	ListAbandonedIdleSuspendClaims(ctx context.Context, expiredFor time.Duration, limit int) ([]Agent, error)
+
+	// AbandonIdleSuspend gives up an idle suspend whose stop never landed, under
+	// the row lock and the store clock: it requires the exact claimUntil stamp,
+	// expired at least expiredFor ago, the same runID, phase running,
+	// run_intent=stopped written at intentAt (a newer stopped intent, for
+	// example a membership hold's, is not reverted), no start claim,
+	// reincarnation or deletion; then it reverts run_intent to running and
+	// records message on the row. The stamp is KEPT as the backoff marker
+	// (ClaimIdleSuspend and ListIdleSuspendCandidates skip a row whose stamp is
+	// newer than the backoff); any user or hub lifecycle write clears it. Otherwise ErrIdleSuspendPrecondition, nothing written.
+	AbandonIdleSuspend(ctx context.Context, agentID string, claimUntil time.Time, runID string, intentAt time.Time, expiredFor time.Duration, message string) error
+
+	// ClearIdleSuspendClaim clears idle_suspend_claim_until on agentID.
+	ClearIdleSuspendClaim(ctx context.Context, agentID string) error
+
+	// MarkAgentDelivery records last_delivery_at on agentID under the row lock
+	// when no active idle-suspend claim is held (evaluated against the store
+	// clock) and the agent is running or starting, and returns the fresh Agent
+	// snapshot (with IdleSuspendClaimActive populated from the store clock) and
+	// claimActive for delivery/auto-wake classification.
+	MarkAgentDelivery(ctx context.Context, agentID string) (agent *Agent, claimActive bool, err error)
 
 	// MarkAgentContainerMissing moves a running (or stopping) agent whose
 	// container its runtime broker no longer reports to phase=error with exit reason
@@ -996,13 +1313,14 @@ type AgentStore interface {
 
 	// MarkLaunchAccepted records that a broker (owner) has claimed launchID:
 	// if owner is currently empty on the row, sets it, and if phase is
-	// "created", moves it to "provisioning". Returns ErrNotFound if the
-	// agent doesn't exist. Otherwise never returns an error for a stale
-	// caller: if the row's launch_id no longer matches launchID (superseded)
-	// or the launch has already ended, this is a no-op that returns the
-	// current row unchanged, with a nil error — callers detect that case by
-	// comparing the returned Agent's LaunchID/LaunchState against the
-	// launchID they hold. Does not bump state_version.
+	// "created", moves it to "provisioning" (bumping state_version when phase
+	// changes so a concurrent stale UpdateAgent cannot rewind phase). Returns
+	// ErrNotFound if the agent doesn't exist. Otherwise never returns an error
+	// for a stale caller: if the row's launch_id no longer matches launchID
+	// (superseded) or the launch has already ended, this is a no-op that
+	// returns the current row unchanged, with a nil error — callers detect
+	// that case by comparing the returned Agent's LaunchID/LaunchState against
+	// the launchID they hold.
 	MarkLaunchAccepted(ctx context.Context, agentID, launchID, owner string) (Agent, error)
 
 	// EndLaunch ends launchID with the given reason if it is still the
@@ -1020,8 +1338,9 @@ type AgentStore interface {
 
 	// ApplyLaunchReport evaluates a broker's launch report against the
 	// current row and applies the resulting state transition, per the
-	// ordered rule list in design §3.7. Bumps state_version only on a
-	// terminal apply (succeeded/failed) or a reaper-refining apply.
+	// ordered rule list in design §3.7. Bumps state_version on a terminal
+	// apply (succeeded/failed), a reaper-refining apply, or any progress
+	// apply that changes phase or message.
 	ApplyLaunchReport(ctx context.Context, agentID, brokerID string, r LaunchReport) (LaunchReportAnswer, Agent, error)
 
 	// RunLaunchReaperTick runs one tick of the launch deadline/staleness
@@ -1045,6 +1364,14 @@ type AgentStore interface {
 	// WithTx.
 	UpdateAgentDeletion(ctx context.Context, id string, pred DeletionPredicate, set DeletionFields) (affected int, err error)
 
+	// ListHeldDeletionAgents returns live agents (and, when softDeleteCutoff
+	// is non-nil, soft-deleted agents with deleted_at < *softDeleteCutoff)
+	// whose deletion_state is "held" and whose deletion_next_retry_at is nil
+	// or at/before readyBefore (plus crash-expired deleting/capture_pending
+	// rows), ordered by deletion_next_retry_at ASC, id ASC.
+	// Up to limit rows are returned (limit <= 0 defaults to 100).
+	ListHeldDeletionAgents(ctx context.Context, readyBefore time.Time, softDeleteCutoff *time.Time, limit int) ([]Agent, error)
+
 	// --- Run intent (see run_intent.go) ---
 	// These, plus BackfillRunIntent, are the only writers of run_intent and
 	// run_intent_at. None of them bumps state_version, and UpdateAgent and
@@ -1061,11 +1388,26 @@ type AgentStore interface {
 
 	// SwapRunIntent is SetRunIntent that also returns the intent the row
 	// held before the write ("" for none), read under the same row lock.
+	// Used for user-initiated lifecycle actions, which preempt any active
+	// idle-suspend claim in the same write.
 	//
 	// SetRunIntent and SwapRunIntent return ErrDeleteInProgress, and write
 	// nothing, for RunIntentRunning on a row a delete holds
 	// (DeletionHoldsRow) or a soft-deleted row (ptone/scion#2550).
 	SwapRunIntent(ctx context.Context, agentID string, intent RunIntent) (prior RunIntent, at time.Time, err error)
+
+	// SwapSystemRunIntent is SwapRunIntent for system-initiated writers (such as
+	// stalled auto-suspend and membership-loss hold): it yields with
+	// ErrIdleSuspendPrecondition, writing nothing and preserving
+	// idle_suspend_claim_until, whenever an unexpired idle-suspend claim is held
+	// on the locked row.
+	SwapSystemRunIntent(ctx context.Context, agentID string, intent RunIntent) (prior RunIntent, at time.Time, err error)
+
+	// SwapAutoSuspendRunIntent is SwapSystemRunIntent for stalled auto-suspend:
+	// when requireSuspendPolicyAuto is true (lifecycle.never_suspend is on), it
+	// additionally checks under the same row lock whether suspend_policy == "never"
+	// and yields with ErrAgentNeverSuspend if so.
+	SwapAutoSuspendRunIntent(ctx context.Context, agentID string, intent RunIntent, requireSuspendPolicyAuto bool) (prior RunIntent, at time.Time, err error)
 
 	// RevertRunIntent sets run_intent to `to` only if the row still holds
 	// `from` written at exactly fromAt (the value SetRunIntent returned);
@@ -1142,7 +1484,9 @@ type AgentStore interface {
 	// live stop-kind claim owned by owner, with a lease of ttl, when the agent
 	// has no active launch. It is taken before the hub stops a container an
 	// unconfirmed start left running, so no start can claim the agent while
-	// that stop is applied. ErrClaimPredicate when the claim changed.
+	// that stop is applied. Returns ErrDeleteInProgress when the row is
+	// soft-deleted or delete-held (DeletionHoldsRow), and ErrClaimPredicate
+	// when the claim changed.
 	ConvertUnconfirmedToStop(ctx context.Context, agentID, claimID, owner string, ttl time.Duration) (StartClaim, error)
 
 	// ReleaseUnconfirmedStart clears claimID when it is unconfirmed and the
@@ -1175,10 +1519,12 @@ type AgentStore interface {
 
 	// ClaimAgentReincarnation records a reincarnation as pending (state
 	// pending, reincarnation_updated_at=at) and bumps state_version, when the
-	// row is still at expectedVersion, holds no start claim, and has no
-	// reincarnation in flight. Returns the new state_version.
-	// ErrVersionConflict when the version moved, *ClaimHeldError when a start
-	// claim is held, ErrClaimPredicate when a reincarnation is in flight.
+	// row is live and not delete-held (DeletionHoldsRow), is still at
+	// expectedVersion, holds no start claim, and has no reincarnation in
+	// flight. Returns the new state_version. ErrDeleteInProgress when the row
+	// is soft-deleted or held by a delete, ErrVersionConflict when the
+	// version moved, *ClaimHeldError when a start claim is held,
+	// ErrClaimPredicate when a reincarnation is in flight.
 	ClaimAgentReincarnation(ctx context.Context, agentID string, expectedVersion int64, at time.Time) (int64, error)
 
 	// --- Runtime observations (see start_claim.go) ---
@@ -1205,14 +1551,24 @@ type AgentFilter struct {
 	ProjectID       string
 	RuntimeBrokerID string
 	Phase           string
-	OwnerID         string
-	IncludeDeleted  bool // If true, include soft-deleted agents in results
+	// Activity, when non-empty, restricts results to agents whose runtime
+	// activity equals this value (e.g. "waiting_for_input"). omitempty keeps
+	// list cursor bindings (a hash of the encoded filter) unchanged when unset.
+	Activity       string `json:",omitempty"`
+	OwnerID        string
+	IncludeDeleted bool // If true, include soft-deleted agents in results
 
 	// OrRunIntent, when non-empty, widens Phase: an agent matches when its
 	// phase equals Phase OR its run_intent equals OrRunIntent. When Phase is
 	// empty it filters on run_intent alone. omitempty keeps list cursor
 	// bindings (a hash of the encoded filter) unchanged when it is unset.
 	OrRunIntent string `json:",omitempty"`
+
+	// OrActiveIdleClaim, when true alongside non-empty Phase and OrRunIntent,
+	// also matches agents holding an unexpired idle_suspend_claim_until >
+	// storeNow (used by stop-all when lifecycle.idle_suspend is enabled;
+	// omitted when off so ListAgents incurs zero extra store-clock query).
+	OrActiveIdleClaim bool `json:",omitempty"`
 
 	// MemberOrOwnerProjectIDs, when non-empty, restricts results to agents
 	// whose project_id is in this set OR whose owner_id matches OwnerID.
@@ -1244,6 +1600,11 @@ type AgentFilter struct {
 	// Labels, when non-empty, restricts results to agents whose labels
 	// contain all specified key-value pairs (AND semantics).
 	Labels map[string]string
+
+	// LabelKeys, when non-empty, restricts results to agents whose labels
+	// contain all specified keys regardless of value (AND semantics).
+	// omitempty keeps list cursor bindings unchanged when unset.
+	LabelKeys []string `json:",omitempty"`
 
 	// AuthorizedProjectIDs, when non-nil, restricts results to agents whose
 	// project_id is in this set. This is used by scope-aware list authorization
@@ -1339,6 +1700,42 @@ type AgentFilter struct {
 	// either the same way, since IDEQ simply never matches a user ID and
 	// ancestryContains still finds that user's descendants.
 	LineageRootID string
+
+	// Query, when non-nil, applies structured filter-query predicates (from
+	// pkg/filterquery) to the agent list. It is always ANDed with every other
+	// filter field, including AuthorizedProjectIDs and ExcludedProjectIDs — it
+	// narrows results and never widens authorization. omitempty keeps existing
+	// cursor bindings unchanged when unset.
+	Query *QueryTerms `json:",omitempty"`
+}
+
+// QueryOp classifies the predicate operation of a QueryTerm.
+type QueryOp string
+
+const (
+	// QueryOpEq matches field equality against any value in QueryTerm.Values (IN / OR).
+	QueryOpEq QueryOp = "eq"
+	// QueryOpHasKey matches rows whose map/JSON column (e.g. labels) contains any key in Values.
+	QueryOpHasKey QueryOp = "has_key"
+	// QueryOpLabelEq matches rows whose labels column contains any key=value pair in Values.
+	QueryOpLabelEq QueryOp = "label_eq"
+)
+
+// QueryTerm is one validated, reference-resolved predicate clause pushed down
+// into store queries. Values within a term are ORed; terms in QueryTerms are ANDed.
+// Negate inverts the whole term: NOT (v1 OR v2 ...).
+type QueryTerm struct {
+	Field  string   `json:"field"`
+	Values []string `json:"values"`
+	Negate bool     `json:"negate,omitempty"`
+	Op     QueryOp  `json:"op"`
+}
+
+// QueryTerms is the store-level representation of a parsed filter query.
+type QueryTerms struct {
+	Terms       []QueryTerm `json:"terms,omitempty"`
+	Text        string      `json:"text,omitempty"`
+	ExcludeText []string    `json:"excludeText,omitempty"`
 }
 
 // AgentMember is the narrow projection ListAgentMembers reads for
@@ -1491,6 +1888,20 @@ type AgentStatusUpdate struct {
 	TaskSummary     string            `json:"taskSummary,omitempty"`
 	Heartbeat       bool              `json:"heartbeat,omitempty"`
 	Metadata        map[string]string `json:"metadata,omitempty"`
+	// LiveWork is the live work the container's heartbeat reports
+	// (ptone/scion#7855); nil when there is none. It sets
+	// last_live_process_at, and last_live_work_at when SuppressStall is set.
+	LiveWork *LiveWork `json:"liveWork,omitempty"`
+	// BackgroundWork is Tier 3 low-CPU background work reported on the
+	// container's heartbeat (ptone/scion#9751). Carried separately from
+	// LiveWork so older Hubs that lack runtime-tiered caps drop it as an
+	// unknown JSON field. Subject to BackgroundLivenessCaps; never sets
+	// last_live_work_at or un-stalls.
+	BackgroundWork *LiveWork `json:"backgroundWork,omitempty"`
+	// BackgroundLivenessCaps supplies the Hub's effective runtime-tiered
+	// extension caps for BackgroundWork (ptone/scion#9751). Nil falls back
+	// to the compiled defaults. Internal to the hub — json:"-".
+	BackgroundLivenessCaps *BackgroundLivenessCaps `json:"-"`
 
 	// Limits tracking (reported by sciontool)
 	CurrentTurns      *int   `json:"currentTurns,omitempty"`
@@ -1511,11 +1922,40 @@ type AgentStatusUpdate struct {
 	// status report from an external caller (an agent, or a user with
 	// update access) cannot set it through the wire API.
 	ClearExit bool `json:"-"`
+	// PreserveLastSeen, when true, skips stamping LastSeen = now on this
+	// update so Hub-internal bookkeeping writes (such as beginStartDispatch's
+	// provisional PhaseStarting write and startDispatch.rollback's Restore
+	// write) do not fabricate a liveness observation on a legacy
+	// Phase=running + ContainerStatus="created" + zero LastSeen row
+	// (ptone/scion#2028 R1). Internal to the Hub — json:"-".
+	PreserveLastSeen bool `json:"-"`
 	// ClearMessageIf, when non-empty and Message is empty, clears the
 	// agent's message only if it still equals this value. A lifecycle path
 	// that set a transient notice uses it to retire that notice without
 	// overwriting a newer message. Internal to the hub — json:"-".
 	ClearMessageIf string `json:"-"`
+	// ContainerStatusIf, when non-nil, makes the ContainerStatus write
+	// conditional on the locked row's stored container_status equalling
+	// *ContainerStatusIf (including when *ContainerStatusIf is ""). On
+	// mismatch only ContainerStatus is skipped; the rest of the update still
+	// applies and no error is returned (ptone/scion#11401). Internal to the
+	// hub — json:"-".
+	ContainerStatusIf *string `json:"-"`
+	// RuntimeStateIf, when non-nil, makes the RuntimeState write conditional
+	// on the locked row's stored runtime_state equalling *RuntimeStateIf
+	// (including when *RuntimeStateIf is ""). On mismatch only RuntimeState is
+	// skipped; the rest of the update still applies and no error is returned
+	// (ptone/scion#11401). Internal to the hub — json:"-".
+	RuntimeStateIf *string `json:"-"`
+	// ClearActivity, when true and Activity is empty, explicitly clears
+	// activity, tool_name, and stalled_from_activity regardless of phase
+	// (e.g. reincarnation stopping or failure steps). Internal to the hub — json:"-".
+	ClearActivity bool `json:"-"`
+	// IfNotTerminalPhase, when true, drops phase/activity/message/exit mutations
+	// if the locked row is already in a terminal phase (stopped, error, halted),
+	// preserving a concurrent error or stop that landed while a create dispatch
+	// was in flight. Internal to the hub — json:"-".
+	IfNotTerminalPhase bool `json:"-"`
 	// ClearTerminalRemnants, when true, applies the clear a stopped/error ->
 	// running write gets whatever the stored phase is: the message (unless
 	// Message is set on this update), the stalled marker, and the exit code
@@ -1539,6 +1979,47 @@ type AgentStatusUpdate struct {
 	// stop dispatched for run X sets it to X, so the stop never marks a
 	// newer run stopped. Internal to the hub — json:"-".
 	IfRunID string `json:"-"`
+	// IfIdleSuspendCommit, when non-nil, guards the post-stop status write of
+	// an idle auto-suspend whose ClaimIdleSuspend already committed: the locked
+	// row must not be soft-deleted, held by a deletion or reincarnation, or
+	// claimed by a start, must still hold the exact unexpired
+	// idle_suspend_claim_until timestamp recorded by ClaimIdleSuspend with
+	// run_intent=stopped (not stop-queued), and must be in phase running,
+	// stopping, stopped, or error (from container/runtime reports for the same
+	// run); otherwise UpdateAgentStatus returns ErrIdleSuspendPrecondition and
+	// writes nothing. Internal to the hub — json:"-".
+	IfIdleSuspendCommit *time.Time `json:"-"`
+	// IfIdleSuspendRecover, when non-nil, guards the sweep's recovery write of
+	// an idle auto-suspend whose claim lease has expired without the commit
+	// landing: the same row conditions as IfIdleSuspendCommit, but the exact
+	// idle_suspend_claim_until must have expired on the store clock, and the
+	// phase must be stopping, stopped or error (never running). The write clears
+	// the claim. Otherwise ErrIdleSuspendPrecondition, nothing written.
+	// Internal to the hub — json:"-".
+	IfIdleSuspendRecover *time.Time `json:"-"`
+	// RetainedActivity, when non-empty on a Phase=suspended update, supplies
+	// the pre-stop retained activity (idle, completed or harness_error) to
+	// preserve if a container or runtime shutdown report already transitioned
+	// the row to stopped or error and cleared or replaced current.Activity
+	// before the hub's post-stop status write ran. Internal to the hub —
+	// json:"-".
+	RetainedActivity string `json:"-"`
+	// IfNoStartClaim, when true, makes the update conditional on no start
+	// claim (or active idle-suspend claim) being held on the locked row;
+	// otherwise UpdateAgentStatus returns ErrClaimPredicate and writes nothing.
+	// Internal to the hub — json:"-".
+	IfNoStartClaim bool `json:"-"`
+	// IfNoActiveIdleClaim, when true, makes the update conditional on no
+	// unexpired idle-suspend claim being held on the locked row (without
+	// rejecting an unconfirmed start claim belonging to the run being stopped);
+	// otherwise UpdateAgentStatus returns ErrClaimPredicate and writes nothing.
+	// Internal to the hub — json:"-".
+	IfNoActiveIdleClaim bool `json:"-"`
+	// IfAutoWakeReason, when true, makes the update conditional on the stored
+	// suspend_reason being an auto-waking reason (idle or stalled); otherwise
+	// UpdateAgentStatus returns ErrPhaseMismatch and writes nothing. Internal
+	// to the hub — json:"-".
+	IfAutoWakeReason bool `json:"-"`
 	// StartWrite marks a start's own post-dispatch status write. Its delete
 	// guard uses the start-block rule (DeletionHoldsRow) instead of the
 	// lease-aware active rule: a finalizing row holds even with its lease
@@ -1547,6 +2028,14 @@ type AgentStatusUpdate struct {
 	// the hub's deleteWonAfterLanding check answers. A status report
 	// (heartbeat) keeps the lease-aware rule. Internal to the hub — json:"-".
 	StartWrite bool `json:"-"`
+	// SkipContainerStatusIfDeleteHeld, when true, extends Guard 0c inside
+	// UpdateAgentStatus to cover ContainerStatus using the full
+	// DeletionHoldsRow rule (matching deletedOrDeleteHeld: soft-deleted,
+	// live deleting lease, finalizing even with expired lease, or capture
+	// hold). Set by replaceQueuedStop to close the TOCTOU window where a
+	// delete commits between its pre-read and UpdateAgentStatus
+	// (ptone/scion#3886). Internal to the hub — json:"-".
+	SkipContainerStatusIfDeleteHeld bool `json:"-"`
 	// GuardReincarnation marks an agent's own status report. When set, the
 	// store re-checks the reincarnation guard (the hub's Guard 0b) on the
 	// row read inside the update's transaction: while a reincarnation is in
@@ -1561,8 +2050,8 @@ type AgentStatusUpdate struct {
 	// about the agent's run: the broker heartbeat handler (runtime) or the
 	// agent's own status endpoint (agent). Hub-internal writes leave it
 	// empty. Only the handlers set it, never a request body (json:"-"):
-	// the run check, halted's stickiness and the halt rule read it, and
-	// only a runtime report can halt an agent.
+	// the run check, suspended's and halted's stickiness, and the halt rule
+	// read it, and only a runtime report can halt an agent.
 	ReportSource StatusReportSource `json:"-"`
 	// ReportRunID is the run a status report came from: the run of the
 	// broker heartbeat's agent entry, or the run of the agent token that
@@ -1585,6 +2074,12 @@ type AgentStatusUpdate struct {
 	// Phase "halted" has its phase dropped, and the halt rule does not
 	// apply to it. Internal to the hub — json:"-".
 	Restore bool `json:"-"`
+	// SuspendReason, when non-empty and the update writes phase suspended,
+	// records why (state.SuspendReason). An empty value writes nothing, so
+	// a report that merely repeats the suspended phase keeps the stored
+	// reason. Leaving suspended clears it (entc.ClearSuspendReasonHook).
+	// Internal to the hub — json:"-".
+	SuspendReason string `json:"-"`
 	// Result, when non-nil, is filled by a successful UpdateAgentStatus
 	// with what the write did (see AgentStatusResult). The caller owns it;
 	// it is left as it was on error. Internal to the hub — json:"-".
@@ -1637,6 +2132,35 @@ type ProjectStore interface {
 	// Returns ErrNotFound if the project doesn't exist.
 	SetProjectOwnerID(ctx context.Context, projectID, ownerID string) error
 
+	// UpdateProjectGitHubAppStatus updates only the project's GitHubAppStatus
+	// column, leaving every other field (such as GitHubInstallationID,
+	// GitRemote, GitHubPermissions, Annotations, and OwnerID) untouched so
+	// concurrent admin unbinds or configuration changes cannot be reverted by
+	// a status writer holding a stale project snapshot. Passing status == nil
+	// clears the column.
+	// Returns ErrNotFound if the project doesn't exist.
+	UpdateProjectGitHubAppStatus(ctx context.Context, projectID string, status *GitHubAppProjectStatus) error
+
+	// UpdateProjectGitHubExtraRepos is the sole full-list writer for the
+	// project's github_extra_repos column (UpdateProject never writes it).
+	// It performs a compare-and-set on expectedVersion (the SHA-256 hash of
+	// the previously stored value from HashGitHubExtraRepos), returning the
+	// new version hash on success, ErrVersionConflict on mismatch, or
+	// ErrNotFound if the project does not exist.
+	UpdateProjectGitHubExtraRepos(ctx context.Context, projectID string, expectedVersion string, repos []GitHubExtraRepo) (string, error)
+
+	// MarkProjectGitHubExtraReposRemoved sets RemovedFromInstallationAt on any
+	// stored extra-repo entry matching repos (case-insensitive) that is not
+	// already flagged, in a single-column read-modify-write transaction. It
+	// never deletes entries. Returns the count of newly flagged entries.
+	MarkProjectGitHubExtraReposRemoved(ctx context.Context, projectID string, repos []string, removedAt time.Time) (int, error)
+
+	// ClearProjectGitHubExtraReposRemoved clears RemovedFromInstallationAt on
+	// any stored extra-repo entry matching repos (case-insensitive) that is
+	// currently flagged, in a single-column read-modify-write transaction.
+	// Returns the count of cleared entries.
+	ClearProjectGitHubExtraReposRemoved(ctx context.Context, projectID string, repos []string) (int, error)
+
 	// DeleteProject removes a project by ID.
 	// It does not deactivate the delegation edges or service-account
 	// assignments of the project's agents, which have no foreign key to the
@@ -1678,23 +2202,66 @@ type ProjectStore interface {
 	// deletes agent memberships. Not finding any agents is not an error.
 	LockProjectAgents(ctx context.Context, projectID string) error
 
+	// GetProjectForUpdate reads a project row under a FOR UPDATE row lock
+	// (on PostgreSQL; single-writer pool on SQLite) inside the caller's
+	// transaction.
+	GetProjectForUpdate(ctx context.Context, id string) (*Project, error)
+
 	// UpdateProjectMessagingPolicy updates only the cross-project inbound
 	// policy and its revision using optimistic concurrency. The
 	// expectedRevision must match the current revision; returns
 	// ErrRevisionConflict on mismatch. This is the only path that may change
 	// the policy; generic UpdateProject must NOT update these fields.
 	UpdateProjectMessagingPolicy(ctx context.Context, projectID string, inbound string, expectedRevision int64) (*Project, error)
+
+	// UpdateProjectSettings atomically updates a project's annotations and
+	// increments its settings_revision counter. When expectedRevision is non-nil,
+	// the update succeeds only if the stored settings_revision matches
+	// *expectedRevision; otherwise ErrRevisionConflict is returned.
+	UpdateProjectSettings(ctx context.Context, projectID string, annotations map[string]string, expectedRevision *int64) (*Project, error)
+
+	// GetProjectSystemOneInstances returns the sorted, deduplicated list of
+	// System One hub instance names allowed for projectID (empty by default on
+	// every hub, hosted and workstation; ptone/scion#8045 D1). Returns
+	// ErrNotFound if the project does not exist.
+	GetProjectSystemOneInstances(ctx context.Context, projectID string) ([]string, error)
+
+	// SetProjectSystemOneInstances atomically replaces the project's System One
+	// instance allowlist with a validated, deduplicated, sorted slice of
+	// instance names (capped at MaxProjectSystemOneInstances). Returns the
+	// previous and stored slices, ErrInvalidInput /
+	// ErrSystemOneAllowlistLimitExceeded on invalid input, or ErrNotFound if the
+	// project does not exist.
+	SetProjectSystemOneInstances(ctx context.Context, projectID string, instances []string) (before []string, after []string, err error)
+
+	// AddProjectSystemOneInstance atomically adds instanceName to the project's
+	// System One instance allowlist (idempotent, capped at
+	// MaxProjectSystemOneInstances). Returns the previous and updated sorted
+	// lists, ErrInvalidInput / ErrSystemOneAllowlistLimitExceeded on invalid
+	// input, or ErrNotFound if the project does not exist.
+	AddProjectSystemOneInstance(ctx context.Context, projectID string, instanceName string) (before []string, after []string, err error)
+
+	// RemoveProjectSystemOneInstance atomically removes instanceName from the
+	// project's System One instance allowlist (idempotent). Returns the previous
+	// and updated sorted lists, ErrInvalidInput on an invalid name, or
+	// ErrNotFound if the project does not exist.
+	RemoveProjectSystemOneInstance(ctx context.Context, projectID string, instanceName string) (before []string, after []string, err error)
 }
+
+// MaxProjectSystemOneInstances is the maximum number of hub System One instance
+// names allowed in a single project's allowlist.
+const MaxProjectSystemOneInstances = 64
 
 // ProjectFilter defines criteria for filtering projects.
 type ProjectFilter struct {
-	OwnerID         string
-	GitRemotePrefix string
-	GitRemote       string // Filter by exact git remote (case-sensitive)
-	BrokerID        string // Filter by contributing broker
-	Name            string // Filter by exact name (case-insensitive)
-	Slug            string // Filter by exact slug (case-insensitive)
-	Search          string // Substring match on name and slug (case-insensitive)
+	OwnerID              string
+	GitRemotePrefix      string
+	GitRemote            string // Filter by exact git remote (case-sensitive)
+	GitHubInstallationID *int64 // Filter by associated GitHub App installation ID
+	BrokerID             string // Filter by contributing broker
+	Name                 string // Filter by exact name (case-insensitive)
+	Slug                 string // Filter by exact slug (case-insensitive)
+	Search               string // Substring match on name and slug (case-insensitive)
 
 	// MemberOrOwnerIDs, when non-empty, restricts results to projects whose ID
 	// is in this set OR whose owner_id matches OwnerID. OwnerID and this
@@ -1819,6 +2386,14 @@ type RuntimeBrokerStore interface {
 	// the same path a broker uses to update its own heartbeat, status, or
 	// capabilities.
 	SetRuntimeBrokerCreatedByIfEmpty(ctx context.Context, id, createdBy string) (applied bool, err error)
+
+	// SetRuntimeBrokerAdminManaged sets admin_managed on a runtime broker as a
+	// compare-and-set on lock_version and returns the value it replaced (read
+	// and written atomically). UpdateRuntimeBroker never writes admin_managed:
+	// only CreateRuntimeBroker (at creation) and this dedicated writer change
+	// it, so a concurrent whole-row write-back cannot overwrite an admin's
+	// approval or revocation. Returns ErrNotFound if the broker doesn't exist.
+	SetRuntimeBrokerAdminManaged(ctx context.Context, id string, adminManaged bool) (prev bool, err error)
 
 	// SetRuntimeBrokerGCPHostIfUnset writes the GCP host service account and
 	// project together, with source, but only while the stored email and
@@ -1976,8 +2551,63 @@ type BrokerDispatchStore interface {
 	// MarkMessageDispatched CAS-flips a message pending->dispatched (dedupes drains).
 	MarkMessageDispatched(ctx context.Context, id string) (dispatched bool, err error)
 
-	// MarkMessageFailed sets a message's dispatch_state to "failed" with a reason.
+	// MarkMessageDelivered CAS-flips a pending or dispatched message to
+	// delivered when the runtime broker confirms session injection succeeded,
+	// setting delivered_at and (when non-empty) delivery_outcome in the same
+	// UPDATE. Terminal or conduit-bound states (failed, delivered, deferred,
+	// no_recipient, delivering, partial, awaiting_session) are never
+	// overwritten. It reports whether this call made the transition.
+	MarkMessageDelivered(ctx context.Context, id string, outcome string) (bool, error)
+
+	// MarkMessageUnconfirmed CAS-flips a pending or dispatched message to
+	// partial with the stored delivery_outcome JSON when verified delivery
+	// exhausted retries without confirmation (design §3.2 W2).
+	MarkMessageUnconfirmed(ctx context.Context, id string, outcome string) (bool, error)
+
+	// MarkMessageFailed sets a message's dispatch_state to "failed" with a
+	// reason. Terminal rows (failed, delivered, deferred, no_recipient,
+	// not_applicable) are left alone; a delivering row also gets the stored
+	// outcome DeliveryOutcomeUnknownPartial.
 	MarkMessageFailed(ctx context.Context, id string, reason string) error
+
+	// FailUndeliveredMessage is MarkMessageFailed for a broker's async
+	// failure report: only a pending, dispatched, delivering or partial row
+	// is failed, in one conditional write. It reports whether this call
+	// made the transition; a failure notice is sent only then.
+	FailUndeliveredMessage(ctx context.Context, id string, reason string) (bool, error)
+
+	// ResetFailedMessageForRetry CAS-flips a failed message (with no bound
+	// conduit delivery_id) back to dispatched and clears dispatch_failure_reason
+	// and delivery_outcome so a retried action-response delivery can be
+	// confirmed via MarkMessageDelivered or queued behind an active delivery
+	// hold via PrepareOrHoldMessage. Returns true when the row transitioned.
+	ResetFailedMessageForRetry(ctx context.Context, id string) (bool, error)
+
+	// BindMessageDelivery binds the rows messageIDs, all addressed to agent
+	// recipientID, to one deliver-message flush deliveryID in one
+	// transaction (design v2.22 §2.6): every row in a bindable state moves
+	// to delivering with delivery_id and delivering_at = now, or nothing
+	// changes. A same-id call while the rows are delivering is DeliveryInFlight (another call owns the delivery), a same-id call on final
+	// rows DeliveryReplay; anything else is DeliveryConflict. A missing row,
+	// or one addressed to another agent, is store.ErrNotFound.
+	BindMessageDelivery(ctx context.Context, recipientID, deliveryID string, messageIDs []string, now time.Time) (DeliveryBind, error)
+
+	// UnbindMessageDelivery moves the rows still delivering under
+	// deliveryID back to dispatched (compare-and-set on the id), after the
+	// hub's own call proved nothing was pasted. Rows in any other state are
+	// left alone.
+	UnbindMessageDelivery(ctx context.Context, deliveryID string, messageIDs []string) error
+
+	// FinishMessageDelivery moves the rows still delivering under
+	// deliveryID to state (delivered or partial) and stores outcome
+	// (compare-and-set on delivering and the id, so a late answer never
+	// overwrites the stale sweep). It returns the number of rows changed.
+	FinishMessageDelivery(ctx context.Context, deliveryID string, messageIDs []string, state, outcome string) (int, error)
+
+	// SweepStaleDeliveries moves rows left delivering since before cutoff
+	// to partial with outcome (a hub restart mid-delivery). They are never
+	// moved back to dispatched or re-driven. It returns the rows changed.
+	SweepStaleDeliveries(ctx context.Context, cutoff time.Time, outcome string) (int, error)
 
 	// ListPendingMessages returns pending messages whose target agent is on the broker.
 	ListPendingMessages(ctx context.Context, brokerID string) ([]Message, error)
@@ -1987,6 +2617,17 @@ type BrokerDispatchStore interface {
 	// are reset to pending (re-driven); those at or above the limit are failed.
 	// Returns counts of re-driven and failed rows.
 	ReapStuckDispatch(ctx context.Context, stuckBefore time.Time, maxAttempts int) (requeued, failed int, err error)
+
+	// ReapExpiredPendingDispatch fails and scrubs pending create-family
+	// dispatches (create, create_with_gather, finalize_env, provision,
+	// reprovision — the ops that carry HomeFiles or creation args) that have
+	// never been claimed past staleBefore (updated_at < staleBefore) or past
+	// their deadline_at (currently unset by production writers; kept for parity
+	// with ReapStuckDispatch), so serialized args cannot linger indefinitely in
+	// the database. Lifecycle control ops (stop, start, restart, delete, …)
+	// queued for an offline broker are never expired here. Returns the number
+	// of rows transitioned to failed.
+	ReapExpiredPendingDispatch(ctx context.Context, staleBefore time.Time) (int, error)
 
 	// CountBrokerDispatchHealth counts broker_dispatch rows for the health
 	// summary: stuck = state in_progress with updated_at < stuckBefore (the
@@ -2035,6 +2676,160 @@ type BrokerDispatchStore interface {
 	// an agent recipient is ever legitimately in either state. Returns the
 	// number repaired.
 	BackfillNonAgentDispatchState(ctx context.Context, expiredReason string) (int, error)
+}
+
+// MessageHoldStore defines persistence operations for hold-until-session
+// re-drive of conduit-delivered messages (ptone/scion#7881). Kept as its own
+// sub-interface (implemented by BrokerDispatchStore) so test doubles of
+// BrokerDispatchStore alone do not need to stub hold methods.
+type MessageHoldStore interface {
+	// UnbindMessageDeliveryWithProof moves rows still delivering under
+	// deliveryID back to dispatched (compare-and-set on delivering and
+	// deliveryID). When notReached is non-empty (store.MessageNotReachedNoSession),
+	// it stamps not_reached and not_reached_at (on the database clock) in the
+	// same conditional write.
+	UnbindMessageDeliveryWithProof(ctx context.Context, deliveryID string, messageIDs []string, notReached string) error
+
+	// PrepareOrHoldMessage runs before broker dispatch for conduit-delivered
+	// agents (and for non-conduit sends when an agent delivery hold marker is
+	// present): in one transaction under the target agent's row lock it captures
+	// the agent's current run_id into hold_launch_id on messageID, and if the
+	// agent currently has a hold marker (agent_delivery_holds), is eligible
+	// for holding, and is under maxHeld, transitions the row to
+	// awaiting_session with hold_until = COALESCE(hold_until, marker.hold_until)
+	// and updates held_count. queueMode selects whether to queue behind any
+	// active hold (HoldQueueModeAny, Conduit path) or only behind ready holds
+	// and active zero-count drains (HoldQueueModeReadyOnly, non-Conduit path).
+	PrepareOrHoldMessage(ctx context.Context, agentID, messageID string, maxHeld int, queueMode HoldQueueMode) (PrepareOrHoldResult, error)
+
+	// HoldMessageAwaitingSession atomically evaluates the hold preconditions
+	// for a broker awaiting_session report and, when all hold, consumes and
+	// clears the single-use no_session proof stamp, moves the row from
+	// dispatched to awaiting_session with hold_until = COALESCE(hold_until,
+	// now + HoldTTL) (database clock), and creates or updates the agent's hold
+	// marker in the same transaction.
+	HoldMessageAwaitingSession(ctx context.Context, p HoldMessageParams) (bool, error)
+
+	// ClaimHeldMessages atomically claims up to limit unexpired rows in
+	// awaiting_session for agentID, ordered by (created, id), transitioning
+	// each claimed row to dispatched (keeping hold_until and hold_launch_id;
+	// the single-use proof stamp was already consumed on entry to
+	// awaiting_session) and syncing or deleting the agent's hold marker in the
+	// same transaction. When an active re-drive lease is held on agentID's
+	// marker, only the lease owner (passed via WithRedriveLeaseOwner) may
+	// claim rows. When holdKinds is non-empty, only rows whose hold_kind
+	// matches one of holdKinds ("" matches SQL NULL / session holds) are
+	// claimed.
+	ClaimHeldMessages(ctx context.Context, agentID string, limit int, holdKinds ...string) ([]Message, error)
+
+	// AcquireAgentRedriveLease acquires or re-enters an exclusive cross-replica
+	// re-drive lease (claim_owner, claim_until) on agentID's agent_delivery_holds
+	// marker for ttl on the database clock. Returns (false, nil) when no hold
+	// marker exists or another owner holds an unexpired lease.
+	AcquireAgentRedriveLease(ctx context.Context, agentID, ownerID string, ttl time.Duration) (bool, error)
+
+	// RenewAgentRedriveLease extends an active re-drive lease owned by ownerID
+	// for ttl on the database clock. Returns (false, nil) when the marker no
+	// longer exists, the lease has expired, or claim_owner no longer matches ownerID.
+	RenewAgentRedriveLease(ctx context.Context, agentID, ownerID string, ttl time.Duration) (bool, error)
+
+	// ReleaseAgentRedriveLease clears claim_owner and claim_until when owned by
+	// ownerID and deletes the agent_delivery_holds marker in the same
+	// transaction if zero awaiting_session rows remain.
+	ReleaseAgentRedriveLease(ctx context.Context, agentID, ownerID string) error
+
+	// ReholdClaimedMessage returns a claimed dispatched row back to
+	// awaiting_session under its original hold_until when re-validation hits
+	// a transient store or authz error or the re-drive pass times out before
+	// dispatch (R3), syncing the hold marker in the same transaction.
+	//
+	// Caller invariant: ReholdClaimedMessage does not require a not_reached
+	// proof stamp because it may ONLY be called on rows claimed in the current
+	// re-drive pass that were NEVER handed to the runtime broker. Never call
+	// ReholdClaimedMessage on a row after broker dispatch has been attempted,
+	// as a live broker flush could race with the re-held state.
+	ReholdClaimedMessage(ctx context.Context, agentID, messageID string, maxHeld int) (bool, error)
+
+	// HasAgentDeliveryHold reports whether agentID currently has an
+	// agent_delivery_holds marker row.
+	HasAgentDeliveryHold(ctx context.Context, agentID string) (bool, error)
+
+	// ListAgentDeliveryHoldAgentIDs returns the agent IDs that currently have
+	// an agent_delivery_holds marker row, ordered by marker creation time.
+	ListAgentDeliveryHoldAgentIDs(ctx context.Context) ([]string, error)
+
+	// RecordNotReady upserts agentID's readiness streak in one transaction
+	// (design §4.4, ptone/scion#11422):
+	//  - no row, or row.RunID != runID → consecutive=1, first=now, last=now
+	//  - now.Sub(row.LastFailureAt) < 10s → update reason/detail only, no increment
+	//  - otherwise → consecutive++, last=now, update reason/detail
+	// Returns the post-write row.
+	RecordNotReady(ctx context.Context, agentID, runID, reason, detail string, now time.Time) (ReadinessStreak, error)
+
+	// ResetReadinessStreak removes agentID's readiness streak row (DELETE WHERE
+	// agent_id). Succeeds with nil error when no row exists.
+	ResetReadinessStreak(ctx context.Context, agentID string) error
+
+	// GetReadinessStreak returns agentID's current readiness streak, or
+	// (nil, nil) when no row exists.
+	GetReadinessStreak(ctx context.Context, agentID string) (*ReadinessStreak, error)
+
+	// ListReadinessStreaks returns up to limit readiness streak rows with
+	// consecutive >= minConsecutive, ordered by last_failure_at DESC, agent_id ASC.
+	// Returns an empty slice when limit <= 0.
+	ListReadinessStreaks(ctx context.Context, minConsecutive, limit int) ([]ReadinessStreak, error)
+
+	// ExpireHeldMessagesForAgent atomically fails awaiting_session rows
+	// for agentID with reason, syncs or removes the agent's hold marker in
+	// the same transaction, and returns the rows that transitioned so callers
+	// can send sender failure notices. When holdKinds is non-empty, only rows
+	// whose hold_kind matches one of holdKinds ("" matches SQL NULL / session
+	// holds) are expired.
+	ExpireHeldMessagesForAgent(ctx context.Context, agentID, reason string, holdKinds ...string) ([]Message, error)
+
+	// ExpireHeldMessagesPastDeadline atomically fails up to limit
+	// awaiting_session rows whose hold_until <= database now with reason,
+	// syncs or removes affected agents' hold markers in the same transaction,
+	// and returns the rows that transitioned.
+	ExpireHeldMessagesPastDeadline(ctx context.Context, reason string, limit int) ([]Message, error)
+
+	// ExpireHeldMessagesPastDeadlineForAgent atomically fails all
+	// awaiting_session rows for agentID whose hold_until <= database now with
+	// reason, syncs or removes agentID's hold marker in the same transaction,
+	// and returns the rows that transitioned (RV3-R1).
+	ExpireHeldMessagesPastDeadlineForAgent(ctx context.Context, agentID, reason string) ([]Message, error)
+
+	// RebindHeldMessagesLaunch atomically updates hold_launch_id to toLaunchID
+	// on awaiting_session messages for agentID (and syncs
+	// agent_delivery_holds.launch_id) when a suspended agent resumes into a
+	// newly minted run incarnation, preserving each row's hold_until and FIFO
+	// order. All hold_kind="suspended" rows are rebound regardless of their
+	// prior hold_launch_id (so a prior failed resume that bumped RunID does not
+	// strand earlier queued messages); session/ready rows are rebound only when
+	// hold_launch_id matches fromLaunchID.
+	RebindHeldMessagesLaunch(ctx context.Context, agentID, fromLaunchID, toLaunchID string) (int, error)
+}
+
+type redriveLeaseOwnerKey struct{}
+
+// WithRedriveLeaseOwner attaches the active re-drive pass's lease owner token
+// to ctx so ClaimHeldMessages fences row claims against cross-replica lease
+// ownership inside the same database transaction.
+func WithRedriveLeaseOwner(ctx context.Context, ownerID string) context.Context {
+	if ownerID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, redriveLeaseOwnerKey{}, ownerID)
+}
+
+// RedriveLeaseOwnerFromContext returns the re-drive lease owner token attached
+// by WithRedriveLeaseOwner, or "" if none is set.
+func RedriveLeaseOwnerFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(redriveLeaseOwnerKey{}).(string)
+	return v
 }
 
 // TemplateStore defines template persistence operations.
@@ -2160,6 +2955,11 @@ type TemplateFilter struct {
 	// nil applies no restriction. Only the agent delegated credential's
 	// list sets it (.design/agent-delegation.md §11.8).
 	ProjectIDs []string
+	// AccessScope, when non-nil, pushes the caller's read boundary into the
+	// store query before COUNT and LIMIT (ptone/scion#1965). Excluded from
+	// JSON serialization so cursor bindings depend only on query parameters
+	// and caller identity.
+	AccessScope *CatalogAccessScope `json:"-"`
 }
 
 // HarnessConfigStore defines harness config persistence operations.
@@ -2178,8 +2978,8 @@ type HarnessConfigStore interface {
 	// UpdateHarnessConfig updates an existing harness config's metadata
 	// (name, slug, display name, description, scope, owner and the audit
 	// fields). It does not write the content columns (Files, ContentHash,
-	// Harness, Config, Status, SourceURL, Layout, StorageURI, StorageBucket,
-	// StoragePath) nor BuiltImage (ptone/scion#4219), ImageStatus or
+	// Harness, Config, Status, SourceURL, SourceCommit, Layout, StorageURI,
+	// StorageBucket, StoragePath) nor BuiltImage (ptone/scion#4219), ImageStatus or
 	// ImageStatusCheckedAt (ptone/scion#4967): those change only through
 	// UpdateHarnessConfigContent, UpdateHarnessConfigBuiltImage and
 	// UpdateHarnessConfigImageStatus, so a metadata write from a stale read
@@ -2189,7 +2989,7 @@ type HarnessConfigStore interface {
 
 	// UpdateHarnessConfigContent writes the content columns of hc (Files,
 	// ContentHash, Harness, Config, Status, Layout, StorageURI, StorageBucket,
-	// StoragePath, SourceURL, UpdatedBy) in one conditional update, only if
+	// StoragePath, SourceURL, SourceCommit, UpdatedBy) in one conditional update, only if
 	// the stored row still matches expected. It never writes the metadata
 	// columns or BuiltImage. Returns ErrHarnessConfigConflict when the row
 	// exists but no longer matches, and ErrNotFound when it does not exist.
@@ -2235,6 +3035,33 @@ type HarnessConfigFilter struct {
 	// path starts with this value (used to find legacy rows nested under a
 	// legacy path, such as pre-blob clones at <slug path>/<clone id>).
 	StoragePathPrefix string
+	// AccessScope, when non-nil, pushes the caller's read boundary into the
+	// store query before COUNT and LIMIT (ptone/scion#1965). Excluded from
+	// JSON serialization so cursor bindings depend only on query parameters
+	// and caller identity.
+	AccessScope *CatalogAccessScope `json:"-"`
+}
+
+// CatalogAccessScope narrows a template or harness-config list query to the
+// rows a specific caller may read, applied in the store query before COUNT
+// and LIMIT/cursor pagination (ptone/scion#1965). A nil AccessScope applies
+// no restriction (unfiltered/admin view); a non-nil zero-value scope matches
+// no rows (fail-closed).
+type CatalogAccessScope struct {
+	// IncludeHubScope matches hub-scoped ("global") catalog items.
+	IncludeHubScope bool
+	// CallerID, when non-empty, matches user-scoped items owned by CallerID
+	// (scope = "user" AND owner_id = CallerID), preserving exact parity with
+	// RelationshipRuleOwner.
+	CallerID string
+	// ProjectIDs matches project-scoped items whose scope_id is in the set
+	// (scope = "project" AND scope_id IN (ProjectIDs...)).
+	ProjectIDs []string
+	// AllExceptProjects, when true, grants unrestricted access across all
+	// scopes except project-scoped rows whose scope_id is in ExcludedProjectIDs.
+	// Used when an admin principal has project-scoped AccessConstraints.
+	AllExceptProjects  bool
+	ExcludedProjectIDs []string
 }
 
 // UserStore defines user persistence operations.
@@ -2257,6 +3084,11 @@ type UserStore interface {
 	// GetFederatedUserBySubject.
 	// Returns ErrNotFound if the user doesn't exist.
 	GetUserByEmail(ctx context.Context, email string) (*User, error)
+
+	// GetUserBySCIMExternalID retrieves a human user by their SCIM externalId.
+	// Federated accounts and hub-issued test identities are excluded.
+	// Returns ErrNotFound if no matching human user exists or externalID is empty.
+	GetUserBySCIMExternalID(ctx context.Context, externalID string) (*User, error)
 
 	// UpdateUser updates an existing user.
 	// Returns ErrNotFound if the user doesn't exist, and ErrUserDeleting if
@@ -2518,7 +3350,11 @@ type EnvVarStore interface {
 	ListEnvVars(ctx context.Context, filter EnvVarFilter) ([]EnvVar, error)
 
 	// ListProgenyEnvVars returns user-scoped env vars with allowProgeny=true and
-	// injectionMode="always" whose createdBy is in the given set of ancestor IDs.
+	// injectionMode="always" whose createdBy is in the given ancestorIDs chain.
+	// ancestorIDs is expected in Agent.Ancestry order (root-first: [root, ..., parent]).
+	// Returned env vars are ordered by Key ascending and, for duplicate keys,
+	// nearest ancestor first (highest index in ancestorIDs) so first-match
+	// callers resolve the nearest ancestor deterministically.
 	ListProgenyEnvVars(ctx context.Context, ancestorIDs []string) ([]EnvVar, error)
 }
 
@@ -2547,21 +3383,31 @@ type SecretStore interface {
 
 	// UpdateSecretRefIfMatches conditionally updates only the SecretRef column,
 	// applying the change and incrementing Version only if the row's current
-	// SecretRef equals expectedRef AND its current Version equals
-	// expectedVersion. Returns applied=false (no error) if the row doesn't
-	// exist or either check fails — e.g. a concurrent Set() raced ahead and
-	// updated the value and the ref, or an old binary rewrote the value
-	// through a ref string that happens to read back unchanged (Version
-	// still increments on every write, so the version check catches that
-	// same-ref case the ref check alone would miss — ptone/scion#2152
-	// round-4 review finding 1). Every other column is left untouched, so
-	// callers that only need to repoint the ref (such as GCP SM
-	// name-migration tooling) never clobber a concurrent metadata edit the
-	// way a GetSecret-then-UpdateSecret read-modify-write would
-	// (ptone/scion#2152 round-2 review finding 11). The write is fenced
-	// (see SecretEncryptionStore): under a policy, clearing the ref of a
-	// row with an empty value returns ErrEncryptionPolicyMismatch.
-	UpdateSecretRefIfMatches(ctx context.Context, key, scope, scopeID, expectedRef string, expectedVersion int, newRef string) (applied bool, err error)
+	// ID, SecretRef, Version, and SecretType all match expected. Returns
+	// applied=false (no error) if the row doesn't exist or any field fails to
+	// match — e.g. a concurrent Set() raced ahead and updated the value/ref,
+	// an old binary rewrote the value through the same ref string (Version
+	// bumped), or a delete-and-recreate replaced the row with a new ID at the
+	// same (SecretRef, Version). Returns ErrInvalidInput if expected.ID is not
+	// a valid UUID. Every other column is left untouched, so callers that only
+	// need to repoint the ref never clobber a concurrent metadata edit the way
+	// a GetSecret-then-UpdateSecret read-modify-write would (ptone/scion#2152
+	// round-2 review finding 11). The write is fenced (see
+	// SecretEncryptionStore): under a policy, clearing the ref of a row with
+	// an empty value returns ErrEncryptionPolicyMismatch.
+	UpdateSecretRefIfMatches(ctx context.Context, key, scope, scopeID string, expected SecretRefCondition, newRef string) (applied bool, err error)
+
+	// UpdateSecretRefAndClearValueIfMatches is UpdateSecretRefIfMatches that
+	// also clears EncryptedValue to "" in the same atomic compare-and-set
+	// transaction. Used by secret-backend migration when switching a
+	// non-internal secret from local storage to an external reference so that
+	// the local copy is dropped only if the row still matches expected (ID,
+	// SecretRef, Version, and SecretType), leaving all other columns untouched.
+	// Internal secrets keep their local backup and use UpdateSecretRefIfMatches
+	// instead. Fenced under SecretEncryptionStore: under a policy, an empty
+	// newRef returns ErrEncryptionPolicyMismatch because the row would hold
+	// neither a value nor a ref.
+	UpdateSecretRefAndClearValueIfMatches(ctx context.Context, key, scope, scopeID string, expected SecretRefCondition, newRef string) (applied bool, err error)
 
 	// UpdateSecretValueIfVersion conditionally replaces only the
 	// EncryptedValue column, applying the change and incrementing Version
@@ -2648,9 +3494,10 @@ const MaxSecretPayloadScan = 500
 // UpdateSecretValueIfVersion, ReplaceSecretCiphertext) accepts only an
 // enc:v2: value under one of AllowedWriteKIDs, or an empty value with a
 // non-empty SecretRef, and otherwise returns ErrEncryptionPolicyMismatch
-// without writing. Under a policy no write (UpdateSecretRefIfMatches and
-// unchanged-value writes included) may leave a row with neither a value
-// nor a SecretRef. Metadata-only writes and deletes are not fenced.
+// without writing. Under a policy no write (UpdateSecretRefIfMatches,
+// UpdateSecretRefAndClearValueIfMatches, and unchanged-value writes included)
+// may leave a row with neither a value nor a SecretRef. Metadata-only writes
+// and deletes are not fenced.
 //
 // Transitions (UpdateEncryptionPolicy, CreateEncryptionMigration,
 // UpdateEncryptionMigration) inside a WithTx transaction that has already
@@ -2683,6 +3530,18 @@ type SecretEncryptionStore interface {
 	UpdateEncryptionMigration(ctx context.Context, m *EncryptionMigration, expectedState EncryptionMigrationState) (applied bool, err error)
 }
 
+// SecretRefCondition specifies the expected row identity and state for a
+// conditional SecretRef compare-and-set. All four fields must match the
+// current row: ID (a valid UUID, closing delete-and-recreate ABA where a new
+// row happens to reuse the same SecretRef and Version), Ref, Version, and
+// SecretType.
+type SecretRefCondition struct {
+	ID         string
+	Ref        string
+	Version    int
+	SecretType string
+}
+
 // SecretFilter defines criteria for filtering secrets.
 type SecretFilter struct {
 	Scope   string // Required: user, project, runtime_broker
@@ -2709,9 +3568,19 @@ type GroupStore interface {
 	// Returns ErrNotFound if the group doesn't exist.
 	GetGroupBySlug(ctx context.Context, slug string) (*Group, error)
 
+	// GetGroupBySCIMExternalID retrieves a group by its SCIM externalId.
+	// Returns ErrNotFound if no matching group exists or externalID is empty.
+	GetGroupBySCIMExternalID(ctx context.Context, externalID string) (*Group, error)
+
 	// UpdateGroup updates an existing group.
 	// Returns ErrNotFound if the group doesn't exist.
 	UpdateGroup(ctx context.Context, group *Group) error
+
+	// LockGroupRow acquires an exclusive row lock (SELECT ... FOR UPDATE on
+	// Postgres) on the group row until the surrounding transaction ends. On
+	// SQLite all writes are database-serialized, so it performs an existence
+	// check. Returns ErrNotFound if no group with id exists.
+	LockGroupRow(ctx context.Context, id string) error
 
 	// DeleteGroup removes a group by ID.
 	// Also removes all group memberships (both as parent and as member).
@@ -2755,9 +3624,19 @@ type GroupStore interface {
 	// transitive memberships through nested groups.
 	GetEffectiveGroups(ctx context.Context, userID string) ([]string, error)
 
+	// GetEffectiveGroupsForUsers returns, per user, all groups each user belongs
+	// to, including transitive memberships through nested groups (same active
+	// and expiry rules and transitive closure as GetEffectiveGroups).
+	GetEffectiveGroupsForUsers(ctx context.Context, userIDs []string) (map[string][]string, error)
+
 	// GetEffectiveGroupsForAgent returns all groups an agent belongs to,
 	// including the implicit project_agents group and transitive parent groups.
 	GetEffectiveGroupsForAgent(ctx context.Context, agentID string) ([]string, error)
+
+	// GetEffectiveGroupMemberUserIDs returns all distinct active (non-expired)
+	// user IDs who belong to groupID directly or transitively through nested
+	// child groups, sorted ascending.
+	GetEffectiveGroupMemberUserIDs(ctx context.Context, groupID string) ([]string, error)
 
 	// GetParentGroups returns all ancestor groups of the given group —
 	// i.e., groups that transitively contain this group as a child.
@@ -2815,6 +3694,17 @@ type GroupStore interface {
 	// GetGroupsByIDs retrieves groups by a list of IDs.
 	// Returns only groups that exist; missing IDs are silently skipped.
 	GetGroupsByIDs(ctx context.Context, ids []string) ([]Group, error)
+
+	// LockInvitedHubRoleGuard serializes group-mediated invited-user
+	// hub-role checks until the surrounding transaction ends, preventing
+	// READ COMMITTED write skew between granting a built-in system hub role
+	// to a group and adding an invited user or child group to a group
+	// (ptone/scion#8081). Must be called inside WithTx before taking other
+	// transaction locks (returns ErrInvalidInput outside WithTx). On
+	// PostgreSQL it acquires transaction-scoped LockInvitedHubRoleGuard; on
+	// SQLite, which serializes write transactions, it is a no-op once
+	// inside WithTx.
+	LockInvitedHubRoleGuard(ctx context.Context) error
 }
 
 // GroupFilter defines criteria for filtering groups.
@@ -2899,6 +3789,52 @@ type UserAccessTokenStore interface {
 	// Must be called inside a transaction (WithTx) before any token count
 	// or mutation. Returns ErrNotFound if the user does not exist.
 	LockUserForTokens(ctx context.Context, userID string) error
+}
+
+// =============================================================================
+// SCIM 2.0 Bearer Tokens
+// =============================================================================
+
+// SCIMTokenStore defines persistence operations for SCIM 2.0 provisioning bearer tokens.
+type SCIMTokenStore interface {
+	// CreateSCIMToken persists a new SCIM bearer token record.
+	// Returns ErrAlreadyExists on duplicate ID or key hash.
+	CreateSCIMToken(ctx context.Context, tok *SCIMToken) error
+
+	// GetSCIMToken retrieves a SCIM bearer token by ID.
+	// Returns ErrNotFound if no token matches id.
+	GetSCIMToken(ctx context.Context, id string) (*SCIMToken, error)
+
+	// GetSCIMTokenByHash retrieves a SCIM bearer token by its SHA-256 hex digest.
+	// Returns ErrNotFound if no token matches keyHash.
+	GetSCIMTokenByHash(ctx context.Context, keyHash string) (*SCIMToken, error)
+
+	// ListSCIMTokens lists SCIM bearer tokens ordered newest first
+	// (created DESC, id DESC) using keyset cursor pagination bounded by
+	// opts.Limit. When includeRevoked is false, revoked tokens are excluded.
+	ListSCIMTokens(ctx context.Context, includeRevoked bool, opts ListOptions) (*ListResult[SCIMToken], error)
+
+	// CountActiveSCIMTokens returns the number of currently active tokens
+	// (not revoked and either non-expiring or expiring strictly after now).
+	// If now is zero, the store falls back to its own clock; callers should
+	// pass their canonical UTC timestamp so token creation, expiry checks, and
+	// active-cap checks use a single clock source.
+	// When invoked inside WithTx on PostgreSQL, it acquires LockSCIMTokenIssuance
+	// so concurrent cap checks and creations serialize across replicas.
+	CountActiveSCIMTokens(ctx context.Context, now time.Time) (int, error)
+
+	// RevokeSCIMToken marks a token as revoked with actor and timestamp
+	// metadata. The update is conditional on the token not being revoked: a
+	// token that is already revoked is left unchanged and reports
+	// revoked=false. Returns ErrNotFound if no token matches id.
+	RevokeSCIMToken(ctx context.Context, id, revokedBy string, revokedAt time.Time) (revoked bool, err error)
+
+	// DeleteSCIMToken permanently removes a SCIM bearer token by ID.
+	// Returns ErrNotFound if no token matches id.
+	DeleteSCIMToken(ctx context.Context, id string) error
+
+	// TouchSCIMTokenLastUsed updates the last_used timestamp of a token.
+	TouchSCIMTokenLastUsed(ctx context.Context, id string, usedAt time.Time) error
 }
 
 // =============================================================================
@@ -3037,6 +3973,21 @@ type NotificationStore interface {
 	// else are kept. Returns ErrNotFound if the notification doesn't exist.
 	UpdateNotificationContent(ctx context.Context, id, message, resourceID string) error
 
+	// UpdateNotificationState replaces a notification's Message, ResourceID,
+	// and Acknowledged state in place. When acknowledged is false (resurfacing
+	// an aggregated notification), CreatedAt is refreshed to now so its
+	// relative time reflects the latest resurfacing; when acknowledged is true,
+	// CreatedAt is kept unchanged. Returns ErrNotFound if the notification
+	// doesn't exist.
+	UpdateNotificationState(ctx context.Context, id, message, resourceID string, acknowledged bool) error
+
+	// UpdateNotificationStateIfAcknowledged replaces a notification's Message
+	// and ResourceID in place only when its stored Acknowledged flag equals
+	// observedAcknowledged, leaving Acknowledged and CreatedAt unchanged.
+	// Returns ErrVersionConflict when the row exists with a different
+	// Acknowledged state, and ErrNotFound when the row does not exist.
+	UpdateNotificationStateIfAcknowledged(ctx context.Context, id, message, resourceID string, observedAcknowledged bool) error
+
 	// AcknowledgeAllNotifications marks all notifications for a subscriber as acknowledged.
 	// No error on zero rows affected.
 	AcknowledgeAllNotifications(ctx context.Context, subscriberType, subscriberID string) error
@@ -3051,6 +4002,11 @@ type NotificationStore interface {
 	// GetLastNotificationStatus returns the status of the most recent notification
 	// for a given subscription. Returns ("", nil) if no notifications exist.
 	GetLastNotificationStatus(ctx context.Context, subscriptionID string) (string, error)
+
+	// GetLastNotification returns the most recent notification for a given
+	// subscription, optionally filtered to a specific agent when agentID is
+	// non-empty, or (nil, nil) if no notifications exist.
+	GetLastNotification(ctx context.Context, subscriptionID, agentID string) (*Notification, error)
 
 	// ClaimNotificationForDispatch atomically transitions a notification from
 	// dispatched=false to dispatched=true, returning claimed=true if this caller
@@ -3111,6 +4067,14 @@ type NotificationStore interface {
 	// stays suspended or has no runtime broker does not stay pending
 	// forever. Returns how many rows it expired.
 	ExpireStaleAgentNotifications(ctx context.Context, cutoff time.Time) (int, error)
+
+	// ListParkedNotificationSubscribers returns the agents that have a
+	// parked notification (agent-targeted, dispatched=false) while they are
+	// suspended with a suspend_reason in reasons and have no active hold,
+	// at most 100, in no particular order, as read in one query. The hub's
+	// auto-wake (ptone/scion#7826) wakes them so the notifications can be
+	// delivered; the wake re-reads each agent before acting.
+	ListParkedNotificationSubscribers(ctx context.Context, reasons []string) ([]Agent, error)
 
 	// GetUndispatchedAgentNotifications returns agent-targeted notifications
 	// with dispatched=false.
@@ -3177,6 +4141,20 @@ type ScheduledEventStore interface {
 	// UpdateScheduledEventStatus updates the status and optional error for an event.
 	UpdateScheduledEventStatus(ctx context.Context, id string, status string, firedAt *time.Time, errMsg string) error
 
+	// CompleteFiringScheduledEvent atomically transitions an event in status
+	// "firing" to status (for example "fired", "expired", or "failed"), setting
+	// fired_at and errMsg, and when scheduleID is non-empty also records the
+	// run on that schedule (as RecordScheduleRun does, ignoring a deleted
+	// schedule) in the same transaction. Returns true when the event was still
+	// in status "firing" and updated, or false (with nil error) when the event
+	// did not exist or was no longer in status "firing".
+	CompleteFiringScheduledEvent(ctx context.Context, id string, status string, firedAt time.Time, errMsg string, scheduleID string, ranAt time.Time) (bool, error)
+
+	// ListFiringScheduledEvents returns up to limit events in status "firing"
+	// whose fired_at (or fire_at when fired_at is nil) is at or before cutoff,
+	// ordered oldest-first.
+	ListFiringScheduledEvents(ctx context.Context, cutoff time.Time, limit int) ([]ScheduledEvent, error)
+
 	// CancelScheduledEvent marks an event as cancelled.
 	// Returns ErrNotFound if the event doesn't exist or is not pending.
 	CancelScheduledEvent(ctx context.Context, id string) error
@@ -3192,10 +4170,121 @@ type ScheduledEventStore interface {
 	// ListScheduledEvents returns events matching the filter criteria.
 	ListScheduledEvents(ctx context.Context, filter ScheduledEventFilter, opts ListOptions) (*ListResult[ScheduledEvent], error)
 
-	// PurgeOldScheduledEvents removes non-pending events that completed
-	// before cutoff: fired_at before cutoff, or, for an event with no
-	// fired_at (a cancelled one), created before cutoff.
+	// PurgeOldScheduledEvents removes completed events (excluding pending and
+	// firing) before cutoff: fired_at before cutoff, or, for an event with no
+	// fired_at (a cancelled one), created before cutoff. The scheduled exec
+	// run of each removed event is removed in the same transaction, first.
 	PurgeOldScheduledEvents(ctx context.Context, cutoff time.Time) (int, error)
+}
+
+// ScheduledExecQuotaSnapshot holds the active exec items of a project read
+// inside a quota-locked transaction (ptone/scion#7883, ptone/scion#7884).
+type ScheduledExecQuotaSnapshot struct {
+	PendingEvents   []ScheduledEvent
+	ActiveSchedules []Schedule
+	// ActiveSchedulesAllKinds counts the project's active recurring
+	// schedules of every event type (excluding the schedule being updated),
+	// for the hub's per-project recurring schedule cap.
+	ActiveSchedulesAllKinds int
+}
+
+// ScheduledExecRunStore manages the run records of scheduled exec events
+// (ptone/scion#7883, ptone/scion#7884).
+type ScheduledExecRunStore interface {
+	// CreateScheduledExecRun inserts the run record of an admitted exec
+	// event, with Outcome starting (when empty) and FinishedAt nil unless
+	// set. Returns ErrAlreadyExists when the event already has a run,
+	// ErrScheduledExecEventClosed when the event is not in status fired or
+	// expired, or ErrScheduledExecOverlap when ScheduleID is set and another
+	// unfinished run of that schedule still holds an unexpired DB lease.
+	CreateScheduledExecRun(ctx context.Context, run *ScheduledExecRun) error
+
+	// GetScheduledExecRun returns the run of an event, or ErrNotFound.
+	GetScheduledExecRun(ctx context.Context, eventID string) (*ScheduledExecRun, error)
+
+	// ListScheduledExecRunsByEvent returns the runs of the given events that
+	// exist, keyed by event ID.
+	ListScheduledExecRunsByEvent(ctx context.Context, eventIDs []string) (map[string]ScheduledExecRun, error)
+
+	// ListScheduledExecRunsByFire returns the runs of the given trigger fires
+	// that exist, keyed by fire ID.
+	ListScheduledExecRunsByFire(ctx context.Context, fireIDs []string) (map[string]ScheduledExecRun, error)
+
+	// MarkScheduledExecRunRunning moves an unfinished run from starting to
+	// running. It reports whether the row changed; a finished run, or one
+	// already running, is left as is.
+	MarkScheduledExecRunRunning(ctx context.Context, eventID string) (bool, error)
+
+	// FinishScheduledExecRun records a run's final outcome with a
+	// compare-and-set on FinishedAt IS NULL: the first writer wins and
+	// later writers get false with no change. When it wins and
+	// fin.EventStatus is set, the event's status and error are written in the
+	// same transaction, while the event is still fired or expired; when the
+	// run belongs to a recurring schedule, the parent schedule's run counters
+	// and last-run fields are updated in the same transaction. When it wins
+	// and len(fin.Output) > 0, it inserts the captured output into
+	// exec_run_outputs in the same transaction.
+	FinishScheduledExecRun(ctx context.Context, fin ScheduledExecRunFinish) (bool, error)
+
+	// GetScheduledExecRunOutput returns the captured output bytes stored for
+	// runID in exec_run_outputs, or ErrNotFound when no output row exists.
+	// It performs no authorization; callers must enforce their own gate and
+	// are constrained by the TestExecOutputReaders allow-list.
+	GetScheduledExecRunOutput(ctx context.Context, runID string) ([]byte, error)
+
+	// ListExpiredScheduledExecRuns returns up to limit unfinished runs whose
+	// lease ended before now, oldest lease first.
+	ListExpiredScheduledExecRuns(ctx context.Context, now time.Time, limit int) ([]ScheduledExecRun, error)
+
+	// ClaimScheduledExecRunsForPoll returns up to limit unfinished runs
+	// whose lease has not ended, least recently polled first, skipping the
+	// runs of excludeEventIDs, and records now as their last poll in the same
+	// transaction, so successive bounded sweeps (on any replica) rotate
+	// through every unfinished run.
+	ClaimScheduledExecRunsForPoll(ctx context.Context, now time.Time, limit int, excludeEventIDs []string) ([]ScheduledExecRun, error)
+
+	// ListUnadmittedScheduledEvents returns up to limit events of eventType
+	// claimed (status fired or expired) before firedBefore that have no exec
+	// run: a hub stopped between the claim and the run insert
+	// (ptone/scion#7883 P2-R1).
+	ListUnadmittedScheduledEvents(ctx context.Context, eventType string, firedBefore time.Time, limit int) ([]ScheduledEvent, error)
+
+	// FailUnadmittedScheduledEvent records event id failed with errMsg only
+	// while it still is such an event (and, for a recurring event, records
+	// the failed run on its schedule in the same transaction). It reports
+	// whether the event changed.
+	FailUnadmittedScheduledEvent(ctx context.Context, id, eventType string, firedBefore time.Time, errMsg string) (bool, error)
+
+	// CompleteUnadmittedExecEvent atomically transitions an exec event in
+	// status "fired" (or "expired") that has NO scheduled_exec_runs row to
+	// status (ScheduledEventSkipped or ScheduledEventFailed) with errMsg, and
+	// when scheduleID is non-empty records the corresponding run status on
+	// that schedule in the same transaction (ignoring a deleted schedule).
+	// Returns true when the event was still unadmitted and updated, or false
+	// (with nil error) when the event was already admitted, already completed,
+	// or missing.
+	CompleteUnadmittedExecEvent(ctx context.Context, id string, status string, errMsg string, scheduleID string, ranAt time.Time) (bool, error)
+
+	// CreateScheduledEventChecked inserts event only after check accepts the
+	// active exec items (pending events + active recurring schedules) of the
+	// same project and event type (at most limit of each), read in the same
+	// transaction under a per-project lock that serializes concurrent authors
+	// across replicas. check's error is returned as is and nothing is inserted.
+	CreateScheduledEventChecked(ctx context.Context, event *ScheduledEvent, limit int, check func(snap ScheduledExecQuotaSnapshot) error) error
+
+	// CreateScheduleChecked inserts schedule only after check accepts the
+	// active exec items (pending events + active recurring schedules) of the
+	// same project and event type (at most limit of each), read in the same
+	// transaction under a per-project lock that serializes concurrent authors
+	// across replicas. check's error is returned as is and nothing is inserted.
+	CreateScheduleChecked(ctx context.Context, schedule *Schedule, limit int, check func(snap ScheduledExecQuotaSnapshot) error) error
+
+	// UpdateScheduleChecked updates schedule (as UpdateSchedule) only after
+	// check accepts the other active exec items (pending events + active
+	// recurring schedules excluding schedule.ID) of the same project and event
+	// type (at most limit of each), read in the same transaction under a
+	// per-project lock that serializes concurrent authors across replicas.
+	UpdateScheduleChecked(ctx context.Context, schedule *Schedule, fields ScheduleFieldMask, prevRevision int, prevRevisionKnown bool, attribution *InitiatorAttribution, limit int, check func(snap ScheduledExecQuotaSnapshot) error) error
 }
 
 // =============================================================================
@@ -3253,8 +4342,32 @@ type ScheduleStore interface {
 	UpdateScheduleStatus(ctx context.Context, id string, status string, reason string) error
 
 	// UpdateScheduleAfterRun updates a schedule after a run completes.
-	// Sets last_run_at, next_run_at, run counters, and error status.
-	UpdateScheduleAfterRun(ctx context.Context, id string, ranAt time.Time, nextRunAt time.Time, errMsg string) error
+	// Sets last_run_at, next_run_at, run counters, and run status. status is
+	// one of ScheduleRunSuccess, ScheduleRunSkipped, or ScheduleRunError (an
+	// empty status falls back to ScheduleRunError when errMsg != "", else
+	// ScheduleRunSuccess). Only ScheduleRunError increments error_count;
+	// ScheduleRunSkipped records last_run_status="skipped" and last_run_error
+	// without incrementing error_count.
+	UpdateScheduleAfterRun(ctx context.Context, id string, ranAt time.Time, nextRunAt time.Time, status string, errMsg string) error
+
+	// AdvanceScheduleNextRun sets only next_run_at, so a run that takes
+	// longer than an evaluator tick is not selected again as due while it
+	// runs. RecordScheduleRun records the run when it completes, without
+	// changing next_run_at.
+	// Returns ErrNotFound if the schedule doesn't exist.
+	AdvanceScheduleNextRun(ctx context.Context, id string, nextRunAt time.Time) error
+
+	// RecordScheduleRun records the outcome of a run whose next_run_at was
+	// already advanced (AdvanceScheduleNextRun): it never changes
+	// next_run_at. status is one of ScheduleRunSuccess, ScheduleRunSkipped,
+	// or ScheduleRunError (empty falls back to ScheduleRunError when
+	// errMsg != "", else ScheduleRunSuccess). run_count always counts the run;
+	// error_count increments only for ScheduleRunError. The last-run fields
+	// (last_run_at, status, error) are written only when ranAt is later than
+	// the stored last_run_at, so a run that finishes after a newer one does
+	// not overwrite the newer outcome.
+	// Returns ErrNotFound if the schedule doesn't exist.
+	RecordScheduleRun(ctx context.Context, id string, ranAt time.Time, status string, errMsg string) error
 
 	// DeleteSchedule removes a schedule by ID.
 	// Returns ErrNotFound if the schedule doesn't exist.
@@ -3341,6 +4454,7 @@ type GCPServiceAccountFilter struct {
 type GitHubInstallationStore interface {
 	// CreateGitHubInstallation creates a new GitHub App installation record.
 	// Uses installation_id as the natural key — creating an existing one is idempotent (no-op).
+	// Ignores installation.TriggerRouting; use SetGitHubInstallationTriggerRoute to manage trigger routing.
 	CreateGitHubInstallation(ctx context.Context, installation *GitHubInstallation) error
 
 	// GetGitHubInstallation retrieves a GitHub App installation by installation ID.
@@ -3348,6 +4462,8 @@ type GitHubInstallationStore interface {
 	GetGitHubInstallation(ctx context.Context, installationID int64) (*GitHubInstallation, error)
 
 	// UpdateGitHubInstallation updates an existing GitHub App installation.
+	// Never modifies trigger_routing; only SetGitHubInstallationTriggerRoute,
+	// DeleteGitHubInstallationTriggerRoute, and DeleteGitHubTriggerRoutesByProject do.
 	// Returns ErrNotFound if the installation doesn't exist.
 	UpdateGitHubInstallation(ctx context.Context, installation *GitHubInstallation) error
 
@@ -3362,6 +4478,22 @@ type GitHubInstallationStore interface {
 	// that covers the given repository (owner/repo format).
 	// Returns ErrNotFound if no matching active installation exists.
 	GetInstallationForRepository(ctx context.Context, repoFullName string) (*GitHubInstallation, error)
+
+	// SetGitHubInstallationTriggerRoute sets or replaces the primary-project
+	// trigger routing entry for repoFullName (stored under its lowercased key)
+	// on installationID. Returns ErrNotFound if the installation does not exist.
+	SetGitHubInstallationTriggerRoute(ctx context.Context, installationID int64, repoFullName string, route GitHubTriggerRoute) error
+
+	// DeleteGitHubInstallationTriggerRoute removes the primary-project trigger
+	// routing entry for repoFullName (case-insensitive) on installationID.
+	// Returns (true, nil) if an entry was removed, (false, nil) if none was
+	// present, or ErrNotFound if the installation does not exist.
+	DeleteGitHubInstallationTriggerRoute(ctx context.Context, installationID int64, repoFullName string) (bool, error)
+
+	// DeleteGitHubTriggerRoutesByProject removes every trigger_routing entry
+	// whose primary_project_id equals projectID across all installations,
+	// returning the number of removed entries.
+	DeleteGitHubTriggerRoutesByProject(ctx context.Context, projectID string) (int, error)
 }
 
 // GitHubInstallationFilter defines criteria for filtering GitHub App installations.
@@ -3393,15 +4525,10 @@ type MessageStore interface {
 	// Results are ordered by created_at DESC.
 	ListMessages(ctx context.Context, filter MessageFilter, opts ListOptions) (*ListResult[Message], error)
 
-	// LatestMessagesByThreadIDs returns, for each thread ID, the newest
-	// message with that thread_id matching opts, using the ListMessages
-	// order (created DESC, then id DESC). It answers the same question as
-	// ListMessages with a ThreadID filter and Limit 1, for many threads in
-	// one lookup. Threads with no matching message are absent from the map.
-	LatestMessagesByThreadIDs(ctx context.Context, threadIDs []string, opts LatestMessageOptions) (map[string]*Message, error)
-
-	// LatestMessagesByConversationIDs is LatestMessagesByThreadIDs keyed
-	// by conversation_id instead of thread_id. Malformed conversation IDs
+	// LatestMessagesByConversationIDs returns, for each conversation ID, the
+	// newest message with that conversation_id matching opts, using the
+	// ListMessages order (created DESC, then id DESC). Conversations with no
+	// matching message are absent from the map. Malformed conversation IDs
 	// are rejected with an error, as ListMessages rejects them.
 	LatestMessagesByConversationIDs(ctx context.Context, conversationIDs []string, opts LatestMessageOptions) (map[string]*Message, error)
 
@@ -3444,6 +4571,25 @@ type MessageStore interface {
 	// (e.g. an unconditional filter added to ListProjects) turns that
 	// test red.
 	CountUnreachableUnbackfilledMessages(ctx context.Context) (int, error)
+
+	// ConversationHeadSeq returns the current last_message_seq of a conversation.
+	// Returns ErrNotFound if the conversation does not exist.
+	ConversationHeadSeq(ctx context.Context, conversationID string) (int64, error)
+
+	// MessageConversationSeq returns the conversation_seq of a specific message
+	// within the given conversation. Returns ErrNotFound if the message does not
+	// exist in that conversation or has no assigned sequence.
+	MessageConversationSeq(ctx context.Context, conversationID, messageID string) (int64, error)
+
+	// ListConversationFeed returns messages in a conversation with
+	// conversation_seq strictly greater than q.AfterSeq, up to the current
+	// conversation head, filtered by q.Filter in SQL and ordered ascending by
+	// conversation_seq. Reaction-notice dispatch rows are excluded across all
+	// filters. Fan-out duplicates (fanout_copy=true) are excluded for others
+	// and all filters, while addressed retains them (since the group primary
+	// is addressed to the conversation rather than the mentioned agent) and
+	// sole-copy mentions (fanout_copy=false) remain visible across all filters.
+	ListConversationFeed(ctx context.Context, q ConversationFeedQuery) (ConversationFeedPage, error)
 }
 
 // =============================================================================
@@ -3461,11 +4607,49 @@ type MaintenanceStore interface {
 	// UpdateMaintenanceOperation updates an operation's status and result fields.
 	UpdateMaintenanceOperation(ctx context.Context, op *MaintenanceOperation) error
 
+	// ClaimMaintenanceOperationRunning atomically transitions a maintenance
+	// operation to "running", recording startedBy, claimed_by_instance
+	// (instanceID) and startedAt, only if its current status is not "running"
+	// (and, when allowCompleted is false, not "completed"). Returns
+	// ErrVersionConflict if the operation exists in a status that precludes
+	// starting, or ErrNotFound if key does not exist.
+	ClaimMaintenanceOperationRunning(ctx context.Context, key, startedBy, instanceID string, startedAt time.Time, allowCompleted bool) error
+
+	// FinishMaintenanceOperation conditionally records the terminal outcome of
+	// a running maintenance operation only if it is still "running" and owned
+	// by ownerInstanceID, clearing claimed_by_instance. Returns
+	// ErrVersionConflict if the claim was reclaimed or already finished, or
+	// ErrNotFound if key does not exist.
+	FinishMaintenanceOperation(ctx context.Context, op *MaintenanceOperation, ownerInstanceID string) error
+
 	// CreateMaintenanceRun inserts a new run record.
 	CreateMaintenanceRun(ctx context.Context, run *MaintenanceOperationRun) error
 
 	// UpdateMaintenanceRun updates a run's status, result, and log.
 	UpdateMaintenanceRun(ctx context.Context, run *MaintenanceOperationRun) error
+
+	// UpdateRunningMaintenanceRun conditionally updates an in-progress run's
+	// result and log only if it is still "running" and owned by
+	// ownerInstanceID, without modifying status, completed_at, or
+	// claimed_by_instance. Returns ErrVersionConflict if the claim was
+	// reclaimed or the run is no longer running, or ErrNotFound if the run
+	// does not exist.
+	UpdateRunningMaintenanceRun(ctx context.Context, run *MaintenanceOperationRun, ownerInstanceID string) error
+
+	// MarkMaintenanceRunRestarting conditionally transitions a maintenance run
+	// from "running" to "restarting" only if it is still "running" and owned by
+	// ownerInstanceID, updating result and log while keeping
+	// claimed_by_instance. Returns ErrVersionConflict if the claim was
+	// reclaimed or the run is no longer running, or ErrNotFound if the run
+	// does not exist.
+	MarkMaintenanceRunRestarting(ctx context.Context, run *MaintenanceOperationRun, ownerInstanceID string) error
+
+	// FinishMaintenanceRun conditionally records the terminal outcome of an
+	// in-flight ("running" or "restarting") maintenance run only if it is still
+	// owned by ownerInstanceID, clearing claimed_by_instance. Returns
+	// ErrVersionConflict if the claim was reclaimed or already finished, or
+	// ErrNotFound if the run does not exist.
+	FinishMaintenanceRun(ctx context.Context, run *MaintenanceOperationRun, ownerInstanceID string) error
 
 	// GetMaintenanceRun returns a single run by ID.
 	GetMaintenanceRun(ctx context.Context, id string) (*MaintenanceOperationRun, error)
@@ -3473,13 +4657,19 @@ type MaintenanceStore interface {
 	// ListMaintenanceRuns returns runs for a given operation key, ordered by started_at DESC.
 	ListMaintenanceRuns(ctx context.Context, operationKey string, limit int) ([]MaintenanceOperationRun, error)
 
-	// AbortRunningMaintenanceOps transitions any "running" operation runs to
-	// "failed" and resets "running" migrations to "pending". Called at server
-	// startup to clean up operations that were interrupted by a restart. A
-	// run's JSON-object Result keeps its keys and gains "error" and
-	// "aborted": true; any other Result is replaced by the abort error. A
-	// Result written while the abort runs is not overwritten.
-	AbortRunningMaintenanceOps(ctx context.Context) (runs int64, migrations int64, err error)
+	// AbortRunningMaintenanceOps transitions stalled "running" operation runs
+	// to "failed" and resets stalled "running" migrations to "pending",
+	// skipping rows whose claiming hub instance is still live according to
+	// hub_instances (stopped_at IS NULL and now - last_seen <= staleAfter on
+	// the store clock, or owner == selfID). Rows with an empty owner (claimed
+	// by an older binary) are treated as live only while some live hub
+	// instance other than selfID lacks api.HubInstanceFeatureMaintenanceClaimOwnerV1
+	// (including rows with missing or unparseable stats). Each update is
+	// conditional on the claimed_by_instance value read and clears it. A run's
+	// JSON-object Result keeps its keys and gains "error" and "aborted": true;
+	// any other Result is replaced by the abort error. A Result written while
+	// the abort runs is not overwritten.
+	AbortRunningMaintenanceOps(ctx context.Context, selfID string, staleAfter time.Duration) (MaintenanceAbortResult, error)
 }
 
 // =============================================================================
@@ -3572,6 +4762,10 @@ type SkillStore interface {
 	GetSkillBySlug(ctx context.Context, slug, scope, scopeID string) (*Skill, error)
 	UpdateSkill(ctx context.Context, skill *Skill) error
 	DeleteSkill(ctx context.Context, id string) error
+	// PurgeSkill hard-deletes a skill row and all of its versions regardless of
+	// version status. Used by import rollback so a failed import leaves no
+	// archived skill or published version residue.
+	PurgeSkill(ctx context.Context, id string) error
 	ListSkills(ctx context.Context, filter SkillFilter, opts ListOptions) (*ListResult[Skill], error)
 
 	CreateSkillVersion(ctx context.Context, version *SkillVersion) error
@@ -3617,7 +4811,7 @@ type SkillFilter struct {
 // SkillAccessScope narrows a skill query to the rows a specific caller may
 // read, mirroring the ptone/scion#1901 and ptone/scion#1903 rulings —
 // creation scope is the only read boundary; visibility does not widen it:
-//   - IncludeHubScope: hub-scoped (global/core) skills are visible to any
+//   - IncludeHubScope: hub-scoped (global) skills are visible to any
 //     authenticated caller.
 //   - CallerID: a user-scoped skill is visible only when its ScopeID equals
 //     CallerID (the owning user; for an agent caller, its creator).
@@ -3858,6 +5052,41 @@ type AgentSessionMetricsStore interface {
 	// CountDistinctAgentsByProject returns the number of distinct agents with
 	// session metrics in a project.
 	CountDistinctAgentsByProject(ctx context.Context, projectID string) (int, error)
+
+	// CountSessionMetrics computes exact distinct session counts
+	// (COUNT(DISTINCT (agent_id, session_id))) over [Since, Until], optionally
+	// returning distinct (agent_id, session_id, started_at) rows for
+	// timezone-aware per-day deduplication.
+	CountSessionMetrics(ctx context.Context, q SessionMetricsCountQuery) (*SessionMetricsCountResult, error)
+}
+
+// SessionMetricsCountQuery scopes distinct session counts over agent_session_metrics.
+type SessionMetricsCountQuery struct {
+	Since         time.Time
+	Until         time.Time
+	ProjectID     string
+	IncludeEvents bool
+	// Limit bounds the number of session start rows returned when IncludeEvents
+	// is true (0 uses the store default). TotalSessions is always exact.
+	Limit int
+}
+
+// SessionStartRef identifies one session segment start timestamp for
+// timezone-aware daily session deduplication.
+type SessionStartRef struct {
+	AgentID   string
+	SessionID string
+	StartedAt time.Time
+}
+
+// SessionMetricsCountResult holds exact distinct session counts over a window.
+// TotalSessions is COUNT(DISTINCT (agent_id, session_id)) over [Since, Until]
+// and is never derived by summing per-bucket counts.
+type SessionMetricsCountResult struct {
+	TotalSessions int64
+	Sessions      []SessionStartRef
+	// Truncated is true when session start rows exceeded Limit (newest retained).
+	Truncated bool
 }
 
 // =============================================================================
@@ -3874,8 +5103,13 @@ type ConversationStore interface {
 	// Returns ErrNotFound if the conversation doesn't exist.
 	GetConversation(ctx context.Context, id string) (*Conversation, error)
 
-	// UpdateConversation updates an existing conversation.
+	// UpdateConversation updates an existing conversation's mutable metadata.
 	// Returns ErrNotFound if the conversation doesn't exist.
+	//
+	// Lifecycle timestamps (ArchivedAt and DeletedAt) are ignored by
+	// UpdateConversation: they are owned solely by dedicated lifecycle methods
+	// (such as DeleteConversation) so a caller with a stale Conversation
+	// snapshot cannot clear or resurrect a concurrent archive or delete.
 	//
 	// A conversation keeps the project it was created with. The row is
 	// written only when the requested ProjectID equals the stored one; a nil
@@ -3888,6 +5122,14 @@ type ConversationStore interface {
 	// DeleteConversation soft-deletes a conversation by setting DeletedAt.
 	// Returns ErrNotFound if the conversation doesn't exist.
 	DeleteConversation(ctx context.Context, id string) error
+
+	// SetConversationArchived sets (when at != nil) or clears (when at == nil)
+	// conversations.archived_at on a live (deleted_at IS NULL) conversation.
+	// Archiving an already-archived conversation is idempotent and preserves
+	// its existing ArchivedAt timestamp. If pred.InactiveBefore is non-nil,
+	// the row must also have last_activity_at < *pred.InactiveBefore.
+	// Returns ErrNotFound if no live conversation matches the predicates.
+	SetConversationArchived(ctx context.Context, id string, at *time.Time, pred ArchivePredicate) (*Conversation, error)
 
 	// ListConversations returns conversations matching the filter.
 	ListConversations(ctx context.Context, filter ConversationFilter, opts ListOptions) (*ListResult[Conversation], error)
@@ -3930,6 +5172,12 @@ type ConversationStore interface {
 
 	// GetConversationsForPrincipal returns conversations a principal participates in (active, left_at IS NULL).
 	GetConversationsForPrincipal(ctx context.Context, principalKind, principalID string) ([]Conversation, error)
+
+	// GetConversationsForPrincipalFiltered returns conversations a principal
+	// actively participates in (left_at IS NULL, conversation deleted_at IS NULL),
+	// honouring filter.Archived ("exclude" default | "include" | "only") and any
+	// other non-empty filter fields.
+	GetConversationsForPrincipalFiltered(ctx context.Context, principalKind, principalID string, filter ConversationFilter) ([]Conversation, error)
 
 	// AddAddressee adds an addressee record to a message.
 	// Returns ErrAlreadyExists if the addressee already exists.
@@ -4254,6 +5502,11 @@ type DelegationEdgeStore interface {
 	// time. Returns the number of edges deactivated.
 	DeactivateDelegationEdgesForDelegate(ctx context.Context, delegateType, delegateID string, d Deactivation) (int, error)
 
+	// DeactivateDelegationEdge deactivates the delegate's edge edgeID when
+	// it is active and records d. Returns 0 when the edge does not exist,
+	// belongs to another delegate, or is already inactive.
+	DeactivateDelegationEdge(ctx context.Context, delegateType, delegateID, edgeID string, d Deactivation) (int, error)
+
 	// DeactivateDelegationEdgesForDelegator deactivates every active edge
 	// whose delegator is (delegatorType, delegatorID) and records d on each,
 	// with the same rules as DeactivateDelegationEdgesForDelegate.
@@ -4266,6 +5519,12 @@ type DelegationEdgeStore interface {
 	// edge in the same scope returns ErrAlreadyExists. Returns the number of
 	// edges reactivated.
 	ReactivateDelegationEdgesForDelegate(ctx context.Context, delegateType, delegateID string, cause EdgeDeactivationCause, opID string) (int, error)
+
+	// RemarkDeactivatedDelegationEdgesForDelegate replaces the deactivation
+	// record of the delegate's inactive edges deactivated with cause under
+	// opID (only the edge with ID edgeID when edgeID is set) by to. Active
+	// edges are never selected. Returns the number of edges updated.
+	RemarkDeactivatedDelegationEdgesForDelegate(ctx context.Context, delegateType, delegateID, edgeID string, cause EdgeDeactivationCause, opID string, to Deactivation) (int, error)
 
 	// GetDeactivatedDelegationEdgesForDelegate returns exactly the inactive
 	// edges of the delegate whose recorded deactivation cause equals cause
@@ -4680,6 +5939,12 @@ type QuotaStore interface {
 	// Returns ErrNotFound if the binding doesn't exist.
 	UpdateEntitlementBinding(ctx context.Context, binding *EntitlementBinding) (*EntitlementBinding, error)
 
+	// UpdateEntitlementBindingIfMatch atomically updates an existing entitlement
+	// binding only if its stored updated_at (at microsecond precision) matches
+	// expectedUpdatedAt. Returns ErrRevisionConflict on mismatch or ErrNotFound
+	// if the binding does not exist.
+	UpdateEntitlementBindingIfMatch(ctx context.Context, binding *EntitlementBinding, expectedUpdatedAt time.Time) (*EntitlementBinding, error)
+
 	// DeleteEntitlementBinding deletes an entitlement binding by ID.
 	// Returns ErrNotFound if the binding doesn't exist.
 	DeleteEntitlementBinding(ctx context.Context, id string) error
@@ -4710,8 +5975,10 @@ type QuotaStore interface {
 	// locks the agent row (SELECT ... FOR UPDATE on Postgres; writers are
 	// serialized on SQLite), evaluates cond on it and releases in the same
 	// transaction. released is false when cond does not hold or no active
-	// row matches. A missing agent row returns ErrNotFound. Must not be
-	// called from inside WithTx.
+	// row matches. A missing agent row returns ErrNotFound unless
+	// cond.OnlyIfAgentAbsent is set (in which case a missing row satisfies
+	// the condition and any existing row returns released=false, err=nil).
+	// Must not be called from inside WithTx.
 	ReleaseReservationIfAgent(ctx context.Context, limitDefinitionID, agentID string, cond AgentReleaseCond) (released bool, err error)
 
 	// ReleaseReservationIfScopeBrokerAbsent releases the active reservation
@@ -4769,7 +6036,7 @@ type QuotaStore interface {
 	//  5. No row and !CreateIfAbsent: TransferAbsent.
 	//  6. Cap > 0: counts active rows with the predicate Reserve uses
 	//     (CountActiveReservations: subject = scope = (broker, ToBrokerID));
-	//     count >= Cap returns ErrQuotaExceeded.
+	//     count >= Cap returns ErrQuotaExceeded with TargetCount set to count.
 	//  7. Releases the held row, if any (released_at = now WHERE id AND
 	//     released_at IS NULL); affected rows != 1 rolls back with
 	//     ErrTransferRaced. Never falls through to the insert.
@@ -4878,6 +6145,9 @@ type BrokerReservationTransferResult struct {
 	// ReservationID is the active row on ToBrokerID afterwards (empty when
 	// no row is on it).
 	ReservationID string
+	// TargetCount is the active broker-scoped reservation count observed on
+	// ToBrokerID when Cap > 0 refuses the transfer with ErrQuotaExceeded.
+	TargetCount int64
 }
 
 // =============================================================================
@@ -4901,9 +6171,12 @@ type AccessConstraintStore interface {
 	// ErrRevisionConflict if the stored revision differs (optimistic concurrency).
 	UpdateAccessConstraint(ctx context.Context, c *AccessConstraint, expectedRevision int64) (*AccessConstraint, error)
 
-	// DeleteAccessConstraint deletes an access constraint by ID.
+	// DeleteAccessConstraint deletes an access constraint by ID, returning the
+	// deleted constraint state as locked inside the transaction.
 	// Returns ErrNotFound if the constraint doesn't exist.
-	DeleteAccessConstraint(ctx context.Context, id string) error
+	// If expectedRevision > 0, returns ErrRevisionConflict if the stored
+	// revision differs (optimistic concurrency), leaving the constraint intact.
+	DeleteAccessConstraint(ctx context.Context, id string, expectedRevision int64) (*AccessConstraint, error)
 
 	// ListAccessConstraints returns all access constraints with pagination.
 	// limit of 0 defaults to 100. Maximum allowed limit is 1000.
@@ -5009,4 +6282,78 @@ type UserTerminalWorkspaceStore interface {
 	// (last-writer-wins: there is no expected-revision / compare-and-swap
 	// parameter). Returns the stored row.
 	PutUserTerminalWorkspace(ctx context.Context, userID string, agentIDs []string, frontmostAgentID string) (*UserTerminalWorkspace, error)
+}
+
+// UserExecContainer is a user's registered default execution container
+// (ptone/scion#8817). There is at most one row per user.
+type UserExecContainer struct {
+	UserID    string    `json:"userId"`
+	AgentID   string    `json:"agentId"`
+	CreatedAt time.Time `json:"createdAt"`
+	UpdatedAt time.Time `json:"updatedAt"`
+}
+
+// UserExecContainerStore provides durable, per-user persistence for a user's
+// default execution container registration. Writers are restricted to the
+// session-only user API (PUT/DELETE /api/v1/users/me/exec-container) and user
+// cascade delete.
+type UserExecContainerStore interface {
+	// GetUserExecContainer returns the registered execution container for
+	// userID, or ErrNotFound when none is registered.
+	GetUserExecContainer(ctx context.Context, userID string) (*UserExecContainer, error)
+
+	// PutUserExecContainer atomically upserts the registered execution
+	// container for userID (last-writer-wins) and returns the stored row.
+	PutUserExecContainer(ctx context.Context, userID, agentID string) (*UserExecContainer, error)
+
+	// DeleteUserExecContainer removes any registered execution container for
+	// userID. It is idempotent and returns nil when no row exists.
+	DeleteUserExecContainer(ctx context.Context, userID string) error
+}
+
+// AppSnapshotStore persists immutable Scion Application snapshot metadata.
+type AppSnapshotStore interface {
+	// EnsureAppSnapshot inserts snap if no row exists for snap.Digest; if a row
+	// already exists for snap.Digest it returns the existing row unchanged.
+	EnsureAppSnapshot(ctx context.Context, snap *AppSnapshot) (*AppSnapshot, error)
+
+	// GetAppSnapshot retrieves an application snapshot by its canonical digest.
+	// Returns ErrNotFound if absent.
+	GetAppSnapshot(ctx context.Context, digest string) (*AppSnapshot, error)
+
+	// ListAppSnapshots returns all recorded application snapshot metadata rows.
+	ListAppSnapshots(ctx context.Context) ([]*AppSnapshot, error)
+
+	// DeleteAppSnapshot removes a snapshot metadata row by digest.
+	DeleteAppSnapshot(ctx context.Context, digest string) error
+}
+
+// ProjectAppBindingStore persists per-project Scion Application bindings.
+type ProjectAppBindingStore interface {
+	// CreateProjectAppBinding inserts a new binding for binding.ProjectID.
+	// Returns ErrAlreadyExists if the project already has a binding.
+	CreateProjectAppBinding(ctx context.Context, binding *ProjectAppBinding) (*ProjectAppBinding, error)
+
+	// GetProjectAppBinding retrieves the binding for projectID, or ErrNotFound.
+	GetProjectAppBinding(ctx context.Context, projectID string) (*ProjectAppBinding, error)
+
+	// ListProjectAppBindings returns all project application bindings.
+	ListProjectAppBindings(ctx context.Context) ([]*ProjectAppBinding, error)
+
+	// UpdateProjectAppBindingCAS updates the binding for binding.ProjectID if
+	// and only if its stored revision equals expectedRevision, incrementing
+	// revision by 1. Returns ErrNotFound if no binding exists, or
+	// ErrRevisionConflict if expectedRevision does not match.
+	UpdateProjectAppBindingCAS(ctx context.Context, binding *ProjectAppBinding, expectedRevision int64) (*ProjectAppBinding, error)
+
+	// DetachProjectApp atomically clears managed_by and app_slug on all
+	// app-managed rows for projectID (templates, harness configs, skills,
+	// skill injections, pre-start hooks, env vars) and deletes the project's
+	// app binding row if its stored revision equals expectedRevision (when
+	// expectedRevision > 0). Returns ErrNotFound if no binding exists, or
+	// ErrRevisionConflict if expectedRevision does not match.
+	DetachProjectApp(ctx context.Context, projectID string, expectedRevision int64) error
+
+	// DeleteProjectAppBinding deletes the binding for projectID (idempotent on ErrNotFound).
+	DeleteProjectAppBinding(ctx context.Context, projectID string) error
 }

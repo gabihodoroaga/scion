@@ -28,7 +28,9 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -185,6 +187,7 @@ func TestAgentConfigPatch_PhaseGate(t *testing.T) {
 		t.Run(string(phase), func(t *testing.T) {
 			disp := &inlineCaptureDispatcher{reincarnateTestDispatcher: newReincarnateTestDispatcher()}
 			srv, s, project, broker := setupReincarnateTestServer(t, disp)
+			setServerExperimentDefault(t, srv, experiments.AgentEditHeld, false)
 			agent := newEditTestAgent(t, s, project, broker, phase)
 
 			_, code, body := patchAgentBody(t, srv, agent.ID, map[string]interface{}{
@@ -235,6 +238,7 @@ func TestAgentConfigPatch_StaleStateVersionConflicts(t *testing.T) {
 func TestAgentConfigPatch_ReincarnateOnlyWarnings(t *testing.T) {
 	disp := &inlineCaptureDispatcher{reincarnateTestDispatcher: newReincarnateTestDispatcher()}
 	srv, s, project, broker := setupReincarnateTestServer(t, disp)
+	setServerExperimentDefault(t, srv, experiments.AgentEditHeld, false)
 	agent := newEditTestAgent(t, s, project, broker, state.PhaseStopped)
 
 	resp, code, body := patchAgentBody(t, srv, agent.ID, map[string]interface{}{
@@ -261,6 +265,7 @@ func TestAgentConfigPatch_ReincarnateOnlyWarnings(t *testing.T) {
 func TestAgentConfigPatch_CreatedAgentDispositionByEffect(t *testing.T) {
 	disp := &inlineCaptureDispatcher{reincarnateTestDispatcher: newReincarnateTestDispatcher()}
 	srv, s, project, broker := setupReincarnateTestServer(t, disp)
+	setServerExperimentDefault(t, srv, experiments.AgentEditHeld, false)
 	agent := newEditTestAgent(t, s, project, broker, state.PhaseCreated)
 
 	resp, code, body := patchAgentBody(t, srv, agent.ID, map[string]interface{}{
@@ -367,6 +372,7 @@ func TestGetAgent_Editability(t *testing.T) {
 	})
 
 	t.Run("running agent locks config edits", func(t *testing.T) {
+		setServerExperimentDefault(t, srv, experiments.AgentEditHeld, false)
 		agent := newEditTestAgent(t, s, project, broker, state.PhaseRunning)
 		ed := getAgentEditability(t, srv, nil, agent.ID)
 		assert.Equal(t, EditLocked, ed.Fields["config.model"].Disposition)
@@ -425,6 +431,7 @@ func TestAgentConfigPatch_FixedKeysRefused(t *testing.T) {
 		t.Run(string(phase), func(t *testing.T) {
 			disp := &inlineCaptureDispatcher{reincarnateTestDispatcher: newReincarnateTestDispatcher()}
 			srv, s, project, broker := setupReincarnateTestServer(t, disp)
+			setServerExperimentDefault(t, srv, experiments.AgentEditHeld, false)
 			agent := newEditTestAgent(t, s, project, broker, phase)
 
 			_, code, body := patchAgentBody(t, srv, agent.ID, map[string]interface{}{
@@ -535,11 +542,11 @@ func TestAgentConfigPatch_RemovedEnvKeysWarning(t *testing.T) {
 	})
 
 	resp, code, body := patchAgentBody(t, srv, agent.ID, map[string]interface{}{
-		"config": map[string]interface{}{"env": map[string]string{"KEEP": "1", "NEW": "4"}},
+		"config": map[string]interface{}{"env": map[string]interface{}{"KEEP": "1", "DROP_A": nil, "DROP_B": nil, "NEW": "4"}},
 	})
 	require.Equal(t, http.StatusOK, code, body)
 	require.Len(t, resp.Warnings, 1, "%v", resp.Warnings)
-	assert.Contains(t, resp.Warnings[0], "config.env: removed DROP_A, DROP_B now; the agent keeps those variables until the next reincarnation")
+	assert.Contains(t, resp.Warnings[0], "config.env: removed DROP_A, DROP_B now; those variables will be removed at the next start")
 	// The removal reaches the agent only at the next reincarnation, so the
 	// env edit is held for it, even though it also adds a key.
 	assert.Empty(t, resp.Disposition.Applied)
@@ -570,7 +577,7 @@ func TestAgentEditAccess_RoleNeedsCeiling(t *testing.T) {
 	agent := newReincarnateTestAgent(t, s, project, broker, func(a *store.Agent) {
 		a.Phase = string(state.PhaseStopped)
 	})
-	srv.authzService.mintDevAuthOverride = false
+	srv.setTestMintDevAuthOverride(false)
 	caps := &Capabilities{Actions: []string{string(ActionRead), string(ActionUpdate), string(ActionLifecycle)}}
 
 	for _, tc := range []struct {
@@ -637,7 +644,9 @@ func TestAgentEditGoldens(t *testing.T) {
 		{name: "unlimited", unlimitedBroker: true, applied: []string{"config.max_duration", "config.max_turns"}, notWarned: []string{"config.max_duration", "config.max_turns"}, check: func(t *testing.T, inline *api.ScionConfig) {
 			assert.Equal(t, api.IntPtr(0), inline.MaxTurns)
 			assert.Equal(t, "0", inline.MaxDuration)
-			assert.Zero(t, inline.ParseMaxDuration(), `"0" is no duration limit`)
+			dur, err := inline.ParseMaxDuration()
+			require.NoError(t, err)
+			assert.Zero(t, dur, `"0" is no duration limit`)
 		}},
 		{name: "typed", applied: []string{"config.max_duration", "config.max_turns", "config.model"}, check: func(t *testing.T, inline *api.ScionConfig) {
 			assert.Equal(t, "claude-sonnet", inline.Model)
@@ -659,9 +668,8 @@ func TestAgentEditGoldens(t *testing.T) {
 			assert.Equal(t, "Asia/Tokyo", after.AppliedConfig.ExplicitTimezone)
 		}},
 		{name: "env", applied: []string{"config.env"}, check: func(t *testing.T, inline *api.ScionConfig) {
-			assert.Equal(t, map[string]string{"FOO": "bar", "NEW": "1"}, inline.Env)
+			testutil.AssertEnvMapEqual(t, map[string]string{"NEW": "1"}, inline.Env)
 		}, agentCheck: func(t *testing.T, after *store.Agent) {
-			assert.Equal(t, "bar", after.AppliedConfig.Env["FOO"])
 			assert.Equal(t, "1", after.AppliedConfig.Env["NEW"])
 		}},
 		{name: "task", applied: []string{"config.task"}, check: func(t *testing.T, inline *api.ScionConfig) {
@@ -762,6 +770,7 @@ func TestAgentPatch_RefusalPrecedence(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			disp := &inlineCaptureDispatcher{reincarnateTestDispatcher: newReincarnateTestDispatcher()}
 			srv, s, project, broker := setupReincarnateTestServer(t, disp)
+			setServerExperimentDefault(t, srv, experiments.AgentEditHeld, false)
 			agent := newReincarnateTestAgent(t, s, project, broker, func(a *store.Agent) {
 				a.Phase = string(tc.phase)
 				if tc.deleted {
@@ -837,6 +846,7 @@ func TestAgentConfigPatch_NoWarningsForUnchangedValues(t *testing.T) {
 
 	disp := &inlineCaptureDispatcher{reincarnateTestDispatcher: newReincarnateTestDispatcher()}
 	srv, s, project, broker := setupReincarnateTestServer(t, disp)
+	setServerExperimentDefault(t, srv, experiments.AgentEditHeld, false)
 	agent := newReincarnateTestAgent(t, s, project, broker, func(a *store.Agent) {
 		a.Phase = string(state.PhaseCreated)
 		a.AppliedConfig.InlineConfig = &api.ScionConfig{Harness: "claude", Model: "golden-model"}
@@ -869,6 +879,9 @@ func TestAgentConfigPatch_NoWarningsForUnchangedValues(t *testing.T) {
 func TestAgentConfigPatch_RemovedEntriesWarnings(t *testing.T) {
 	disp := &inlineCaptureDispatcher{reincarnateTestDispatcher: newReincarnateTestDispatcher()}
 	srv, s, project, broker := setupReincarnateTestServer(t, disp)
+	// Host volumes in agent config are refused on a hosted hub
+	// (hostedguard); the warning behaviour is the workstation one.
+	srv.workstation = true
 	agent := newReincarnateTestAgent(t, s, project, broker, func(a *store.Agent) {
 		a.Phase = string(state.PhaseStopped)
 		a.AppliedConfig.InlineConfig = &api.ScionConfig{
@@ -907,4 +920,117 @@ func TestAgentConfigPatch_RemovedEntriesWarnings(t *testing.T) {
 	assert.Empty(t, resp.Warnings, "%v", resp.Warnings)
 	assert.Equal(t, []string{"config.mcp_servers", "config.volumes"}, resp.Disposition.Applied)
 	assert.Empty(t, resp.Disposition.HeldForReincarnate)
+}
+
+// TestAgentConfigPatch_TaskSetReplaceClearAbsent verifies ptone/scion#5647:
+// PATCH /api/v1/agents/{id} supports setting, replacing, preserving (when
+// absent), and clearing (with explicit null or empty string) AppliedConfig.Task,
+// including when the task was set at agent creation (only in AppliedConfig.Task,
+// not InlineConfig.Task).
+func TestAgentConfigPatch_TaskSetReplaceClearAbsent(t *testing.T) {
+	disp := &inlineCaptureDispatcher{reincarnateTestDispatcher: newReincarnateTestDispatcher()}
+	srv, s, project, broker := setupReincarnateTestServer(t, disp)
+	agent := newEditTestAgent(t, s, project, broker, state.PhaseStopped)
+
+	// 1. Set task from empty.
+	resp, code, body := patchAgentBody(t, srv, agent.ID, map[string]interface{}{
+		"config": map[string]interface{}{"task": "first task"},
+	})
+	require.Equal(t, http.StatusOK, code, body)
+	assert.Equal(t, []string{"config.task"}, resp.Disposition.Applied)
+	assert.Empty(t, resp.Disposition.HeldForReincarnate)
+	assert.Empty(t, resp.Warnings)
+	after, err := s.GetAgent(context.Background(), agent.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "first task", after.AppliedConfig.Task)
+	assert.Equal(t, "first task", after.AppliedConfig.InlineConfig.Task)
+
+	// 2. Replace task with a new value.
+	resp, code, body = patchAgentBody(t, srv, agent.ID, map[string]interface{}{
+		"config": map[string]interface{}{"task": "second task"},
+	})
+	require.Equal(t, http.StatusOK, code, body)
+	assert.Equal(t, []string{"config.task"}, resp.Disposition.Applied)
+	assert.Empty(t, resp.Disposition.HeldForReincarnate)
+	assert.Empty(t, resp.Warnings)
+	after, err = s.GetAgent(context.Background(), agent.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "second task", after.AppliedConfig.Task)
+	assert.Equal(t, "second task", after.AppliedConfig.InlineConfig.Task)
+
+	// 3. Absent task key leaves stored task unchanged.
+	resp, code, body = patchAgentBody(t, srv, agent.ID, map[string]interface{}{
+		"config": map[string]interface{}{"model": "new-model"},
+	})
+	require.Equal(t, http.StatusOK, code, body)
+	assert.Equal(t, []string{"config.model"}, resp.Disposition.Applied)
+	assert.Empty(t, resp.Disposition.HeldForReincarnate)
+	after, err = s.GetAgent(context.Background(), agent.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "second task", after.AppliedConfig.Task)
+	assert.Equal(t, "second task", after.AppliedConfig.InlineConfig.Task)
+
+	// 4. Clear task with explicit null.
+	resp, code, body = patchAgentBody(t, srv, agent.ID, map[string]interface{}{
+		"config": map[string]interface{}{"task": nil},
+	})
+	require.Equal(t, http.StatusOK, code, body)
+	assert.Empty(t, resp.Disposition.Applied)
+	assert.Equal(t, []string{"config.task"}, resp.Disposition.HeldForReincarnate)
+	require.Len(t, resp.Warnings, 1, "%v", resp.Warnings)
+	assert.Contains(t, resp.Warnings[0], "config.task: cleared now")
+	after, err = s.GetAgent(context.Background(), agent.ID)
+	require.NoError(t, err)
+	assert.Empty(t, after.AppliedConfig.Task)
+	assert.Empty(t, after.AppliedConfig.InlineConfig.Task)
+
+	// 5. Clearing an already-empty task is a no-op with empty disposition.
+	resp, code, body = patchAgentBody(t, srv, agent.ID, map[string]interface{}{
+		"config": map[string]interface{}{"task": nil},
+	})
+	require.Equal(t, http.StatusOK, code, body)
+	assert.Empty(t, resp.Disposition.Applied)
+	assert.Empty(t, resp.Disposition.HeldForReincarnate)
+	assert.Empty(t, resp.Warnings)
+
+	// 5b. Clear task with explicit empty string ("").
+	resp, code, body = patchAgentBody(t, srv, agent.ID, map[string]interface{}{
+		"config": map[string]interface{}{"task": "third task"},
+	})
+	require.Equal(t, http.StatusOK, code, body)
+	resp, code, body = patchAgentBody(t, srv, agent.ID, map[string]interface{}{
+		"config": map[string]interface{}{"task": ""},
+	})
+	require.Equal(t, http.StatusOK, code, body)
+	assert.Empty(t, resp.Disposition.Applied)
+	assert.Equal(t, []string{"config.task"}, resp.Disposition.HeldForReincarnate)
+	require.Len(t, resp.Warnings, 1, "%v", resp.Warnings)
+	assert.Contains(t, resp.Warnings[0], "config.task: cleared now")
+	after, err = s.GetAgent(context.Background(), agent.ID)
+	require.NoError(t, err)
+	assert.Empty(t, after.AppliedConfig.Task)
+	assert.Empty(t, after.AppliedConfig.InlineConfig.Task)
+
+	// 6. Clearing a task that was set at agent creation (only AppliedConfig.Task
+	// populated, InlineConfig.Task empty) clears AppliedConfig.Task and reports
+	// config.task in disposition.
+	createdAgent := newReincarnateTestAgent(t, s, project, broker, func(a *store.Agent) {
+		a.ID = api.NewUUID()
+		a.Slug = "created-task-agent"
+		a.Name = "created-task-agent"
+		a.Phase = string(state.PhaseStopped)
+		a.AppliedConfig.Task = "created task"
+		a.AppliedConfig.InlineConfig = &api.ScionConfig{Harness: "claude", Model: "old-model"}
+	})
+	resp, code, body = patchAgentBody(t, srv, createdAgent.ID, map[string]interface{}{
+		"config": map[string]interface{}{"task": nil},
+	})
+	require.Equal(t, http.StatusOK, code, body)
+	assert.Empty(t, resp.Disposition.Applied)
+	assert.Equal(t, []string{"config.task"}, resp.Disposition.HeldForReincarnate)
+	require.Len(t, resp.Warnings, 1, "%v", resp.Warnings)
+	assert.Contains(t, resp.Warnings[0], "config.task: cleared now")
+	afterCreated, err := s.GetAgent(context.Background(), createdAgent.ID)
+	require.NoError(t, err)
+	assert.Empty(t, afterCreated.AppliedConfig.Task)
 }

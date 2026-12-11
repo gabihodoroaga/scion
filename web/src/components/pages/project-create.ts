@@ -27,27 +27,37 @@
 
 import { LitElement, html, css, nothing, type TemplateResult } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
+import { DialogKeyboardController, keyboardSafeDialogStyles } from '../shared/dialog-keyboard.js';
 
 import { apiFetch, extractApiError, parseApiError, type ApiErrorInfo } from '../../client/api.js';
 import {
   GIT_REMOTE_INVALID,
   displayGitRemote,
+  isSSHGitRemote,
   normalizeGitRemote,
   sanitizeGitRemote,
   stripQueryAndFragment,
   trimRemote,
   validateGitRemote,
 } from '../../client/git-remote.js';
+import {
+  FEATURE_FLAGS_CHANGED_EVENT,
+  projectSshKeyEnabled,
+  scmMultiProviderEnabled,
+} from '../../utils/feature-flags.js';
+import { detectScmProvider, scmProviderIcon } from '../../shared/scm.js';
 import { fetchHubProjectCapabilities } from '../../client/hub-capabilities.js';
-import type { PageData } from '../../shared/types.js';
+import { current, projectsRoot } from '../../client/crumbs.js';
+import type { Capabilities, PageData } from '../../shared/types.js';
 import { can, isEmptyPerAgentWorkspace } from '../../shared/types.js';
+import '../shared/breadcrumb.js';
 import '../shared/status-badge.js';
 import '../shared/dir-browser.js';
 import { dispatchMembershipChanged } from '../../utils/membership-events.js';
 import { navigateTo } from '../../client/navigation.js';
 
 type WorkspaceType = 'git' | 'shared' | 'empty-per-agent' | 'linked';
-type GitWorkspaceMode = 'per-agent' | 'worktree-per-agent' | 'shared';
+type GitWorkspaceMode = 'per-agent' | 'shared' | 'worktree-per-agent';
 
 /** "Start from" value meaning no template. Template options use the project ID. */
 const START_BLANK = 'blank';
@@ -71,6 +81,7 @@ interface ProjectTemplate {
   gitRemote?: string;
   labels?: Record<string, string>;
   annotations?: Record<string, string>;
+  _capabilities?: Capabilities;
 }
 
 interface WorkspaceTypeOption {
@@ -90,6 +101,12 @@ interface WorkspaceTypeOption {
  */
 const WORKSPACE_TYPES: readonly WorkspaceTypeOption[] = [
   {
+    value: 'linked',
+    label: 'Local Directory (linked)',
+    hint: 'Link a local directory. The directory stays where it is and is operated on in place.',
+    workstationOnly: true,
+  },
+  {
     value: 'git',
     label: 'Git Repository',
     hint: 'Link to an existing git repository for source-controlled workspaces.',
@@ -105,18 +122,12 @@ const WORKSPACE_TYPES: readonly WorkspaceTypeOption[] = [
     hint: 'Each agent gets its own new, empty directory. Nothing is shared between agents. No git repository required.',
     isNew: true,
   },
-  {
-    value: 'linked',
-    label: 'Local Directory (linked)',
-    hint: 'Link a local directory. The directory stays where it is and is operated on in place.',
-    workstationOnly: true,
-  },
 ];
 
 const GIT_WORKSPACE_MODE_LABELS: Record<GitWorkspaceMode, string> = {
   'per-agent': 'Clone per agent',
-  'worktree-per-agent': 'Worktree per agent',
   shared: 'Shared workspace',
+  'worktree-per-agent': 'Worktree per agent',
 };
 
 const LABEL_WORKSPACE_MODE = 'scion.dev/workspace-mode';
@@ -277,6 +288,7 @@ function hubRoleLabel(role: string | undefined): string | null {
 
 @customElement('scion-page-project-create')
 export class ScionPageProjectCreate extends LitElement {
+  readonly _dialogKeyboard = new DialogKeyboardController(this);
   /** Page data from the router; used only for the role name in the notice. */
   @property({ type: Object })
   pageData: PageData | null = null;
@@ -324,6 +336,8 @@ export class ScionPageProjectCreate extends LitElement {
 
   @state()
   private mode: WorkspaceType = 'shared';
+
+  private modeManuallySelected = false;
 
   @state()
   private gitWorkspaceMode: GitWorkspaceMode = 'per-agent';
@@ -377,13 +391,26 @@ export class ScionPageProjectCreate extends LitElement {
   private slugError: string | null = null;
 
   private pathCheckTimer: ReturnType<typeof setTimeout> | null = null;
+  private boundOnFeatureFlagsChanged = (): void => {
+    this.requestUpdate();
+  };
 
   override connectedCallback(): void {
     super.connectedCallback();
+    if (typeof window !== 'undefined') {
+      window.addEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.boundOnFeatureFlagsChanged);
+    }
     void this.checkCreateCapability();
     void this.checkGitHubApp();
     void this.loadSystemStatus();
     void this.loadTemplates();
+  }
+
+  override disconnectedCallback(): void {
+    super.disconnectedCallback();
+    if (typeof window !== 'undefined') {
+      window.removeEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.boundOnFeatureFlagsChanged);
+    }
   }
 
   /**
@@ -426,6 +453,9 @@ export class ScionPageProjectCreate extends LitElement {
         this.embeddedBrokerID = data.embeddedBrokerID;
       }
       this.workstation = data.workstation === true;
+      if (this.linkedAvailable && !this.modeManuallySelected) {
+        this.mode = 'linked';
+      }
     } catch {
       // Non-fatal
     }
@@ -533,22 +563,10 @@ export class ScionPageProjectCreate extends LitElement {
   }
 
   static override styles = css`
+    ${keyboardSafeDialogStyles}
+
     :host {
       display: block;
-    }
-
-    .back-link {
-      display: inline-flex;
-      align-items: center;
-      gap: 0.5rem;
-      color: var(--scion-text-muted, #64748b);
-      text-decoration: none;
-      font-size: 0.875rem;
-      margin-bottom: 1rem;
-    }
-
-    .back-link:hover {
-      color: var(--scion-primary, #3b82f6);
     }
 
     .page-header {
@@ -727,6 +745,36 @@ export class ScionPageProjectCreate extends LitElement {
       text-decoration: underline;
     }
 
+    .ssh-remote-hint {
+      display: flex;
+      align-items: flex-start;
+      gap: 0.5rem;
+      font-size: 0.8125rem;
+      color: var(--scion-text-secondary);
+      margin-bottom: 1.25rem;
+      padding: 0.625rem 0.75rem;
+      background: var(--scion-primary-tint);
+      border: 1px solid var(--scion-border);
+      border-radius: var(--scion-radius);
+    }
+
+    .ssh-remote-hint sl-icon {
+      flex-shrink: 0;
+      font-size: 1rem;
+      color: var(--scion-primary);
+      margin-top: 0.125rem;
+    }
+
+    .ssh-remote-hint.ssh-remote-warning {
+      background: var(--scion-warning-bg);
+      border-color: var(--scion-warning-border);
+      color: var(--scion-warning-text);
+    }
+
+    .ssh-remote-hint.ssh-remote-warning sl-icon {
+      color: var(--scion-warning-text);
+    }
+
     .exists-dialog-body {
       font-size: 0.925rem;
       color: var(--scion-text, #1e293b);
@@ -874,7 +922,7 @@ export class ScionPageProjectCreate extends LitElement {
     }
 
     .badge-override.active {
-      color: #fff;
+      color: var(--sl-color-neutral-0, #fff);
       background: var(--sl-color-warning-600, #d97706);
       border-color: var(--sl-color-warning-600, #d97706);
     }
@@ -976,6 +1024,7 @@ export class ScionPageProjectCreate extends LitElement {
 
   private onModeChange(e: Event): void {
     this.mode = (e.target as HTMLElement & { value: string }).value as WorkspaceType;
+    this.modeManuallySelected = true;
   }
 
   private onStartFromChange(e: Event): void {
@@ -1041,7 +1090,10 @@ export class ScionPageProjectCreate extends LitElement {
           break;
         }
         const data = (await res.json()) as { projects?: ProjectTemplate[]; nextCursor?: string };
-        templates.push(...(data.projects ?? []));
+        // Cloning a template requires project.update on the source project;
+        // omit templates the caller can only read so "Start from" does not
+        // offer choices that will 403 on submit.
+        templates.push(...(data.projects ?? []).filter((t) => can(t._capabilities, 'update')));
         cursor = data.nextCursor ?? '';
         page++;
       } while (cursor);
@@ -1179,7 +1231,10 @@ export class ScionPageProjectCreate extends LitElement {
           body.workspaceMode = 'worktree-per-agent';
         }
         body.labels = labels;
-        if (this.githubToken.trim()) {
+        const detectedProvider = scmMultiProviderEnabled() ? detectScmProvider(trimmedUrl) : null;
+        const isNonGitHubProvider =
+          detectedProvider !== null && detectedProvider.provider !== 'github';
+        if (this.githubToken.trim() && !isNonGitHubProvider) {
           body.githubToken = this.githubToken.trim();
         }
       } else if (this.mode === 'empty-per-agent') {
@@ -1322,10 +1377,9 @@ export class ScionPageProjectCreate extends LitElement {
 
   override render() {
     return html`
-      <a href="/projects" class="back-link">
-        <sl-icon name="arrow-left"></sl-icon>
-        Back to Projects
-      </a>
+      <scion-breadcrumb
+        .crumbs=${[projectsRoot(), current('New project', false)]}
+      ></scion-breadcrumb>
 
       <div class="page-header">
         <h1>
@@ -1552,13 +1606,50 @@ export class ScionPageProjectCreate extends LitElement {
         ${active
           ? html`<div class="warn-note">
               <sl-icon name="exclamation-triangle"></sl-icon>
-              <span
-                >Private repository? The template's GitHub token is a secret and is not copied —
-                make sure the GitHub App can reach this repo, or add a token in project settings
-                after creation.</span
-              >
+              <span>
+                ${scmMultiProviderEnabled()
+                  ? "Private repository? The template's git token is a secret and is not copied — add a token or configure git access in project settings after creation."
+                  : "Private repository? The template's GitHub token is a secret and is not copied — make sure the GitHub App can reach this repo, or add a token in project settings after creation."}
+              </span>
             </div>`
           : nothing}
+        ${this.renderSSHRemoteHint(this.templateGitRemote, templateGitWorkspaceMode(t), true)}
+      </div>
+    `;
+  }
+
+  private renderSSHRemoteHint(
+    remote: string,
+    workspaceMode: GitWorkspaceMode,
+    fromTemplate: boolean
+  ): TemplateResult | typeof nothing {
+    if (!projectSshKeyEnabled() || !isSSHGitRemote(remote)) return nothing;
+    if (workspaceMode === 'shared') {
+      return html`
+        <div class="ssh-remote-hint ssh-remote-warning" data-testid="ssh-remote-hint">
+          <sl-icon name="exclamation-triangle"></sl-icon>
+          <span>
+            ${fromTemplate
+              ? html`This template uses a shared workspace, which clones during project creation and
+                requires a project SSH key up front, while keys can only be added after a project
+                exists. Use a non-shared template or a blank project with per-agent mode to
+                configure an SSH key after creation, or use an HTTPS remote URL with a token.`
+              : html`Shared workspaces clone during project creation and require a project SSH key
+                  up front, which can only be added after a project exists. Use
+                  <strong>Clone per agent</strong> (or <strong>Worktree per agent</strong>) to
+                  configure an SSH key after creation, or use an HTTPS remote URL with a token.`}
+          </span>
+        </div>
+      `;
+    }
+    return html`
+      <div class="ssh-remote-hint" data-testid="ssh-remote-hint">
+        <sl-icon name="key"></sl-icon>
+        <span>
+          SSH remotes require a project SSH deploy key. After creating the project, open
+          <strong>Project Settings → Git access</strong> to generate or upload a key and pin your
+          git host.
+        </span>
       </div>
     `;
   }
@@ -1619,55 +1710,104 @@ export class ScionPageProjectCreate extends LitElement {
       </div>
 
       ${this.mode === 'git'
-        ? html`
-            <div class="form-field">
-              <label for="gitRemote">Git Remote URL</label>
-              <sl-input
-                id="gitRemote"
-                placeholder="https://github.com/org/repo.git"
-                .value=${this.gitRemote}
-                @sl-input=${(e: Event) => this.onGitRemoteInput(e)}
-                required
-              ></sl-input>
-              <div class="hint">HTTPS or SSH URL of the git repository.</div>
-            </div>
-
-            ${this.githubAppUrl
-              ? html`
-                  <div class="github-app-hint">
-                    <sl-icon name="github"></sl-icon>
-                    <span
-                      >Ensure this repository is accessible via the
-                      <a href=${this.githubAppUrl} target="_blank" rel="noopener"
-                        >GitHub App
-                        <sl-icon
-                          name="box-arrow-up-right"
-                          style="font-size: 0.7em; vertical-align: middle;"
-                        ></sl-icon
-                      ></a>
-                    </span>
-                  </div>
-                `
-              : nothing}
-
-            <div class="form-field">
-              <label for="githubToken">GitHub Token</label>
-              <sl-input
-                id="githubToken"
-                type="password"
-                placeholder="Paste token here"
-                .value=${this.githubToken}
-                @sl-input=${(e: Event) => {
-                  this.githubToken = (e.target as HTMLElement & { value: string }).value;
-                }}
-                password-toggle
-              ></sl-input>
-              <div class="hint">
-                Optional. A personal access token for cloning private repositories. Saved as a
-                project secret.
+        ? (() => {
+            const multiProvider = scmMultiProviderEnabled();
+            const detectedProvider = multiProvider ? detectScmProvider(this.gitRemote) : null;
+            const isNonGitHubProvider =
+              detectedProvider !== null && detectedProvider.provider !== 'github';
+            return html`
+              <div class="form-field">
+                <label for="gitRemote">Git Remote URL</label>
+                <sl-input
+                  id="gitRemote"
+                  placeholder=${multiProvider
+                    ? 'https://host/org/repo.git'
+                    : 'https://github.com/org/repo.git'}
+                  .value=${this.gitRemote}
+                  @sl-input=${(e: Event) => this.onGitRemoteInput(e)}
+                  required
+                >
+                  ${multiProvider
+                    ? html`<sl-icon
+                        slot="prefix"
+                        name=${scmProviderIcon(detectedProvider?.provider)}
+                      ></sl-icon>`
+                    : nothing}
+                </sl-input>
+                <div class="hint">
+                  ${multiProvider
+                    ? 'HTTPS or SSH URL of the git repository (GitHub, GitLab, Azure DevOps, Bitbucket, or any git host).'
+                    : 'HTTPS or SSH URL of the git repository.'}
+                </div>
               </div>
-            </div>
 
+              ${this.renderSSHRemoteHint(this.gitRemote, this.gitWorkspaceMode, false)}
+              ${this.githubAppUrl && !isNonGitHubProvider
+                ? html`
+                    <div class="github-app-hint">
+                      <sl-icon name="github"></sl-icon>
+                      <span
+                        >Ensure this repository is accessible via the
+                        <a href=${this.githubAppUrl} target="_blank" rel="noopener"
+                          >GitHub App
+                          <sl-icon
+                            name="box-arrow-up-right"
+                            style="font-size: 0.7em; vertical-align: middle;"
+                          ></sl-icon
+                        ></a>
+                      </span>
+                    </div>
+                  `
+                : nothing}
+              ${isNonGitHubProvider
+                ? isSSHGitRemote(this.gitRemote)
+                  ? projectSshKeyEnabled()
+                    ? nothing
+                    : html`
+                        <div class="ssh-remote-hint" data-testid="scm-ssh-disabled-hint">
+                          <sl-icon name="key"></sl-icon>
+                          <span>
+                            SSH remotes require the project SSH key feature. Use an HTTPS
+                            ${detectedProvider.displayName} remote URL with a
+                            <code>${detectedProvider.defaultTokenEnv}</code> secret instead.
+                          </span>
+                        </div>
+                      `
+                  : html`
+                      <div class="ssh-remote-hint" data-testid="scm-provider-token-hint">
+                        <sl-icon name="key"></sl-icon>
+                        <span>
+                          Private ${detectedProvider.displayName} repositories use a
+                          <code>${detectedProvider.defaultTokenEnv}</code> secret. After creating
+                          the project, open <strong>Project Settings → Git access</strong> to
+                          configure authentication.
+                        </span>
+                      </div>
+                    `
+                : html`
+                    <div class="form-field">
+                      <label for="githubToken">GitHub Token</label>
+                      <sl-input
+                        id="githubToken"
+                        type="password"
+                        placeholder="Paste token here"
+                        .value=${this.githubToken}
+                        @sl-input=${(e: Event) => {
+                          this.githubToken = (e.target as HTMLElement & { value: string }).value;
+                        }}
+                        password-toggle
+                      ></sl-input>
+                      <div class="hint">
+                        Optional. A personal access token for cloning private repositories. Saved as
+                        a project secret.
+                      </div>
+                    </div>
+                  `}
+            `;
+          })()
+        : nothing}
+      ${this.mode === 'git'
+        ? html`
             ${this.existingProjectsForRemote.length > 0
               ? html`
                   <div class="info-banner">
@@ -1696,25 +1836,26 @@ export class ScionPageProjectCreate extends LitElement {
                 }}
               >
                 <sl-radio-button value="per-agent">Clone per agent</sl-radio-button>
-                <sl-radio-button value="worktree-per-agent">Worktree per agent</sl-radio-button>
                 <sl-radio-button value="shared">Shared workspace</sl-radio-button>
+                <sl-radio-button value="worktree-per-agent">Worktree per agent</sl-radio-button>
               </sl-radio-group>
               <div class="hint">
                 ${this.gitWorkspaceMode === 'per-agent'
                   ? 'Each agent gets its own full clone. Most isolated.'
-                  : this.gitWorkspaceMode === 'worktree-per-agent'
-                    ? 'Agents share one base clone via git worktrees — fast startup, low disk.'
-                    : 'A single git clone is shared by all agents in this project.'}
+                  : this.gitWorkspaceMode === 'shared'
+                    ? 'A single git clone is shared by all agents in this project.'
+                    : 'Agents share one base clone via git worktrees — fast startup, low disk.'}
               </div>
-              ${this.gitWorkspaceMode === 'worktree-per-agent'
+              ${this.gitWorkspaceMode === 'shared'
                 ? html`<div class="workspace-mode-note">
-                    A single base clone is created, and each agent gets a lightweight git worktree.
-                    Requires git ≥ 2.48 on the node. On Kubernetes, requires the NFS backend.
+                    A single git clone will be created on the hub and shared by all agents. Agents
+                    can commit, push, and pull but must coordinate branch changes.
                   </div>`
-                : this.gitWorkspaceMode === 'shared'
+                : this.gitWorkspaceMode === 'worktree-per-agent'
                   ? html`<div class="workspace-mode-note">
-                      A single git clone will be created on the hub and shared by all agents. Agents
-                      can commit, push, and pull but must coordinate branch changes.
+                      A single base clone is created, and each agent gets a lightweight git
+                      worktree. Requires git ≥ 2.48 on the node. On Kubernetes, requires the NFS
+                      backend.
                     </div>`
                   : nothing}
             </div>
@@ -1874,7 +2015,8 @@ export class ScionPageProjectCreate extends LitElement {
       <sl-dialog
         label="Browse Directory"
         ?open=${this.browseDialogOpen}
-        @sl-after-hide=${() => {
+        @sl-after-hide=${(e: Event) => {
+          if (e.target !== e.currentTarget) return;
           this.browseDialogOpen = false;
         }}
         style="--width: 36rem;"
@@ -1887,7 +2029,8 @@ export class ScionPageProjectCreate extends LitElement {
       <sl-dialog
         label="Project Already Exists"
         ?open=${this.existingProjectId !== null}
-        @sl-after-hide=${() => {
+        @sl-after-hide=${(e: Event) => {
+          if (e.target !== e.currentTarget) return;
           this.existingProjectId = null;
         }}
       >

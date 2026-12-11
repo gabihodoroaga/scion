@@ -36,3 +36,59 @@ export const srOnlyStyles = css`
     border: 0;
   }
 `;
+
+/**
+ * Pill badge marking a user principal whose status is 'invited' (not yet
+ * signed in). Matches the invited status badge palette in admin-users.
+ */
+export const invitedStatusTagStyles = css`
+  .status-badge.invited {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    padding: 0.125rem 0.5rem;
+    border-radius: 9999px;
+    font-size: 0.75rem;
+    font-weight: 500;
+    line-height: 1.25;
+    background: var(--sl-color-primary-100, #dbeafe);
+    color: var(--sl-color-primary-700, #1d4ed8);
+    border: 1px solid var(--sl-color-primary-200, #bfdbfe);
+  }
+`;
+
+/**
+ * Shared styled monospace multiline `<textarea>` rules used by both
+ * `<scion-system-one-spec-editor>` and `<scion-step-list-editor>` step body
+ * renderers (e.g. CEL expressions).
+ */
+export const specTextareaStyles = css`
+  .spec-textarea {
+    width: 100%;
+    box-sizing: border-box;
+    min-height: 7rem;
+    padding: 0.5rem 0.625rem;
+    font-family: var(--scion-font-mono);
+    font-size: 0.8125rem;
+    line-height: 1.45;
+    color: var(--scion-text);
+    background: var(--scion-surface);
+    border: 1px solid var(--scion-border);
+    border-radius: var(--scion-radius-sm);
+    resize: vertical;
+  }
+
+  .spec-textarea:focus {
+    outline: 2px solid var(--scion-border-active);
+    outline-offset: 1px;
+  }
+
+  .spec-textarea[readonly] {
+    background: var(--scion-bg-subtle);
+    color: var(--scion-text-secondary);
+  }
+
+  .spec-textarea.has-error {
+    border-color: var(--sl-color-danger-500);
+  }
+`;

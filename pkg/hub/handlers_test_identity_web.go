@@ -31,6 +31,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/securecookie"
@@ -262,13 +263,13 @@ func workloadWebCodeAdmitted(ctx context.Context, u *store.User) bool {
 	if st == nil {
 		return GetCredentialContextFromContext(ctx).Kind != CredentialKindWorkloadDelegation
 	}
-	if st.delegation == nil {
+	if st.Delegation() == nil {
 		return false
 	}
-	if st.delegation.Scope == testIdentityDelegationScope {
+	if st.Delegation().Scope == testIdentityDelegationScope {
 		return u.IsTestFixture() && !u.IsTestAdmin()
 	}
-	spec, ok := testIdentityDelegationScopes[st.delegation.Scope]
+	spec, ok := testIdentityDelegationScopes[st.Delegation().Scope]
 	if !ok || !spec.isAdmin() {
 		return false
 	}
@@ -333,12 +334,6 @@ func (s *Server) handleIssueTestIdentityWebCode(w http.ResponseWriter, r *http.R
 		writeTestIdentityWebUnavailable(w, cause)
 		return
 	}
-	// The body is optional and has no fields.
-	var req struct{}
-	if err := decodeTestIdentityBody(r, &req); err != nil {
-		BadRequest(w, err.Error())
-		return
-	}
 
 	id := r.PathValue("id")
 	u, err := s.store.GetUser(ctx, id)
@@ -364,6 +359,12 @@ func (s *Server) handleIssueTestIdentityWebCode(w http.ResponseWriter, r *http.R
 	if u.IsTestAdmin() && !s.testAdminCredentialIssuer(w, r, caller, u, allowed) {
 		return
 	}
+	// The body is optional and has no fields.
+	var req struct{}
+	if err := decodeTestIdentityBody(r, &req); err != nil {
+		BadRequest(w, err.Error())
+		return
+	}
 	now := s.testIdentities.clock()
 	// deadline is the identity's expiry; for an admin kind never later than
 	// its creation plus the kind's maximum lifetime (X4b).
@@ -373,7 +374,7 @@ func (s *Server) handleIssueTestIdentityWebCode(w http.ResponseWriter, r *http.R
 			map[string]interface{}{"reason": testIdentityReasonExpired})
 		return
 	}
-	if u.Status != store.UserStatusActive {
+	if !userAccountActive(u) {
 		writeError(w, http.StatusConflict, ErrCodeConflict, "test identity is not active", nil)
 		return
 	}
@@ -429,7 +430,7 @@ func (s *Server) handleIssueTestIdentityWebCode(w http.ResponseWriter, r *http.R
 			}
 		}
 		if adminThroughDelegation {
-			if err := s.recheckTestAdminDelegationGrantor(ctx, tx, workload.delegation.EffectiveGrantorKind(), workload.delegation.GrantorID, adminSpec.permission); err != nil {
+			if err := s.recheckTestAdminDelegationGrantor(ctx, tx, workload.Delegation().EffectiveGrantorKind(), workload.Delegation().GrantorID, adminSpec.permission); err != nil {
 				return err
 			}
 			if err := recheckTestAdminIdentityForDelegation(ctx, tx, workload, u.ID, now); err != nil {
@@ -465,10 +466,10 @@ func (s *Server) handleIssueTestIdentityWebCode(w http.ResponseWriter, r *http.R
 				"kind":                 u.Kind,
 				"code_id":              row.ID,
 				"code_expires_at":      expiresAt.UTC().Format(time.RFC3339),
-				"issuer_id":            workload.delegation.GrantorID,
-				"issuer_credential_id": workload.delegation.ID,
-				"issuer_delegation_id": workload.delegation.ID,
-				"workload_sub":         workload.sub,
+				"issuer_id":            workload.Delegation().GrantorID,
+				"issuer_credential_id": workload.Delegation().ID,
+				"issuer_delegation_id": workload.Delegation().ID,
+				"workload_sub":         workload.Sub(),
 				"request_id":           logging.RequestIDFromContext(ctx),
 			}); err != nil {
 				return fmt.Errorf("%w: %v", errTestAdminSinkWrite, err)
@@ -481,7 +482,7 @@ func (s *Server) handleIssueTestIdentityWebCode(w http.ResponseWriter, r *http.R
 		case errors.Is(err, errTestIdentityDelegationNotLive):
 			writeError(w, http.StatusForbidden, ErrCodeForbidden, "workload delegation does not grant this request", nil)
 		case errors.Is(err, errTestAdminIssuerNotLive):
-			slog.WarnContext(ctx, "test admin web-login code refused: grantor no longer a live super-admin", "test_identity_id", u.ID, "delegation_id", workload.delegation.ID)
+			slog.WarnContext(ctx, "test admin web-login code refused: grantor no longer a live super-admin", "test_identity_id", u.ID, "delegation_id", workload.Delegation().ID)
 			writeError(w, http.StatusForbidden, ErrCodeForbidden, "requires "+adminSpec.permission+" permission",
 				map[string]interface{}{"reason": testAdminReasonNotLiveAdmin})
 		case errors.Is(err, errTestAdminIdentityNotManaged):
@@ -785,10 +786,16 @@ const (
 	tiKindFixture
 )
 
-// testIdentityKindCached returns the cached kind of uid. The cache reuses
-// the authorization clamp's cache type and bound (testFixtureClampCache):
-// only successful reads of an existing row are stored, a missing user and
-// a read error never are.
+// webTestIdentityKindCache is the web server's bounded cache of whether a
+// user ID belongs to a test identity row. Uses testFixtureClampCacheMax as its
+// size cap without sharing the authz clamp's internal struct.
+type webTestIdentityKindCache struct {
+	mu      sync.Mutex
+	fixture map[string]bool
+}
+
+// testIdentityKindCached returns the cached kind of uid. Only successful reads
+// of an existing row are stored; a missing user and a read error never are.
 func (ws *WebServer) testIdentityKindCached(uid string) tiKind {
 	c := &ws.testIdentityKinds
 	c.mu.Lock()
@@ -863,7 +870,7 @@ func (ws *WebServer) fixtureSessionValid(r *http.Request, session *sessions.Sess
 		return "", "expiry_mismatch"
 	case !ws.testIdentityKindAdmitted(row):
 		return "", "kind_not_admitted"
-	case row.Status != store.UserStatusActive:
+	case !userAccountActive(row):
 		return "", "identity_not_active"
 	}
 	if reason := testFixtureRejection(row, ws.testIdentitiesEnabled(), now); reason != "" {
@@ -948,7 +955,14 @@ func (ws *WebServer) testIdentityAccessToken(res tiSessionResult) (string, error
 	if ttl < time.Second {
 		return "", errors.New("test identity session token: session ends within a second")
 	}
-	tok, _, err := ws.userTokenSvc.MintAccessTokenWithTTL(res.row.ID, res.row.Email, res.row.DisplayName, res.row.Role, res.row.SessionGeneration, ClientTypeWeb, ttl)
+	tok, _, err := ws.userTokenSvc.MintAccessTokenWithTTL(UserTokenSubject{
+		UserID:            res.row.ID,
+		Email:             res.row.Email,
+		DisplayName:       res.row.DisplayName,
+		Role:              res.row.Role,
+		SessionGeneration: res.row.SessionGeneration,
+		ClientType:        ClientTypeWeb,
+	}, ttl)
 	return tok, err
 }
 
@@ -991,12 +1005,12 @@ type testIdentityRedeemRequest struct {
 // audit and the per-IP rate limit. Behind proxy auth the connection comes
 // from the proxy, so the client is read through the hub's trusted proxies
 // (server trusted_proxies): X-Forwarded-For right to left past trusted hops
-// (geExchangeClientIP). A forwarding header from a peer that is not a
+// (trustedClientIP). A forwarding header from a peer that is not a
 // trusted proxy is ignored. Otherwise it is the host part of the
 // connection's remote address.
 func (ws *WebServer) redeemClientIP(r *http.Request) string {
 	if ws.proxyMode() && ws.testIdentityHub != nil {
-		return geExchangeClientIP(r, parseTrustedProxies(ws.testIdentityHub.config.TrustedProxies))
+		return ws.testIdentityHub.clientIP(r)
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -1212,7 +1226,7 @@ func (ws *WebServer) handleTestIdentityRedeem(w http.ResponseWriter, r *http.Req
 		writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "internal error", nil)
 		return
 	}
-	if err != nil || !ws.testIdentityKindAdmitted(row) || row.Status != store.UserStatusActive ||
+	if err != nil || !ws.testIdentityKindAdmitted(row) || !userAccountActive(row) ||
 		testFixtureRejection(row, ws.testIdentitiesEnabled(), now) != "" {
 		ws.auditTestIdentityRedeemRefusal(r, clientIP, "identity_not_admitted", prefix, code.UserID, assertionEmail)
 		writeRedeemInvalid(w)

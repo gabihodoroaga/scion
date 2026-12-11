@@ -40,9 +40,9 @@ module "shared_lookup" {
   share_name    = var.shared_share_name
 }
 
-# The cluster's zones (the default NEG zone list), its pod range (the
-# firewall's destination) and its control-plane version, read from the
-# cluster itself rather than restated.
+# The cluster's zones (the default NEG zone list), its control-plane version,
+# and (only when create_health_check_firewall is opted into) its pod range,
+# read from the cluster itself rather than restated.
 #
 # By default the GKE NEG controller creates a standalone NEG only in zones
 # that have nodes, while node_locations lists every zone, so a small cluster
@@ -92,6 +92,13 @@ locals {
     name      = "scion-hub"
   }
 
+  relay_ksa = {
+    namespace = "${var.hub_name}-system"
+    name      = "scion-relay"
+  }
+
+  external_relay = var.conduit_relay_mode == "external"
+
   # Every zone the cluster's nodes may run in. There is deliberately no
   # override: a subset would leave pods in unattached zones (README, "NEG zones").
   neg_zones = sort(tolist(data.google_container_cluster.agents.node_locations))
@@ -100,8 +107,9 @@ locals {
   # version whose NEG controller honours the annotation's "zones" field.
   neg_zones_min_gke_version = [1, 36, 2, 3104000]
 
-  # The hub pod's container port: the NEG endpoints, the health check, the
-  # firewall rule and the chart's hub.webPort all use it.
+  # The hub pod's container port: the NEG endpoints, the health check and the
+  # chart's hub.webPort all use it. configurations/shared-infra's
+  # gke_hub_health_check_ports (default [8080]) must include this port.
   hub_port = 8080
 }
 
@@ -112,7 +120,9 @@ module "hub_identity" {
   project_number = module.shared_lookup.shared.project_number
   hub_name       = local.hub_id
 
-  hub_workload_identity_ksa = local.hub_ksa
+  hub_workload_identity_ksa   = local.hub_ksa
+  enable_relay_identity       = local.external_relay
+  relay_workload_identity_ksa = local.external_relay ? local.relay_ksa : null
 }
 
 module "cloudsql_database" {
@@ -124,6 +134,7 @@ module "cloudsql_database" {
   hub_sa_email        = module.hub_identity.hub_sa_email
   sql_connection_name = module.shared_lookup.shared.sql.connection_name
   password_rotation   = var.db_password_rotation
+  enable_relay_user   = var.enable_relay_db_user
 }
 
 module "agent_runtime_k8s" {
@@ -154,16 +165,18 @@ module "agent_runtime_k8s" {
 module "hub_lb" {
   source = "../../modules/hub-lb"
 
-  project_id     = var.project_id
-  project_number = module.shared_lookup.shared.project_number
-  name           = var.hub_name
-  hostname       = var.hostname
-  network        = module.shared_lookup.shared.network.name
-  port           = local.hub_port
+  project_id                   = var.project_id
+  project_number               = module.shared_lookup.shared.project_number
+  name                         = var.hub_name
+  hostname                     = var.hostname
+  public_ingress_hostname      = var.public_ingress_hostname
+  port                         = local.hub_port
+  create_health_check_firewall = var.create_health_check_firewall
 
-  # The firewall rule reaches only pod IPs, not every VM and alias IP on the
-  # shared network.
-  pod_cidr = data.google_container_cluster.agents.ip_allocation_policy[0].cluster_ipv4_cidr_block
+  # Passed only when opting into the legacy per-hub firewall rule; by default
+  # configurations/shared-infra owns one shared rule for the cluster's pod CIDR.
+  network  = var.create_health_check_firewall ? module.shared_lookup.shared.network.name : null
+  pod_cidr = var.create_health_check_firewall ? data.google_container_cluster.agents.ip_allocation_policy[0].cluster_ipv4_cidr_block : null
 
   # Unknown until hub-gke's NEG Service exists, which defers the NEG reads
   # to apply on a fresh hub (see the README's NEG race note).
@@ -175,6 +188,50 @@ module "hub_lb" {
   transport_sa_email   = module.hub_identity.transport_sa_email
 }
 
+# Fail closed at plan time if shared-infra has not yet created the shared
+# health-check firewall rule (or if it is disabled or omits local.hub_port).
+# This prevents manual applies and the automated daily CD pipeline from
+# destroying a live per-hub rule before the shared rule exists. Uses the GCE
+# REST API directly because hashicorp/google v8.4 has no google_compute_firewall
+# data source; requires only compute.firewalls.get, already granted by
+# roles/compute.networkViewer and roles/compute.securityAdmin.
+data "http" "shared_health_check" {
+  count = var.create_health_check_firewall ? 0 : 1
+
+  url = "https://compute.googleapis.com/compute/v1/projects/${var.project_id}/global/firewalls/${var.shared_prefix}-allow-lb-hc"
+  request_headers = {
+    Authorization = "Bearer ${data.google_client_config.me.access_token}"
+    Accept        = "application/json"
+  }
+
+  lifecycle {
+    postcondition {
+      condition = (
+        self.status_code == 200 &&
+        !coalesce(try(jsondecode(self.response_body).disabled, false), false) &&
+        anytrue(try([
+          for a in jsondecode(self.response_body).allowed : (
+            contains(["tcp", "all"], lower(try(a.IPProtocol, ""))) && (
+              try(length(a.ports), 0) == 0 ? true : anytrue([
+                for p in try(a.ports, []) : (
+                  try(tostring(p) == tostring(local.hub_port), false) ? true : (
+                    try(length(split("-", tostring(p))) == 2, false) ? try(
+                      tonumber(split("-", tostring(p))[0]) <= local.hub_port &&
+                      local.hub_port <= tonumber(split("-", tostring(p))[1]),
+                      false,
+                    ) : false
+                  )
+                )
+              ])
+            )
+          )
+        ], []))
+      )
+      error_message = "shared health-check firewall rule \"${var.shared_prefix}-allow-lb-hc\" must exist, be enabled, and allow tcp/${local.hub_port} before hub-gke can omit its per-hub rule (HTTP ${coalesce(self.status_code, 0)}). Apply configurations/shared-infra first (or temporarily set create_health_check_firewall = true); see configurations/hub-gke/README.md, \"Health-check firewall\"."
+    }
+  }
+}
+
 module "hub_gke" {
   source = "../../modules/hub-gke"
 
@@ -182,9 +239,10 @@ module "hub_gke" {
   region     = var.region
   hub_name   = local.hub_id
 
-  # Front-door contract: these two and nothing else from hub_lb.
-  public_url   = module.hub_lb.public_url
-  iap_audience = module.hub_lb.iap_audience
+  # Front-door contract: public_url, iap_audience, and optional public_ingress_url.
+  public_url         = module.hub_lb.public_url
+  iap_audience       = module.hub_lb.iap_audience
+  public_ingress_url = module.hub_lb.public_ingress_url
 
   image_repository = "${module.shared_lookup.shared.artifact_registry.repo_url}/scion-hub-gke"
   image_digest     = var.hub_image_digest
@@ -202,6 +260,11 @@ module "hub_gke" {
   port              = local.hub_port
   neg_zones         = local.neg_zones
 
+  # hub-identity grants <hub>-agent no Secret Manager roles, and the chart's
+  # RBAC omits SecretProviderClass: resolved secrets go through namespaced
+  # Kubernetes Secrets instead (Autopilot tolerances stay auto-detected).
+  agent_runtime_gke_mode = false
+
   db_name              = module.cloudsql_database.db_name
   db_user              = module.cloudsql_database.db_user
   db_password          = module.cloudsql_database.db_password
@@ -217,20 +280,40 @@ module "hub_gke" {
     export  = module.agent_runtime_k8s.nfs_export
     pv_name = module.agent_runtime_k8s.pv_name
   }
-  nfs_subpath_root = var.nfs_subpath_root
+  nfs_subpath_root  = var.nfs_subpath_root
+  nfs_homes         = var.nfs_homes
+  nfs_homes_options = var.nfs_homes_options
 
   # The hub runs as the uid/gid agent_runtime_k8s chowns the export to, from
   # the same two variables, because the hub writes workspaces agents read.
   hub_run_as_uid = var.nfs_uid
   hub_run_as_gid = var.nfs_gid
 
+  hub_replica_count   = var.hub_replica_count
+  conduit_relay_mode  = var.conduit_relay_mode
+  relay_replica_count = var.relay_replica_count
+  enable_hub_pdb      = var.enable_hub_pdb
+  enable_relay_pdb    = var.enable_relay_pdb
+  relay_sa_email      = module.hub_identity.relay_sa_email
+  relay_ksa_name      = local.relay_ksa.name
+  relay_db_user       = var.enable_relay_db_user ? module.cloudsql_database.relay_db_user : null
+  relay_db_password   = var.enable_relay_db_user ? module.cloudsql_database.relay_db_password : null
+
   # Real resource attributes only (see hub-gke's variable). The hub pod
   # reaches Secret Manager, Cloud SQL and GCS as the hub GSA through
-  # Workload Identity, so the release waits for those grants to exist.
-  boot_prerequisites = {
-    hub_workload_identity = module.hub_identity.hub_workload_identity_member
-    hub_iam_grants        = join(",", module.hub_identity.hub_iam_grants)
-  }
+  # Workload Identity, and in external relay mode the relay pods reach Cloud
+  # SQL through the dedicated <hub>-relay GSA, so the release waits for those
+  # grants to exist.
+  boot_prerequisites = merge(
+    {
+      hub_workload_identity = module.hub_identity.hub_workload_identity_member
+      hub_iam_grants        = join(",", module.hub_identity.hub_iam_grants)
+    },
+    local.external_relay ? {
+      relay_workload_identity = module.hub_identity.relay_workload_identity_member
+      relay_iam_grants        = join(",", module.hub_identity.relay_iam_grants)
+    } : {},
+  )
 }
 
 # Optional test-runner identities, off by default. The backend service name

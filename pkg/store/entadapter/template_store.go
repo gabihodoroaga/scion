@@ -104,12 +104,19 @@ func entTemplateRowToStore(e *ent.Template) *store.Template {
 		Layout:               e.Layout,
 		BaseTemplate:         e.BaseTemplate,
 		SourceURL:            e.SourceURL,
+		SourceCommit:         e.SourceCommit,
 		Status:               string(e.Status),
 		OwnerID:              e.OwnerID,
 		CreatedBy:            e.CreatedBy,
 		UpdatedBy:            e.UpdatedBy,
 		Created:              e.Created,
 		Updated:              e.Updated,
+	}
+	if e.ManagedBy != nil {
+		t.ManagedBy = *e.ManagedBy
+	}
+	if e.AppSlug != nil {
+		t.AppSlug = *e.AppSlug
 	}
 	unmarshalJSONString(e.AgentConfig, &t.AgentConfig)
 	unmarshalJSONString(e.Files, &t.Files)
@@ -170,12 +177,19 @@ func (s *TemplateStore) CreateTemplate(ctx context.Context, template *store.Temp
 		SetFiles(marshalJSONString(template.Files)).
 		SetBaseTemplate(template.BaseTemplate).
 		SetSourceURL(template.SourceURL).
+		SetSourceCommit(template.SourceCommit).
 		SetStatus(enttemplate.Status(template.Status)).
 		SetOwnerID(template.OwnerID).
 		SetCreatedBy(template.CreatedBy).
 		SetUpdatedBy(template.UpdatedBy).
 		SetCreated(template.Created).
 		SetUpdated(template.Updated)
+	if template.ManagedBy != "" {
+		create.SetManagedBy(template.ManagedBy)
+	}
+	if template.AppSlug != "" {
+		create.SetAppSlug(template.AppSlug)
+	}
 
 	if _, err := create.Save(ctx); err != nil {
 		return mapError(err)
@@ -224,7 +238,7 @@ func (s *TemplateStore) GetTemplateBySlug(ctx context.Context, slug, scope, scop
 
 // UpdateTemplate updates an existing template's metadata. It leaves the
 // content columns (files, content_hash, harness, default_harness_config,
-// agent_config, source_url, status) and the storage columns (layout,
+// agent_config, source_url, source_commit, status) and the storage columns (layout,
 // storage_path, storage_bucket, storage_uri) alone; see
 // store.TemplateStore.UpdateTemplate.
 func (s *TemplateStore) UpdateTemplate(ctx context.Context, template *store.Template) error {
@@ -299,6 +313,7 @@ func (s *TemplateStore) UpdateTemplateContent(ctx context.Context, template *sto
 		SetLayout(template.Layout).
 		SetFiles(marshalJSONString(template.Files)).
 		SetSourceURL(template.SourceURL).
+		SetSourceCommit(template.SourceCommit).
 		SetStatus(enttemplate.Status(template.Status)).
 		SetUpdatedBy(template.UpdatedBy).
 		SetUpdated(updated).
@@ -499,6 +514,9 @@ func (s *TemplateStore) ListTemplates(ctx context.Context, filter store.Template
 	if filter.StoragePathPrefix != "" {
 		query.Where(enttemplate.StoragePathHasPrefix(filter.StoragePathPrefix))
 	}
+	if pred := templateAccessScopePredicate(filter.AccessScope); pred != nil {
+		query.Where(pred)
+	}
 
 	totalCount := 0
 	if !opts.SkipTotalCount {
@@ -567,6 +585,7 @@ func entHarnessConfigToStore(e *ent.HarnessConfig) *store.HarnessConfig {
 		StoragePath:          e.StoragePath,
 		Layout:               e.Layout,
 		SourceURL:            e.SourceURL,
+		SourceCommit:         e.SourceCommit,
 		Status:               string(e.Status),
 		ImageStatus:          string(e.ImageStatus),
 		ImageStatusCheckedAt: e.ImageStatusCheckedAt,
@@ -579,6 +598,12 @@ func entHarnessConfigToStore(e *ent.HarnessConfig) *store.HarnessConfig {
 	}
 	unmarshalJSONString(e.Config, &hc.Config)
 	unmarshalJSONString(e.Files, &hc.Files)
+	if e.ManagedBy != nil {
+		hc.ManagedBy = *e.ManagedBy
+	}
+	if e.AppSlug != nil {
+		hc.AppSlug = *e.AppSlug
+	}
 	return hc
 }
 
@@ -620,6 +645,7 @@ func (s *TemplateStore) CreateHarnessConfig(ctx context.Context, hc *store.Harne
 		SetLayout(hc.Layout).
 		SetFiles(marshalJSONString(hc.Files)).
 		SetSourceURL(hc.SourceURL).
+		SetSourceCommit(hc.SourceCommit).
 		SetStatus(entharnessconfig.Status(hc.Status)).
 		SetImageStatus(entharnessconfig.ImageStatus(hc.ImageStatus)).
 		SetBuiltImage(hc.BuiltImage).
@@ -628,6 +654,12 @@ func (s *TemplateStore) CreateHarnessConfig(ctx context.Context, hc *store.Harne
 		SetUpdatedBy(hc.UpdatedBy).
 		SetCreated(hc.Created).
 		SetUpdated(hc.Updated)
+	if hc.ManagedBy != "" {
+		create.SetManagedBy(hc.ManagedBy)
+	}
+	if hc.AppSlug != "" {
+		create.SetAppSlug(hc.AppSlug)
+	}
 
 	if _, err := create.Save(ctx); err != nil {
 		return mapError(err)
@@ -668,9 +700,10 @@ func (s *TemplateStore) GetHarnessConfigBySlug(ctx context.Context, slug, scope,
 
 // UpdateHarnessConfig updates an existing harness config's metadata. It
 // leaves the content columns (files, content_hash, harness, config, status,
-// source_url) and the storage columns (layout, storage_path, storage_bucket,
-// storage_uri) alone, and never writes built_image, image_status or
-// image_status_checked_at; see store.HarnessConfigStore.UpdateHarnessConfig.
+// source_url, source_commit) and the storage columns (layout, storage_path,
+// storage_bucket, storage_uri) alone, and never writes built_image,
+// image_status or image_status_checked_at; see
+// store.HarnessConfigStore.UpdateHarnessConfig.
 func (s *TemplateStore) UpdateHarnessConfig(ctx context.Context, hc *store.HarnessConfig) error {
 	if err := checkResourceName(hc.Name); err != nil {
 		return err
@@ -744,6 +777,7 @@ func (s *TemplateStore) UpdateHarnessConfigContent(ctx context.Context, hc *stor
 		SetLayout(hc.Layout).
 		SetFiles(marshalJSONString(hc.Files)).
 		SetSourceURL(hc.SourceURL).
+		SetSourceCommit(hc.SourceCommit).
 		SetStatus(entharnessconfig.Status(hc.Status)).
 		SetUpdatedBy(hc.UpdatedBy).
 		SetUpdated(updated).
@@ -887,6 +921,9 @@ func (s *TemplateStore) ListHarnessConfigs(ctx context.Context, filter store.Har
 	if filter.StoragePathPrefix != "" {
 		query.Where(entharnessconfig.StoragePathHasPrefix(filter.StoragePathPrefix))
 	}
+	if pred := harnessConfigAccessScopePredicate(filter.AccessScope); pred != nil {
+		query.Where(pred)
+	}
 
 	totalCount := 0
 	if !opts.SkipTotalCount {
@@ -939,6 +976,90 @@ func templateBeforeCursor(cursorCreated time.Time, cursorID uuid.UUID) predicate
 
 func harnessConfigBeforeCursor(cursorCreated time.Time, cursorID uuid.UUID) predicate.HarnessConfig {
 	return keysetBeforeCursor(entharnessconfig.FieldCreated, entharnessconfig.FieldID, cursorCreated, cursorID)
+}
+
+// templateAccessScopePredicate translates a store.CatalogAccessScope into an
+// Ent predicate matching only the templates visible to the caller, applied
+// before COUNT and LIMIT (ptone/scion#1965). A nil scope returns nil
+// (unrestricted). A non-nil empty scope returns an impossible predicate
+// (fail-closed).
+func templateAccessScopePredicate(scope *store.CatalogAccessScope) predicate.Template {
+	if scope == nil {
+		return nil
+	}
+	if scope.AllExceptProjects {
+		if len(scope.ExcludedProjectIDs) == 0 {
+			return nil
+		}
+		return enttemplate.Or(
+			enttemplate.ScopeNEQ(store.TemplateScopeProject),
+			enttemplate.ScopeIDIsNil(),
+			enttemplate.ScopeIDNotIn(scope.ExcludedProjectIDs...),
+		)
+	}
+
+	var terms []predicate.Template
+	if scope.IncludeHubScope {
+		terms = append(terms, enttemplate.ScopeEQ(store.TemplateScopeGlobal))
+	}
+	if scope.CallerID != "" {
+		terms = append(terms, enttemplate.And(
+			enttemplate.ScopeEQ(store.TemplateScopeUser),
+			enttemplate.OwnerIDEQ(scope.CallerID),
+		))
+	}
+	if len(scope.ProjectIDs) > 0 {
+		terms = append(terms, enttemplate.And(
+			enttemplate.ScopeEQ(store.TemplateScopeProject),
+			enttemplate.ScopeIDIn(scope.ProjectIDs...),
+		))
+	}
+
+	if len(terms) == 0 {
+		return enttemplate.IDEQ(uuid.Nil)
+	}
+	return enttemplate.Or(terms...)
+}
+
+// harnessConfigAccessScopePredicate translates a store.CatalogAccessScope into
+// an Ent predicate matching only the harness configs visible to the caller,
+// applied before COUNT and LIMIT (ptone/scion#1965).
+func harnessConfigAccessScopePredicate(scope *store.CatalogAccessScope) predicate.HarnessConfig {
+	if scope == nil {
+		return nil
+	}
+	if scope.AllExceptProjects {
+		if len(scope.ExcludedProjectIDs) == 0 {
+			return nil
+		}
+		return entharnessconfig.Or(
+			entharnessconfig.ScopeNEQ(store.HarnessConfigScopeProject),
+			entharnessconfig.ScopeIDIsNil(),
+			entharnessconfig.ScopeIDNotIn(scope.ExcludedProjectIDs...),
+		)
+	}
+
+	var terms []predicate.HarnessConfig
+	if scope.IncludeHubScope {
+		terms = append(terms, entharnessconfig.ScopeEQ(store.HarnessConfigScopeGlobal))
+	}
+	if scope.CallerID != "" {
+		terms = append(terms, entharnessconfig.And(
+			entharnessconfig.ScopeEQ(store.HarnessConfigScopeUser),
+			entharnessconfig.OwnerIDEQ(scope.CallerID),
+		))
+	}
+	if len(scope.ProjectIDs) > 0 {
+		terms = append(terms, entharnessconfig.And(
+			entharnessconfig.ScopeEQ(store.HarnessConfigScopeProject),
+			entharnessconfig.ScopeIDIn(scope.ProjectIDs...),
+		))
+	}
+
+	if len(terms) == 0 {
+		return entharnessconfig.IDEQ(uuid.Nil)
+	}
+	return entharnessconfig.Or(terms...)
 }
 
 func keysetBeforeCursor(createdField, idField string, cursorCreated time.Time, cursorID uuid.UUID) func(*entsql.Selector) {

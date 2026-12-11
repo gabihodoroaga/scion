@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -26,6 +27,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -41,8 +43,10 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/eventbus"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/authzop"
 	"github.com/GoogleCloudPlatform/scion/pkg/plugin"
+	"github.com/GoogleCloudPlatform/scion/pkg/scionfs"
 	"github.com/GoogleCloudPlatform/scion/pkg/secretmigration"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/util/privatefs"
 )
 
 // reconfigureRuntimeKeys lists keys that are injected at runtime/wiring time
@@ -55,29 +59,33 @@ var pluginBrokerNS = uuid.MustParse("5c104390-a1d0-5e9a-9b1e-5c104390a1d0")
 // the cached-config carry-over (the live hub values override them), and
 // filterSensitiveConfig omits them from integration settings responses.
 var hubKeys = map[string]bool{
-	"hub_url": true, "broker_id": true, "hmac_key": true,
+	"hub_url": true, "public_url": true, "broker_id": true, "hmac_key": true,
 	"plugin_name": true, "project_slug_map": true,
 	"transport_mode": true, "transport_audience": true,
-	"database_driver": true, "database_url": true,
+	"database_driver": true, "database_url": true, "database_max_open_conns": true,
+	plugin.ConfigKeyHubInboundConversation: true,
 }
 
 var reconfigureRuntimeKeys = map[string]bool{
-	"config_file":      true,
-	"hub_url":          true,
-	"hmac_key":         true,
-	"broker_id":        true,
-	"plugin_name":      true,
-	"project_slug_map": true,
-	"database_url":     true,
-	"database_driver":  true,
-	"bot_id":           true,
-	"mode":             true,
-	"path":             true,
-	"address":          true,
-	"tls_cert_file":    true,
-	"tls_key_file":     true,
-	"tls_ca_file":      true,
-	"tls_skip_verify":  true,
+	"config_file":                          true,
+	"hub_url":                              true,
+	"public_url":                           true,
+	"hmac_key":                             true,
+	"broker_id":                            true,
+	"plugin_name":                          true,
+	"project_slug_map":                     true,
+	"database_url":                         true,
+	"database_driver":                      true,
+	"database_max_open_conns":              true,
+	plugin.ConfigKeyHubInboundConversation: true,
+	"bot_id":                               true,
+	"mode":                                 true,
+	"path":                                 true,
+	"address":                              true,
+	"tls_cert_file":                        true,
+	"tls_key_file":                         true,
+	"tls_ca_file":                          true,
+	"tls_skip_verify":                      true,
 }
 
 // IntegrationManager is the narrow interface satisfied by *plugin.Manager.
@@ -88,6 +96,7 @@ type IntegrationManager interface {
 	HasPlugin(pluginType, name string) bool
 	GetPluginConfig(pluginType, name string) map[string]string
 	GetPluginConfigFile(pluginType, name string) string
+	GetPluginSurface(pluginType, name string) string
 	IsSelfManaged(pluginType, name string) bool
 	GetDeploymentMode(pluginType, name string) plugin.DeploymentMode
 	ConfigureBroker(name string, extra map[string]string) error
@@ -96,7 +105,7 @@ type IntegrationManager interface {
 	Reconnect(pluginType, name string) error
 	BrokerHealthCheck(name string) (status, message string, details map[string]string, err error)
 	BrokerInfo(name string) (version, channelID string, capabilities []string, err error)
-	UpdatePlugin(name string, repoPath string) error
+	UpdatePlugin(name string, repoPath string) (plugin.UpdateResult, error)
 	InstallPlugin(name, repoPath, pluginsDir, configFile string) error
 	LoadOne(pluginType, name string, entry plugin.PluginEntry, pluginsDir string) error
 	GetBroker(name string) (eventbus.EventBus, error)
@@ -128,13 +137,14 @@ type IntegrationDetail struct {
 
 // IntegrationStatus holds runtime status information from a broker plugin.
 type IntegrationStatus struct {
-	Connected    bool              `json:"connected"`
-	Version      string            `json:"version,omitempty"`
-	ChannelID    string            `json:"channel_id,omitempty"`
-	Capabilities []string          `json:"capabilities,omitempty"`
-	Health       string            `json:"health,omitempty"`
-	Message      string            `json:"message,omitempty"`
-	Details      map[string]string `json:"details,omitempty"`
+	Connected       bool              `json:"connected"`
+	Version         string            `json:"version,omitempty"`
+	MinScionVersion string            `json:"min_scion_version,omitempty"`
+	ChannelID       string            `json:"channel_id,omitempty"`
+	Capabilities    []string          `json:"capabilities,omitempty"`
+	Health          string            `json:"health,omitempty"`
+	Message         string            `json:"message,omitempty"`
+	Details         map[string]string `json:"details,omitempty"`
 }
 
 // IntegrationConfigUpdateRequest is the request body for the PUT config endpoint.
@@ -723,7 +733,11 @@ func (s *Server) handleRestartIntegration(w http.ResponseWriter, r *http.Request
 	}
 
 	// Resolve the latest config from file + secrets + hub wiring creds.
-	merged := s.resolveIntegrationMergedConfig(r.Context(), mgr, name)
+	merged, configErr := s.resolveIntegrationMergedConfigChecked(r.Context(), mgr, name)
+	if configErr != nil {
+		slog.WarnContext(r.Context(), "Restarting integration with incomplete resolved config",
+			"plugin", name, "error", configErr)
+	}
 
 	// Full process restart: kill the old plugin process and start a new one
 	// with the resolved config. This ensures a fresh go-plugin handshake and
@@ -744,6 +758,9 @@ func (s *Server) handleRestartIntegration(w http.ResponseWriter, r *http.Request
 
 	// Post-restart validation: check that the plugin is wired into the FanOut.
 	warnings := s.validateIntegrationWiring(name)
+	if configErr != nil {
+		warnings = append(warnings, formatIntegrationConfigWarning(name, configErr))
+	}
 	if refreshErr != nil {
 		warnings = append(warnings, fmt.Sprintf("plugin %q restarted, but its message routing was not fully restored: %v", name, refreshErr))
 	}
@@ -848,7 +865,17 @@ func (s *Server) handleUpdateIntegration(w http.ResponseWriter, r *http.Request,
 		// Non-fatal — continue with the update.
 	}
 
-	if err := mgr.UpdatePlugin(name, repoPath); err != nil {
+	updateRes, err := mgr.UpdatePlugin(name, repoPath)
+	if err != nil {
+		var permErr *plugin.PermissionError
+		if errors.As(err, &permErr) {
+			slog.Warn("Failed to update integration due to permissions", "plugin", name, "binary", permErr.BinaryPath, "error", err)
+			writeError(w, http.StatusUnprocessableEntity, ErrCodeUnprocessable,
+				permErr.UserMessage(), map[string]interface{}{
+					"guidance": permErr.Guidance(repoPath),
+				})
+			return
+		}
 		slog.Error("Failed to update integration", "plugin", name, "error", err)
 		InternalError(w)
 		return
@@ -859,8 +886,22 @@ func (s *Server) handleUpdateIntegration(w http.ResponseWriter, r *http.Request,
 	}
 
 	resp := map[string]interface{}{"status": "ok"}
+	var warnings []string
+	if updateRes.Relocated {
+		slog.Warn("Integration binary relocated during update",
+			"plugin", name, "previous_binary", updateRes.PreviousPath, "binary", updateRes.BinaryPath)
+		resp["relocated_from"] = updateRes.PreviousPath
+		resp["binary_path"] = updateRes.BinaryPath
+		warnings = append(warnings, fmt.Sprintf(
+			"plugin %q binary in %s could not be overwritten; installed updated binary to %s (stale copy at %s was left untouched)",
+			name, filepath.Dir(updateRes.PreviousPath), updateRes.BinaryPath, updateRes.PreviousPath,
+		))
+	}
 	if err := s.refreshBrokerSpoke(mgr, name); err != nil { // also logged inside
-		resp["warnings"] = []string{fmt.Sprintf("plugin %q updated, but its message routing was not fully restored: %v", name, err)}
+		warnings = append(warnings, fmt.Sprintf("plugin %q updated, but its message routing was not fully restored: %v", name, err))
+	}
+	if len(warnings) > 0 {
+		resp["warnings"] = warnings
 	}
 
 	writeJSON(w, http.StatusOK, resp)
@@ -946,12 +987,13 @@ func (s *Server) handleInstallIntegration(w http.ResponseWriter, r *http.Request
 		InternalError(w)
 		return
 	}
-	if _, err := os.Stat(resolvedConfigPath); err != nil {
-		if !os.IsNotExist(err) {
-			slog.Error("Failed to check plugin config file", "plugin", name, "path", resolvedConfigPath, "error", err)
-			InternalError(w)
-			return
-		}
+	exists, err := integrationConfigFileExists(resolvedConfigPath)
+	if err != nil {
+		slog.Error("Failed to check plugin config file", "plugin", name, "path", resolvedConfigPath, "error", err)
+		InternalError(w)
+		return
+	}
+	if !exists {
 		if err := config.CreatePluginConfigFile(name, configFilePath); err != nil {
 			slog.Error("Failed to create plugin config file", "plugin", name, "error", err)
 			InternalError(w)
@@ -985,8 +1027,7 @@ func (s *Server) handleInstallIntegration(w http.ResponseWriter, r *http.Request
 		// Config file and settings.yaml were written above — no build needed.
 		slog.Info("Plugin binary found on PATH, skipping build", "plugin", name, "binary", binaryName)
 
-		binaryPath, _ := exec.LookPath(binaryName)
-		if err := mgr.LoadOne(plugin.PluginTypeBroker, name, plugin.PluginEntry{Path: binaryPath, ConfigFile: configFilePath}, pluginsDir); err != nil {
+		if err := mgr.LoadOne(plugin.PluginTypeBroker, name, plugin.PluginEntry{ConfigFile: configFilePath}, pluginsDir); err != nil {
 			// LoadOne failing due to missing required config (e.g. bot_token) is
 			// expected on first install — the plugin is installed but not yet
 			// configured. Log a warning and continue; the operator must configure
@@ -1033,12 +1074,13 @@ func (s *Server) handleInstallSelfManaged(w http.ResponseWriter, r *http.Request
 		InternalError(w)
 		return
 	}
-	if _, err := os.Stat(resolvedAdminPath); err != nil {
-		if !os.IsNotExist(err) {
-			slog.Error("Failed to check admin config file", "plugin", name, "path", resolvedAdminPath, "error", err)
-			InternalError(w)
-			return
-		}
+	adminExists, err := integrationConfigFileExists(resolvedAdminPath)
+	if err != nil {
+		slog.Error("Failed to check admin config file", "plugin", name, "path", resolvedAdminPath, "error", err)
+		InternalError(w)
+		return
+	}
+	if !adminExists {
 		if err := createSelfManagedAdminConfig(name, adminConfigPath); err != nil {
 			slog.Error("Failed to create admin config file", "plugin", name, "error", err)
 			InternalError(w)
@@ -1056,12 +1098,13 @@ func (s *Server) handleInstallSelfManaged(w http.ResponseWriter, r *http.Request
 		InternalError(w)
 		return
 	}
-	if _, err := os.Stat(resolvedBridgePath); err != nil {
-		if !os.IsNotExist(err) {
-			slog.Error("Failed to check bridge config file", "plugin", name, "path", resolvedBridgePath, "error", err)
-			InternalError(w)
-			return
-		}
+	bridgeExists, err := integrationConfigFileExists(resolvedBridgePath)
+	if err != nil {
+		slog.Error("Failed to check bridge config file", "plugin", name, "path", resolvedBridgePath, "error", err)
+		InternalError(w)
+		return
+	}
+	if !bridgeExists {
 		if err := createBridgeConfigTemplate(name, bridgeConfigPath, s.HubEndpointFor(HubEndpointForChatBridge)); err != nil {
 			slog.Error("Failed to create bridge config template", "plugin", name, "error", err)
 			InternalError(w)
@@ -1120,17 +1163,62 @@ func (s *Server) handleInstallSelfManaged(w http.ResponseWriter, r *http.Request
 	})
 }
 
+// integrationConfigFileExists checks whether an integration config file under
+// its parent directory exists as a regular file without following symlinks.
+// Returns (false, nil) when either the parent directory or file does not exist;
+// fails closed on symlinks, non-regular files, or policy violations.
+func integrationConfigFileExists(resolvedPath string) (bool, error) {
+	dir, err := scionfs.Open(filepath.Dir(resolvedPath), scionfs.Options{
+		Policy: scionfs.PolicyPrivateState,
+	})
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	defer func() { _ = dir.Close() }()
+
+	info, err := dir.Lstat(filepath.Base(resolvedPath))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if scionfs.IsSymlinkOrReparse(info.Mode()) {
+		return false, fmt.Errorf("%w: %s", scionfs.ErrSymlink, filepath.Base(resolvedPath))
+	}
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("%w: %s", scionfs.ErrNotRegular, filepath.Base(resolvedPath))
+	}
+	return true, nil
+}
+
+// writeIntegrationConfigFile creates the parent directory (0700) if absent and
+// atomically writes content to resolvedPath (0600) through scionfs, refusing
+// symlinks, hard links, non-regular files, and policy violations.
+func writeIntegrationConfigFile(resolvedPath, content string) error {
+	dirPath := filepath.Dir(resolvedPath)
+	base := filepath.Base(resolvedPath)
+	scDir, err := scionfs.OpenCreate(filepath.Dir(dirPath), filepath.Base(dirPath), 0o700, scionfs.Options{
+		Policy:     scionfs.PolicyPrivateState,
+		Protection: privatefs.Private,
+	})
+	if err != nil {
+		return fmt.Errorf("create config dir: %w", err)
+	}
+	defer func() { _ = scDir.Close() }()
+
+	return scDir.WriteFileAtomic(base, []byte(content), 0o600)
+}
+
 // createSelfManagedAdminConfig creates a default Hub-side flat admin config
 // file for a self-managed plugin.
 func createSelfManagedAdminConfig(pluginName, configFilePath string) error {
 	resolved, err := resolveTilde(configFilePath)
 	if err != nil {
 		return err
-	}
-
-	dir := filepath.Dir(resolved)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return fmt.Errorf("create config dir: %w", err)
 	}
 
 	content := "# Scion admin configuration for " + pluginName + "\n"
@@ -1156,7 +1244,7 @@ func createSelfManagedAdminConfig(pluginName, configFilePath string) error {
 		content += "service_account_email: \"\"\n"
 	}
 
-	return os.WriteFile(resolved, []byte(content), 0600)
+	return writeIntegrationConfigFile(resolved, content)
 }
 
 // createBridgeConfigTemplate creates a bridge bootstrap config template file
@@ -1167,11 +1255,6 @@ func createBridgeConfigTemplate(name, configFilePath, hubEndpoint string) error 
 	resolved, err := resolveTilde(configFilePath)
 	if err != nil {
 		return err
-	}
-
-	dir := filepath.Dir(resolved)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return fmt.Errorf("create config dir: %w", err)
 	}
 
 	var content string
@@ -1212,7 +1295,7 @@ func createBridgeConfigTemplate(name, configFilePath, hubEndpoint string) error 
 		content += "#   level: \"info\"\n"
 	}
 
-	return os.WriteFile(resolved, []byte(content), 0600)
+	return writeIntegrationConfigFile(resolved, content)
 }
 
 // handleRebuildSelfManaged builds a self-managed plugin binary from source
@@ -1430,6 +1513,7 @@ func (s *Server) activateInstalledIntegration(ctx context.Context, mgr Integrati
 		TLSSkipVerify: entry.TLSSkipVerify,
 		AuthType:      entry.AuthType,
 		AuthAudience:  entry.AuthAudience,
+		Surface:       entry.Surface,
 	}, pluginsDir)
 }
 
@@ -1546,6 +1630,12 @@ type brokerSupervisionReader interface {
 	BrokerSupervision(name string) (plugin.SupervisionStatus, bool)
 }
 
+// brokerPluginInfoReader is implemented by plugin managers that expose full
+// PluginInfo (including MinScionVersion) in a single RPC call (*plugin.Manager).
+type brokerPluginInfoReader interface {
+	BrokerPluginInfo(name string) (*plugin.PluginInfo, error)
+}
+
 // getIntegrationStatus queries health and info from the plugin manager.
 // A plugin whose session the supervisor reports lost is degraded (while a
 // restart is pending) or unhealthy (after repeated failed attempts) and not
@@ -1570,15 +1660,30 @@ func getIntegrationStatus(mgr IntegrationManager, name string) *IntegrationStatu
 		}
 	}
 
-	version, channelID, capabilities, err := mgr.BrokerInfo(name)
-	if err != nil {
-		status.Health = "unknown"
-		status.Message = "failed to query plugin info"
-		return status
+	if ir, ok := mgr.(brokerPluginInfoReader); ok {
+		info, err := ir.BrokerPluginInfo(name)
+		if err != nil {
+			status.Health = "unknown"
+			status.Message = "failed to query plugin info"
+			return status
+		}
+		if info != nil {
+			status.Version = info.Version
+			status.MinScionVersion = info.MinScionVersion
+			status.ChannelID = info.ChannelID
+			status.Capabilities = info.Capabilities
+		}
+	} else {
+		version, channelID, capabilities, err := mgr.BrokerInfo(name)
+		if err != nil {
+			status.Health = "unknown"
+			status.Message = "failed to query plugin info"
+			return status
+		}
+		status.Version = version
+		status.ChannelID = channelID
+		status.Capabilities = capabilities
 	}
-	status.Version = version
-	status.ChannelID = channelID
-	status.Capabilities = capabilities
 	status.Connected = true
 
 	health, message, details, err := mgr.BrokerHealthCheck(name)
@@ -1628,19 +1733,62 @@ func releasePluginBuildLock(name string) {
 // returned error nor the log echoes store internals.
 var errPluginBrokerRow = errors.New("plugin broker row")
 
+// Sentinel errors marking which step of resolveIntegrationMergedConfigChecked
+// failed, so HTTP callers can report the failed step without leaking raw store
+// or filesystem error details.
+var (
+	errIntegrationConfigFile     = errors.New("resolve config file")
+	errIntegrationSecret         = errors.New("load secret")
+	errIntegrationHMACKey        = errors.New("hmac key")
+	errIntegrationProjectSlugMap = errors.New("project slug map")
+)
+
+// formatIntegrationConfigWarning maps a resolveIntegrationMergedConfigChecked
+// error to an operator-facing warning naming only the failed step(s), without
+// echoing wrapped store or filesystem internals.
+func formatIntegrationConfigWarning(name string, err error) string {
+	var steps []string
+	if errors.Is(err, errIntegrationConfigFile) {
+		steps = append(steps, "config file")
+	}
+	if errors.Is(err, errIntegrationSecret) {
+		steps = append(steps, "secrets")
+	}
+	if errors.Is(err, errPluginBrokerRow) {
+		steps = append(steps, "plugin broker row")
+	} else if errors.Is(err, errIntegrationHMACKey) {
+		steps = append(steps, "HMAC key")
+	}
+	if errors.Is(err, errIntegrationProjectSlugMap) {
+		steps = append(steps, "project slug map")
+	}
+	if len(steps) == 0 {
+		steps = append(steps, "configuration")
+	}
+	return fmt.Sprintf("plugin %q restarted with incomplete configuration (failed: %s)", name, strings.Join(steps, ", "))
+}
+
 // ensurePluginBroker creates the runtime broker row for the named broker
 // plugin when it does not exist, with the same fields server startup
-// (cmd/server_foreground.go) uses. A plugin activated or reconfigured
-// without a restart, or whose row was deleted, then has the live row its
-// HMAC secret authenticates against. It reports a failed look-up (other
-// than not found) or create (other than already exists), wrapping
-// errPluginBrokerRow.
+// (cmd/server_foreground.go) uses, and verifies that an existing row at the
+// deterministic UUIDv5 actually belongs to this plugin
+// (Labels[pluginBrokerLabel] == name) so a pre-registered non-plugin row can
+// never be adopted (ptone/scion#7625).
+// A plugin activated or reconfigured without a restart, or whose row was
+// deleted, then has the live row its HMAC secret authenticates against. It
+// reports a failed look-up (other than not found), label mismatch, or create
+// (other than already exists with matching label), wrapping errPluginBrokerRow.
 func (s *Server) ensurePluginBroker(ctx context.Context, name, brokerID string) error {
 	if s.store == nil {
 		return nil
 	}
-	_, err := s.store.GetRuntimeBroker(ctx, brokerID)
+	existing, err := s.store.GetRuntimeBroker(ctx, brokerID)
 	if err == nil {
+		if existing.Labels[pluginBrokerLabel] != name {
+			slog.WarnContext(ctx, "Refusing non-plugin broker row at deterministic plugin broker ID",
+				"plugin", name, "brokerId", brokerID)
+			return fmt.Errorf("%w label mismatch", errPluginBrokerRow)
+		}
 		return nil
 	}
 	if !errors.Is(err, store.ErrNotFound) {
@@ -1659,9 +1807,17 @@ func (s *Server) ensurePluginBroker(ctx context.Context, name, brokerID string) 
 		Created:         now,
 		Updated:         now,
 	}
-	if err := s.store.CreateRuntimeBrokerClearingCredentials(ctx, b); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
-		slog.WarnContext(ctx, "Failed to create plugin broker row", "plugin", name, "brokerId", brokerID)
-		return fmt.Errorf("%w create failed", errPluginBrokerRow)
+	if err := s.store.CreateRuntimeBrokerClearingCredentials(ctx, b); err != nil {
+		if !errors.Is(err, store.ErrAlreadyExists) {
+			slog.WarnContext(ctx, "Failed to create plugin broker row", "plugin", name, "brokerId", brokerID)
+			return fmt.Errorf("%w create failed", errPluginBrokerRow)
+		}
+		reread, rerr := s.store.GetRuntimeBroker(ctx, brokerID)
+		if rerr != nil || reread.Labels[pluginBrokerLabel] != name {
+			slog.WarnContext(ctx, "Refusing concurrent non-plugin broker row at deterministic plugin broker ID",
+				"plugin", name, "brokerId", brokerID)
+			return fmt.Errorf("%w label mismatch", errPluginBrokerRow)
+		}
 	}
 	return nil
 }
@@ -1683,9 +1839,14 @@ func (s *Server) getPluginHubCredsChecked(ctx context.Context, name string) (map
 	var credsErr error
 	creds := make(map[string]string)
 
-	// hub_url: from the server config (same value that startup resolves).
-	if hubURL := s.HubEndpointFor(HubEndpointForPluginBrokers); hubURL != "" {
+	// hub_url and public_url: from the server config (the same values that
+	// startup resolves; see PluginHubURLs).
+	hubURL, publicURL := s.PluginHubURLs()
+	if hubURL != "" {
 		creds["hub_url"] = hubURL
+	}
+	if publicURL != "" {
+		creds["public_url"] = publicURL
 	}
 
 	// broker_id: deterministic UUIDv5 — same namespace and seed as startup.
@@ -1693,16 +1854,26 @@ func (s *Server) getPluginHubCredsChecked(ctx context.Context, name string) (map
 	brokerID := uuid.NewSHA1(pluginBrokerNS, []byte(legacyID)).String()
 	creds["broker_id"] = brokerID
 
-	// hmac_key: from BrokerAuthService (idempotent — returns existing key).
-	// A broker secret authenticates only a live broker row, so the plugin's
-	// row is ensured first, as startup does; without a confirmed row no
-	// secret is generated or rotated.
+	// hmac_key: from BrokerAuthService (idempotent — returns existing key;
+	// audited in ptone/scion#7625). Intentionally retains GenerateAndStoreSecret:
+	//   1. getPluginHubCredsChecked is called mid-session during live
+	//      reconfiguration, restart, activation, and supervisor reconnects
+	//      (including self-managed standalone bridges dialed across Hub
+	//      replicas that share one hmac_key), before ReplaceBrokerConfig or
+	//      RestartBrokerPlugin pushes the merged config; rotating here would
+	//      desynchronize replicas or brick a running plugin if the RPC push
+	//      subsequently failed.
+	//   2. Pre-registered non-plugin rows and orphaned secrets are prevented
+	//      because both server startup (provisionInProcessPluginBrokerSecret)
+	//      and ensurePluginBroker verify Labels[pluginBrokerLabel] == name, and
+	//      row creation clears orphaned credentials via
+	//      CreateRuntimeBrokerClearingCredentials.
 	if authSvc := s.GetBrokerAuthService(); authSvc != nil {
 		if err := s.ensurePluginBroker(ctx, name, brokerID); err != nil {
-			credsErr = fmt.Errorf("hmac key: %w", err)
+			credsErr = fmt.Errorf("%w: %w", errIntegrationHMACKey, err)
 		} else if secretKey, err := authSvc.GenerateAndStoreSecret(ctx, brokerID); err != nil {
-			slog.Error("Failed to generate or retrieve HMAC key", "plugin", name, "error", err)
-			credsErr = fmt.Errorf("hmac key: %w", err)
+			slog.ErrorContext(ctx, "Failed to generate or retrieve HMAC key", "plugin", name, "error", err)
+			credsErr = fmt.Errorf("%w: %w", errIntegrationHMACKey, err)
 		} else {
 			creds["hmac_key"] = secretKey
 		}
@@ -1710,12 +1881,16 @@ func (s *Server) getPluginHubCredsChecked(ctx context.Context, name string) (map
 
 	// plugin_name: the plugin's own name.
 	creds["plugin_name"] = name
+	// hub_inbound_conversation: advertise Phase 11 inbound conversation key
+	// alignment support so upgraded plugins safely gate top-level
+	// surface/external_ref against older hubs.
+	creds[plugin.ConfigKeyHubInboundConversation] = "1"
 
 	// project_slug_map: from the store.
 	if s.store != nil {
 		if projects, err := s.store.ListProjects(ctx, store.ProjectFilter{}, store.ListOptions{Limit: 500}); err != nil {
 			slog.Warn("Failed to list projects for plugin slug map", "plugin", name, "error", err)
-			credsErr = errors.Join(credsErr, fmt.Errorf("project slug map: %w", err))
+			credsErr = errors.Join(credsErr, fmt.Errorf("%w: %w", errIntegrationProjectSlugMap, err))
 		} else {
 			slugMap := make(map[string]string, len(projects.Items))
 			for _, p := range projects.Items {
@@ -1740,10 +1915,13 @@ func (s *Server) getPluginHubCredsChecked(ctx context.Context, name string) (map
 		}
 	}
 
-	// database_driver + database_url: only for Postgres backends.
+	// database_driver + database_url + database_max_open_conns: only for Postgres backends.
 	if s.dbDriver != "" && s.dbDriver != "sqlite" {
 		creds["database_driver"] = s.dbDriver
 		creds["database_url"] = s.databaseDSN
+		if s.pluginDBMaxOpenConns > 0 {
+			creds["database_max_open_conns"] = strconv.Itoa(s.pluginDBMaxOpenConns)
+		}
 	}
 
 	return creds, credsErr
@@ -1782,15 +1960,21 @@ func (s *Server) resolveIntegrationMergedConfigChecked(ctx context.Context, mgr 
 	// manager's boot-resolved map as "inline" config, because it contains
 	// the file's own keys and would trigger spurious deprecation warnings (B2).
 	// When no config file exists, pass the manager map as inline config so
-	// that inline-only deployments retain their configuration keys.
+	// that inline-only deployments retain their configuration keys, but drop
+	// hub-supplied keys so they come only from live hub state below.
 	var inlineToPass map[string]string
-	if configFile == "" {
-		inlineToPass = pluginCfg
+	if configFile == "" && len(pluginCfg) > 0 {
+		inlineToPass = make(map[string]string, len(pluginCfg))
+		for k, v := range pluginCfg {
+			if !hubKeys[k] {
+				inlineToPass[k] = v
+			}
+		}
 	}
 	merged, err := config.ResolvePluginConfig(configFile, inlineToPass)
 	if err != nil {
 		slog.Error("Failed to resolve config for integration", "plugin", name, "error", err)
-		errs = append(errs, fmt.Errorf("resolve config file: %w", err))
+		errs = append(errs, fmt.Errorf("%w: %w", errIntegrationConfigFile, err))
 		merged = make(map[string]string)
 	}
 
@@ -1802,7 +1986,7 @@ func (s *Server) resolveIntegrationMergedConfigChecked(ctx context.Context, mgr 
 		}
 		val, err := s.LoadChatIntegrationSecret(ctx, m.SecretKey)
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			errs = append(errs, fmt.Errorf("load secret for %s: %w", m.ConfigKey, err))
+			errs = append(errs, fmt.Errorf("%w for %s: %w", errIntegrationSecret, m.ConfigKey, err))
 		}
 		if err != nil || val == "" {
 			continue
@@ -1910,6 +2094,7 @@ func (s *Server) ensureBrokerSpoke(mgr IntegrationManager, name string) {
 		Bus:       newBus,
 		Observer:  observer,
 		ChannelID: channelID,
+		Surface:   mgr.GetPluginSurface(plugin.PluginTypeBroker, name),
 	}
 	if err := fanout.AddSpoke(spoke); err != nil {
 		// Either the spoke already exists, or it was added and replaying
@@ -1960,6 +2145,7 @@ func (s *Server) refreshBrokerSpoke(mgr IntegrationManager, name string) error {
 		Bus:       newBus,
 		Observer:  observer,
 		ChannelID: channelID,
+		Surface:   mgr.GetPluginSurface(plugin.PluginTypeBroker, name),
 	}
 	err = fanout.ReplaceSpoke(name, spoke)
 	if errors.Is(err, eventbus.ErrSpokeNotFound) {

@@ -105,6 +105,10 @@ func (e *ScionExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 			agentCtx, launching, resolveErr = e.bridge.resolveContextLaunch(ctx, route.ProjectSlug, route.AgentSlug, "")
 		}
 		if resolveErr != nil && !federatedUser {
+			if isStartOutcomeUnknown(resolveErr) {
+				yield(nil, resolveErr)
+				return
+			}
 			yield(nil, fmt.Errorf("resolve agent: %w", resolveErr))
 			return
 		}
@@ -267,18 +271,30 @@ func (e *ScionExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 			}
 		}
 
-		// One waiting call per caller and agent in this process: a second
-		// concurrent call would read the same conversation. The check comes
-		// before the task is registered, so a refused call never becomes the
-		// newest cache entry for the agent.
+		// One waiting call per caller and agent (in-process in plugin mode,
+		// and across all replicas via the shared lease store in standalone
+		// mode): a second concurrent call would read the same conversation.
+		// The check comes before the task is registered, so a refused call
+		// never becomes the newest cache entry for the agent. Any store error
+		// or missing principal/agent binding fails closed.
+		var waitKey, waitHolder string
+		var waitTTL time.Duration
 		if polling {
-			waitKey := replyWaitKey(caller, e.bridge.adminTopicUserID(), agentCtx.AgentID)
-			if !e.bridge.acquireReplyWait(waitKey) {
+			waitKey = replyWaitKey(caller, e.bridge.adminTopicUserID(), agentCtx.AgentID)
+			waitHolder = newReplyWaitHolder(string(taskID))
+			waitTTL = e.bridge.replyWaitLeaseTTL()
+			acquired, acquireErr := e.bridge.acquireReplyWait(ctx, waitKey, waitHolder, string(taskID), waitTTL)
+			if acquireErr != nil {
+				e.log.Error("failed to acquire reply wait lease", "error", acquireErr, "task_id", taskID)
+				yield(failedStatusEvent(execCtx, replyMsgLeaseError), nil)
+				return
+			}
+			if !acquired {
 				e.log.Info("refusing a concurrent call from the same caller to the agent", "task_id", taskID)
 				yield(failedStatusEvent(execCtx, replyMsgBusy), nil)
 				return
 			}
-			defer e.bridge.releaseReplyWait(waitKey)
+			defer e.bridge.releaseReplyWait(context.Background(), waitKey, waitHolder)
 		}
 
 		// Register active task for broker correlation (local cache), with
@@ -359,7 +375,12 @@ func (e *ScionExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 			}()
 		}
 
-		waitOpts := waitOptions{sdkStore: e.bridge.sdkTaskStore}
+		waitOpts := waitOptions{
+			sdkStore:        e.bridge.sdkTaskStore,
+			replyWaitKey:    waitKey,
+			replyWaitHolder: waitHolder,
+			replyWaitTTL:    waitTTL,
+		}
 		if polling {
 			// Plugin mode: the wait starts after the task's last event, so a
 			// continuation never returns an earlier turn's reply. Standalone
@@ -409,9 +430,7 @@ func (e *ScionExecutor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorCon
 				} else {
 					poller = newReplyPoller(e.bridge, reader, string(taskID), agentCtx.AgentSlug, agentCtx.AgentID, anchorID, conversationID, endWait)
 				}
-				if e.bridge.sdkTaskStore != nil {
-					poller.fence = e.bridge.standaloneAppendFence(string(taskID))
-				}
+				poller.fence = e.bridge.replyAppendFence(string(taskID), waitKey, waitHolder, waitTTL)
 				poller.start(ctx)
 				// Stop on every exit path; the normal path stops it before
 				// yielding the final event.
@@ -603,8 +622,9 @@ func mapBridgeStateToSDK(state string) a2a.TaskState {
 	}
 }
 
-// Cancel implements a2asrv.AgentExecutor. It sends an interrupt to the Scion
-// agent and emits a canceled status.
+// Cancel implements a2asrv.AgentExecutor. It sends a best-effort interrupt to
+// the Scion agent and emits a canceled status. When a per-caller Hub client
+// cannot be constructed, it fails closed without falling back to the admin client.
 func (e *ScionExecutor) Cancel(ctx context.Context, execCtx *a2asrv.ExecutorContext) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
 		taskID := execCtx.TaskID
@@ -631,12 +651,13 @@ func (e *ScionExecutor) Cancel(ctx context.Context, execCtx *a2asrv.ExecutorCont
 			senderLabel := fmt.Sprintf("user:%s", e.bridge.config.Hub.User)
 			if caller != nil {
 				senderLabel = caller.SenderLabel()
-				if cc, err := e.bridge.callerHubClient(caller); err == nil {
-					cancelClient = cc
-				} else {
-					e.log.Warn("cancel: failed to create per-caller client, falling back to admin",
-						"error", err, "task_id", taskID)
+				cc, err := e.bridge.callerHubClient(caller)
+				if err != nil {
+					e.log.Error("cancel: failed to create per-caller client", "error", err, "task_id", taskID)
+					yield(nil, a2a.NewError(a2a.ErrInternalError, "failed to cancel task"))
+					return
 				}
+				cancelClient = cc
 			}
 
 			if agent := e.bridge.lookupAgent(ctx, route.ProjectSlug, route.AgentSlug); agent != nil {

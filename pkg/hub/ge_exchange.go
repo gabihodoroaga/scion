@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/googleid"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -137,7 +138,7 @@ type ExchangeResponse struct {
 // 3. Mint a short-lived Hub access token
 func (s *GEExchangeService) Exchange(ctx context.Context, req *ExchangeRequest) (*ExchangeResponse, int, error) {
 	if !s.config.IsValid() {
-		return nil, http.StatusUnauthorized, ErrGENotConfigured
+		return nil, http.StatusUnauthorized, googleid.ErrGENotConfigured
 	}
 
 	// Parse and validate credential type — comes from bridge config, not heuristic.
@@ -146,7 +147,7 @@ func (s *GEExchangeService) Exchange(ctx context.Context, req *ExchangeRequest) 
 	case GoogleCredentialIDToken, GoogleCredentialAccessToken:
 		// valid
 	default:
-		return nil, http.StatusBadRequest, fmt.Errorf("%w: %q", ErrGEUnsupportedCredType, req.CredentialType)
+		return nil, http.StatusBadRequest, fmt.Errorf("%w: %q", googleid.ErrGEUnsupportedCredType, req.CredentialType)
 	}
 
 	if req.Credential == "" {
@@ -168,11 +169,11 @@ func (s *GEExchangeService) Exchange(ctx context.Context, req *ExchangeRequest) 
 			"error", err)
 		// Map specific errors to HTTP status codes.
 		switch {
-		case errors.Is(err, ErrGoogleExpiredCredential),
-			errors.Is(err, ErrGENoRemainingLifetime):
+		case errors.Is(err, googleid.ErrGoogleExpiredCredential),
+			errors.Is(err, googleid.ErrGENoRemainingLifetime):
 			return nil, http.StatusUnauthorized, fmt.Errorf("credential expired or has no remaining lifetime")
-		case errors.Is(err, ErrGoogleUntrustedAudience),
-			errors.Is(err, ErrGoogleUntrustedIssuer):
+		case errors.Is(err, googleid.ErrGoogleUntrustedAudience),
+			errors.Is(err, googleid.ErrGoogleUntrustedIssuer):
 			return nil, http.StatusUnauthorized, fmt.Errorf("credential not trusted")
 		// Must be checked before ErrGoogleFieldDisagreement: a
 		// service-account ID token with a disagreeing azp is wrapped with
@@ -180,13 +181,13 @@ func (s *GEExchangeService) Exchange(ctx context.Context, req *ExchangeRequest) 
 		// case must win so the exchange keeps its SA rejection contract
 		// (403) for that shape too, instead of the generic 401 the
 		// disagreement case below would otherwise give it.
-		case errors.Is(err, ErrGoogleServiceAccount):
+		case errors.Is(err, googleid.ErrGoogleServiceAccount):
 			return nil, http.StatusForbidden, fmt.Errorf("service account credentials not accepted for user exchange")
-		case errors.Is(err, ErrGoogleUnverifiedEmail):
+		case errors.Is(err, googleid.ErrGoogleUnverifiedEmail):
 			return nil, http.StatusForbidden, fmt.Errorf("email not verified")
-		case errors.Is(err, ErrGENotConfigured):
+		case errors.Is(err, googleid.ErrGENotConfigured):
 			return nil, http.StatusUnauthorized, fmt.Errorf("exchange not configured")
-		case errors.Is(err, ErrGoogleFieldDisagreement):
+		case errors.Is(err, googleid.ErrGoogleFieldDisagreement):
 			return nil, http.StatusUnauthorized, fmt.Errorf("credential metadata inconsistent")
 		default:
 			return nil, http.StatusUnauthorized, fmt.Errorf("credential validation failed")
@@ -248,15 +249,20 @@ func (s *GEExchangeService) Exchange(ctx context.Context, req *ExchangeRequest) 
 
 	// Reject if no remaining usable lifetime after capping.
 	if tokenTTL <= 0 {
-		return nil, http.StatusUnauthorized, ErrGENoRemainingLifetime
+		return nil, http.StatusUnauthorized, googleid.ErrGENoRemainingLifetime
 	}
 
 	now := s.nowFunc()
 	hubExpiry := now.Add(tokenTTL)
 
-	accessToken, _, err := s.userTokenService.MintAccessTokenWithTTL(
-		user.ID, user.Email, user.DisplayName, user.Role, user.SessionGeneration, ClientTypeAPI, tokenTTL,
-	)
+	accessToken, _, err := s.userTokenService.MintAccessTokenWithTTL(UserTokenSubject{
+		UserID:            user.ID,
+		Email:             user.Email,
+		DisplayName:       user.DisplayName,
+		Role:              user.Role,
+		SessionGeneration: user.SessionGeneration,
+		ClientType:        ClientTypeAPI,
+	}, tokenTTL)
 	if err != nil {
 		s.logger.Error("GE exchange: token generation failed", "error", err)
 		return nil, http.StatusInternalServerError, fmt.Errorf("token generation failed")
@@ -288,8 +294,8 @@ func (s *GEExchangeService) Exchange(ctx context.Context, req *ExchangeRequest) 
 //     validator, user store, or binding store.
 //   - Rate limit: per-client-IP token bucket (geExchangeRateLimiter) enforced
 //     before credential validation or outbound Google requests. Returns 429
-//     with Retry-After header. Client IP extraction uses safe trusted-proxy
-//     semantics via geExchangeClientIP.
+//     with Retry-After header. Client IP extraction uses trusted-proxy
+//     semantics via Server.clientIP (trustedClientIP).
 func (s *Server) handleGEGoogleExchange(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		MethodNotAllowed(w, http.MethodPost)
@@ -298,8 +304,7 @@ func (s *Server) handleGEGoogleExchange(w http.ResponseWriter, r *http.Request) 
 
 	// Rate limit — before any credential validation or outbound calls.
 	if s.geExchangeRateLimiter != nil {
-		trustedNets := parseTrustedProxies(s.config.TrustedProxies)
-		clientIP := geExchangeClientIP(r, trustedNets)
+		clientIP := s.clientIP(r)
 		allowed, retryAfter := s.geExchangeRateLimiter.Allow(clientIP)
 		if !allowed {
 			s.recordGEExchange(GEExchangeOutcomeRateLimited)

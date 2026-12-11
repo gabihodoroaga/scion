@@ -15,6 +15,7 @@
 package supervisor
 
 import (
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -153,4 +154,99 @@ func envKeys(env []string) []string {
 		keys[i] = envKey(kv)
 	}
 	return keys
+}
+
+// TestHarnessShellEnvIsTheHarnessEnv: a scheduled exec run gets exactly the
+// harness child's environment (secret overrides and resolved auth
+// included), not the SSH session's, and building it writes no debug
+// lines.
+func TestHarnessShellEnvIsTheHarnessEnv(t *testing.T) {
+	log.SetLogPath(filepath.Join(t.TempDir(), "agent.log"))
+	log.Init()
+	log.SetDebug(true)
+	t.Cleanup(func() {
+		log.SetLogPath("")
+		log.Init()
+	})
+	base := []string{"PATH=/usr/bin", "SCION_EXTRA_PATH=/opt/x", "API_KEY="}
+	cfg := Config{
+		UID: 1000, GID: 1000, Username: "scion",
+		EnvOverlay:      map[string]string{"NEW": "n"},
+		SecretOverrides: map[string]string{"API_KEY": "fetched", "ADDED_SECRET": "a"},
+		AuthEnv:         map[string]string{"AUTH_ONLY": "x"},
+	}
+	harness, err := ChildEnv(cfg, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var shell []string
+	out := captureStderr(t, func() {
+		shell, err = HarnessShellEnv(cfg, base)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(shell, harness) {
+		t.Fatalf("HarnessShellEnv keys %v, want the harness keys %v", envKeys(shell), envKeys(harness))
+	}
+	if strings.TrimSpace(out) != "" {
+		t.Errorf("HarnessShellEnv wrote debug output: %q", out)
+	}
+	ssh, err := SSHSessionEnv(cfg, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Equal(shell, ssh) {
+		t.Fatal("HarnessShellEnv must not be the SSH session env (it lacks the secret overrides)")
+	}
+}
+
+func TestChildEnv_SetsUserLoginShellFromPasswd(t *testing.T) {
+	dir := t.TempDir()
+	passwd := filepath.Join(dir, "passwd")
+	content := strings.Join([]string{
+		"root:x:0:0:root:/root:/bin/sh",
+		"scion:x:1000:1000:Scion:/home/scion:/bin/zsh",
+		"svc:x:1001:1001:Service:/home/svc:/usr/sbin/nologin",
+		"",
+	}, "\n")
+	if err := os.WriteFile(passwd, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	orig := passwdFilePath
+	passwdFilePath = passwd
+	t.Cleanup(func() { passwdFilePath = orig })
+
+	t.Run("privilege drop replaces bare /bin/sh with user login shell", func(t *testing.T) {
+		got, err := ChildEnv(Config{UID: 1000, GID: 1000, Username: "scion"}, []string{"HOME=/root", "SHELL=/bin/sh"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(got, "SHELL=/bin/zsh") {
+			t.Errorf("ChildEnv = %v, want SHELL=/bin/zsh", got)
+		}
+		if slices.Contains(got, "SHELL=/bin/sh") {
+			t.Errorf("ChildEnv kept stale SHELL=/bin/sh: %v", got)
+		}
+	})
+
+	t.Run("rootless sets user login shell when unset", func(t *testing.T) {
+		got, err := ChildEnv(Config{Rootless: true, Username: "scion"}, []string{"HOME=/root"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(got, "SHELL=/bin/zsh") {
+			t.Errorf("ChildEnv = %v, want SHELL=/bin/zsh", got)
+		}
+	})
+
+	t.Run("nologin shell is ignored", func(t *testing.T) {
+		got, err := ChildEnv(Config{UID: 1001, GID: 1001, Username: "svc"}, []string{"SHELL=/bin/sh"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(got, "SHELL=/bin/sh") {
+			t.Errorf("ChildEnv = %v, want existing SHELL=/bin/sh preserved for nologin user", got)
+		}
+	})
 }

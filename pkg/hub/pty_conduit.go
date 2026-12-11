@@ -23,7 +23,9 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/conduit"
 	"github.com/GoogleCloudPlatform/scion/pkg/conduit/grant"
@@ -76,6 +78,11 @@ const (
 	// only on the broker terminal path, and this attach would take the
 	// agent's conduit path. Not temporary: retrying does not change it.
 	ptyReasonDelegatedBrokerOnly = "delegated_credential_broker_path_only"
+	// ptyReasonAgentNotConnected: the broker has no attach and the agent
+	// has no conduit session at all for its current run, as while it is
+	// still starting (sciontool dials conduit only once start-up is done).
+	// Temporary: retrying succeeds once the agent connects.
+	ptyReasonAgentNotConnected = "agent_not_connected"
 )
 
 // Close reasons of an agent-path PTY stream that the hub chooses itself.
@@ -245,10 +252,10 @@ func (s *Server) brokerPTYPath(ctx context.Context, agent *store.Agent, viaRoute
 // has no terminal on any broker: the broker branch is skipped, with no
 // broker lookup. With hub.conduit on, an agent session that advertises pty
 // still takes the agent path. When there is no agent pty path (hub.conduit
-// off, or agentPTYPath's agent_pty_unavailable) the attach is refused with
-// 503 runtime_attach_unsupported and reason managed_runtime. Any other
-// agent-path refusal (a temporary one, such as registry_unavailable) is
-// returned unchanged.
+// off, or agentPTYPath's agent_pty_unavailable or agent_not_connected)
+// the attach is refused with 503 runtime_attach_unsupported and reason
+// managed_runtime. Any other agent-path refusal (a temporary one, such as
+// registry_unavailable) is returned unchanged.
 func (s *Server) managedPTYPath(ctx context.Context, identity Identity, agent *store.Agent) ptyPathDecision {
 	if s.experimentEnabled(conduitExperiment) {
 		d := s.agentPTYPath(ctx, identity, agent, false)
@@ -256,7 +263,10 @@ func (s *Server) managedPTYPath(ctx context.Context, identity Identity, agent *s
 			d.reportPath = true
 			return d
 		}
-		if d.Reason != ptyReasonAgentPTYUnavailable {
+		// A managed runtime has no terminal on any broker, so an agent
+		// with no session yet gets the same final answer as one without
+		// pty there.
+		if d.Reason != ptyReasonAgentPTYUnavailable && d.Reason != ptyReasonAgentNotConnected {
 			return d
 		}
 	}
@@ -269,7 +279,10 @@ func (s *Server) managedPTYPath(ctx context.Context, identity Identity, agent *s
 // brokerSkipped reports that resolvePTYPath skipped the broker branch for
 // lack of stream renewal: with no agent pty session left, the attach is
 // then refused with the temporary registry_unavailable rather than
-// agent_pty_unavailable. Temporary refusals keep their retryable reasons.
+// agent_pty_unavailable. Otherwise an agent with no conduit session at all
+// for its current run gets the temporary agent_not_connected, and only a
+// connected agent with no pty session gets agent_pty_unavailable.
+// Temporary refusals keep their retryable reasons.
 func (s *Server) agentPTYPath(ctx context.Context, identity Identity, agent *store.Agent, brokerSkipped bool) ptyPathDecision {
 	rtr := s.conduitRouter()
 	if rtr == nil {
@@ -318,9 +331,47 @@ func (s *Server) agentPTYPath(ctx context.Context, identity Identity, agent *sto
 		}
 		return ptyRefusal(http.StatusServiceUnavailable, ErrCodeUnavailable, message, ptyReasonRegistryUnavailable)
 	default:
+		// No session that serves a PTY. When the agent has no session at
+		// all for its current run, it has not connected yet (on Cloud Run
+		// the runtime can report the agent running minutes before
+		// sciontool finishes start-up and dials conduit,
+		// ptone/scion#7766): a temporary refusal the client retries. Only
+		// an agent that is connected and serves no PTY gets the final
+		// runtime_attach_unsupported.
+		connected, connErr := agentHasConduitSession(ctx, rtr, agent)
+		slog.Info("PTY: agent has no conduit session that serves PTY",
+			"agent_id", agent.ID, "run_id", agent.RunID, "resolve_error", err,
+			"agent_connected", connected, "connected_check_error", connErr)
+		switch {
+		case errors.Is(connErr, router.ErrRegistryUnavailable):
+			return ptyRefusal(http.StatusServiceUnavailable, ErrCodeUnavailable,
+				"Conduit routing is unavailable", ptyReasonRegistryUnavailable)
+		case connErr == nil && !connected:
+			return ptyRefusal(http.StatusServiceUnavailable, ErrCodeUnavailable,
+				"The agent has no conduit session yet (it may still be starting); try again shortly",
+				ptyReasonAgentNotConnected)
+		}
 		return ptyRefusal(http.StatusServiceUnavailable, wsprotocol.ErrCodeRuntimeAttachUnsupported,
 			"The agent's runtime does not support attach, and the agent has no conduit session that serves PTY",
 			ptyReasonAgentPTYUnavailable)
+	}
+}
+
+// agentHasConduitSession reports whether the agent has a conduit session
+// of any capability for its current run. The router is asked for no
+// capability, so a connected session without pty still counts. A router
+// error other than ErrNoSession is returned as is.
+func agentHasConduitSession(ctx context.Context, rtr *router.Router, agent *store.Agent) (bool, error) {
+	req := agentPTYRequest(agent)
+	req.Want.Capability = ""
+	_, err := rtr.Resolve(ctx, req, nil)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, router.ErrNoSession):
+		return false, nil
+	default:
+		return false, err
 	}
 }
 
@@ -504,6 +555,18 @@ func ptyStreamParams(cols, rows int) map[string]string {
 func (s *Server) runAgentPTY(ctx context.Context, conn *websocket.Conn, identity Identity, agent *store.Agent, q url.Values) {
 	cols, rows := ptyInitialSize(q)
 	up := &agentPTYUpstream{s: s, identity: identity, agent: agent}
+	untrackPTY, ok := s.trackAgentPTY(up)
+	if !ok {
+		_ = conn.WriteControl(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(int(conduit.CloseRelayRestart), relay.ReasonRelayRestart),
+			time.Now().Add(ptyWriteWait),
+		)
+		_ = conn.Close()
+		return
+	}
+	defer untrackPTY()
+
 	session := newPTYSessionWithUpstream(ctx, agent.Slug, conn, up, cols, rows)
 	session.credentialCheck = s.ptyTokenCredentialCheck(ctx, agent)
 	defer session.Close()
@@ -530,8 +593,10 @@ type agentPTYUpstream struct {
 	identity Identity
 	agent    *store.Agent
 
-	st        conduit.Stream
-	sessionID string
+	stMu       sync.Mutex
+	st         conduit.Stream
+	openCancel context.CancelFunc
+	sessionID  string
 	// route holds the routing log fields of the open stream
 	// (conduitRouteLogAttrs).
 	route   []any
@@ -559,7 +624,20 @@ func (u *agentPTYUpstream) Open(ctx context.Context, cols, rows int) error {
 	// remaining rows within the re-resolution budget, and the attach closes
 	// only when no row is left.
 	skipped := false
-	err := rtr.Do(ctx, agentPTYRequest(u.agent), func(ctx context.Context, res router.Resolved) error {
+	openCtx, openCancel := context.WithCancel(ctx)
+	u.stMu.Lock()
+	u.openCancel = openCancel
+	u.stMu.Unlock()
+	defer func() {
+		u.stMu.Lock()
+		u.openCancel = nil
+		u.stMu.Unlock()
+		openCancel()
+	}()
+	if ce := u.authzClose.Load(); ce != nil {
+		return ce
+	}
+	err := rtr.Do(openCtx, agentPTYRequest(u.agent), func(ctx context.Context, res router.Resolved) error {
 		if u.s.conduitTargetUpgradeRequiredFor(u.identity, conduitTargetRenews(res)) {
 			skipped = true
 			return fmt.Errorf("%w: %w", relay.ErrStaleRoute, errConduitAgentUpgradeRequired)
@@ -590,7 +668,16 @@ func (u *agentPTYUpstream) Open(ctx context.Context, cols, rows int) error {
 		if err != nil {
 			return err
 		}
+		u.stMu.Lock()
 		u.st = st
+		u.stMu.Unlock()
+		// If closeWithCode ran while openConduitTargetStream was in flight
+		// (when u.st was still nil), close the newly-installed stream at once
+		// so the leaf does not outlive flushAgentPTYLeaves's bound.
+		if ce := u.authzClose.Load(); ce != nil {
+			_ = st.CloseWithCode(uint32(ce.Code), ce.Reason)
+			return ce
+		}
 		u.sessionID = res.Record.SessionID
 		u.route = conduitRouteLogAttrs(res)
 		target := conduitLeafTarget(res, st, bridge)
@@ -610,6 +697,9 @@ func (u *agentPTYUpstream) Open(ctx context.Context, cols, rows int) error {
 		return nil
 	})
 	if err != nil {
+		if ce := u.authzClose.Load(); ce != nil {
+			return ce
+		}
 		if skipped && errors.Is(err, router.ErrNoSession) {
 			// Every row left lacked stream renewal (or none was left after
 			// one that did): no path is left.
@@ -623,11 +713,22 @@ func (u *agentPTYUpstream) Open(ctx context.Context, cols, rows int) error {
 	return nil
 }
 
-// closeWithCode is the re-check's Close: it ends the stream on the target
-// with code and reason, and the client leg with the same code.
+// closeWithCode is the re-check's and shutdown flush's Close: it ends the
+// stream on the target with code and reason, and the client leg with the same
+// code. If Open is still in flight, it cancels openCtx and records authzClose
+// so Open closes any stream it just opened and returns the recorded close code.
 func (u *agentPTYUpstream) closeWithCode(code uint32, reason string) {
 	u.authzClose.CompareAndSwap(nil, &StreamClosedError{Code: int(code), Reason: reason})
-	_ = u.st.CloseWithCode(code, reason)
+	u.stMu.Lock()
+	st := u.st
+	cancel := u.openCancel
+	u.stMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if st != nil {
+		_ = st.CloseWithCode(code, reason)
+	}
 }
 
 func (u *agentPTYUpstream) Read(context.Context) ([]byte, error) {
@@ -659,8 +760,11 @@ func (u *agentPTYUpstream) Close() {
 	if u.untrack != nil {
 		u.untrack()
 	}
-	if u.st != nil {
-		_ = u.st.Close()
+	u.stMu.Lock()
+	st := u.st
+	u.stMu.Unlock()
+	if st != nil {
+		_ = st.Close()
 	}
 }
 

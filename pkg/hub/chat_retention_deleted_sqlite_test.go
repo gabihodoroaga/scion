@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/config/opsettings"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
@@ -93,23 +94,24 @@ func TestChatRetention_DeletedConversationsSQLite(t *testing.T) {
 
 			goneConv := f.deletedConversation(now.Add(-40 * day))
 			graceConv := f.deletedConversation(now.Add(-10 * day))
-			legacyTopic := f.rawTopic("", now.Add(-31*day))
+			legacyConv := api.NewUUID()
+			legacyTopic := f.rawTopic(legacyConv, now.Add(-31*day))
 			liveConv := api.NewUUID()
 			linkedTopic := f.rawTopic(liveConv, now.Add(-60*day))
-			liveTopic := f.rawTopic(api.NewUUID(), time.Time{})
+			liveTopicConv := api.NewUUID()
+			liveTopic := f.rawTopic(liveTopicConv, time.Time{})
 
 			purge := []string{
 				f.message(chatRetentionSeed{created: recent, channel: "web", conv: goneConv}),
 				f.message(chatRetentionSeed{created: recent, channel: "web", conv: goneConv, state: store.MessageDispatchFailed}),
-				f.message(chatRetentionSeed{created: recent, channel: "web", thread: legacyTopic}),
+				f.message(chatRetentionSeed{created: recent, channel: "web", conv: legacyConv, thread: legacyTopic}),
 				f.message(chatRetentionSeed{created: recent, channel: "web", conv: liveConv, thread: linkedTopic}),
-				f.message(chatRetentionSeed{created: recent, channel: "web", thread: linkedTopic}), // pre-stamp row
 			}
 			keep := []string{
 				f.message(chatRetentionSeed{created: recent, channel: "web", conv: goneConv, state: store.MessageDispatchPending}),
-				f.message(chatRetentionSeed{created: recent, channel: "web", thread: legacyTopic, state: store.MessageDispatchDeferred}),
+				f.message(chatRetentionSeed{created: recent, channel: "web", conv: legacyConv, thread: legacyTopic, state: store.MessageDispatchDeferred}),
 				f.message(chatRetentionSeed{created: recent, channel: "web", conv: graceConv}),
-				f.message(chatRetentionSeed{created: now.Add(-400 * day), channel: "web", thread: liveTopic}),
+				f.message(chatRetentionSeed{created: now.Add(-400 * day), channel: "web", conv: liveTopicConv, thread: liveTopic}),
 				f.message(chatRetentionSeed{created: recent, channel: "web", conv: api.NewUUID(), thread: linkedTopic}), // re-keyed elsewhere
 			}
 
@@ -138,6 +140,10 @@ func TestChatRetention_DeletedConversationsSQLite(t *testing.T) {
 			assert.Equal(t, int64(len(purge)), got.DeletedConv)
 			assert.Zero(t, got.Main, "nothing is older than the window")
 			assert.Equal(t, int64(len(purge)), got.Mentions)
+			assert.Equal(t, int64(len(purge)), got.Reactions)
+			assert.Equal(t, int64(len(purge)), got.ReactionRevs)
+			assert.Equal(t, int64(len(purge)), got.ReactionEvents)
+			assert.Equal(t, int64(len(purge)), got.MessageRecipients)
 			assert.Equal(t, 30, run.Policy.DeletedConversationGraceDays)
 			assert.WithinDuration(t, now.Add(-30*day), run.Policy.GraceCutoff, time.Minute)
 			if !tt.window {
@@ -265,8 +271,8 @@ func (f *chatRetentionHubFixture) dms() map[string]chatDMEntry {
 
 // TestChatRetention_ListsAndUnreadAfterPurgeSQLite covers design §8.5 and
 // §8.6 after a purge:
-//   - a DM whose messages are all purged is still listed, with no preview
-//     line, its last_activity_at kept, and no unread dot;
+//   - a DM whose messages are all purged is still listed, with no lastMessageId,
+//     its last_activity_at kept, and no unread dot;
 //   - a DM whose read watermark was purged but which has a newer message
 //     shows that message and is unread, until it is read;
 //   - an unread mention after a purged watermark still counts, and one
@@ -274,7 +280,6 @@ func (f *chatRetentionHubFixture) dms() map[string]chatDMEntry {
 func TestChatRetention_ListsAndUnreadAfterPurgeSQLite(t *testing.T) {
 	f := newChatRetentionHubFixture(t)
 	setChatRetentionSettings(t, f.srv, true, `{"enabled":true,"messages_retention_days":30,"sweep":{"pause_ms":0}}`)
-	require.True(t, f.srv.GetOperationalSettings().ConversationEnvelopeSwitch(), "the DM list reads by conversation")
 	now := time.Now().UTC()
 	old := now.Add(-40 * 24 * time.Hour)
 
@@ -316,7 +321,6 @@ func TestChatRetention_ListsAndUnreadAfterPurgeSQLite(t *testing.T) {
 	before := f.dms()
 	require.Contains(t, before, keyGone)
 	assert.Equal(t, g2, before[keyGone].LastMessageID)
-	assert.NotEmpty(t, before[keyGone].LastMessagePreview)
 	assert.True(t, before[keyGone].HasUnread)
 
 	f.srv.chatRetentionHandler()(f.ctx)
@@ -328,14 +332,15 @@ func TestChatRetention_ListsAndUnreadAfterPurgeSQLite(t *testing.T) {
 	require.Contains(t, after, keyGone, "a DM whose messages are all purged is still listed")
 	gone := after[keyGone]
 	assert.Empty(t, gone.LastMessageID)
-	assert.Empty(t, gone.LastMessagePreview, "no preview line")
-	assert.Empty(t, gone.LastMessageSender)
 	assert.True(t, gone.LastActivityAt.Equal(goneActivity), "last_activity_at kept: %v, want %v", gone.LastActivityAt, goneActivity)
 	assert.False(t, gone.HasUnread)
 
 	require.Contains(t, after, keyNew)
 	assert.Equal(t, n2, after[keyNew].LastMessageID)
-	assert.Equal(t, n1, after[keyNew].LastReadMessageID, "the purged watermark is not rewritten")
+	rsNew, err := f.wcs.GetReadState(f.ctx, f.alice.ID, keyNew)
+	require.NoError(t, err)
+	require.NotNil(t, rsNew)
+	assert.Equal(t, n1, rsNew.LastReadMessageID, "the purged watermark is not rewritten")
 	assert.True(t, after[keyNew].HasUnread, "a newer message after a purged watermark is unread")
 	require.NoError(t, f.wcs.SetReadState(f.ctx, f.alice.ID, keyNew, n2))
 	assert.False(t, f.dms()[keyNew].HasUnread)
@@ -348,4 +353,70 @@ func TestChatRetention_ListsAndUnreadAfterPurgeSQLite(t *testing.T) {
 	mentions, err = f.wcs.UnreadMentionKeys(f.ctx, f.alice.ID, []string{topicKey})
 	require.NoError(t, err)
 	assert.False(t, mentions[topicKey])
+}
+
+// TestChatRetention_DeleteTopicSweepSQLite verifies the identity-ownership
+// retention invariant: after DeleteTopic soft-deletes a topic and its linked
+// conversation atomically, a retention sweep past the grace period finds both
+// soft-deleted rows, purges their messages exactly once (no double-count
+// between deleted-conversations and deleted-topics passes), keeps the keeper
+// topic's messages, and leaves neither row live without the other.
+func TestChatRetention_DeleteTopicSweepSQLite(t *testing.T) {
+	f := newChatRetentionHubFixture(t)
+	now := time.Now().UTC()
+	day := 24 * time.Hour
+
+	keeperID := api.NewUUID()
+	topicID := api.NewUUID()
+	convID := api.NewUUID()
+	require.NoError(t, f.wcs.CreateTopic(f.ctx, WebChatTopic{
+		ID:        keeperID,
+		ProjectID: f.project.ID,
+		Name:      "keeper",
+		CreatedBy: f.alice.ID,
+		CreatedAt: now.Add(-60 * day),
+	}))
+	require.NoError(t, f.wcs.CreateTopic(f.ctx, WebChatTopic{
+		ID:             topicID,
+		ProjectID:      f.project.ID,
+		Name:           "doomed",
+		ConversationID: convID,
+		CreatedBy:      f.alice.ID,
+		CreatedAt:      now.Add(-60 * day),
+	}))
+	keeperConvID, err := f.wcs.GetTopicConversationID(f.ctx, keeperID)
+	require.NoError(t, err)
+
+	mConv := f.message(chatRetentionSeed{created: now.Add(-time.Hour), channel: "web", conv: convID, thread: topicID})
+	mKeep := f.message(chatRetentionSeed{created: now.Add(-time.Hour), channel: "web", conv: keeperConvID, thread: keeperID})
+
+	require.NoError(t, f.wcs.DeleteTopic(f.ctx, topicID))
+
+	// Both webchat_topic and conversations must now have deleted_at set.
+	snap := hubReadIdentitySnapshot(t, f.db, "sqlite", topicID, convID)
+	require.NotNil(t, snap.topicDeletedAt, "webchat_topic.deleted_at must be set by DeleteTopic")
+	require.NotNil(t, snap.convDeletedAt, "conversations.deleted_at must be set by DeleteTopic")
+
+	// Run the retention sweeper with a clock past the default 30-day grace window.
+	cfg := opsettings.DefaultChatRetentionConfig()
+	cfg.Enabled, cfg.PauseMS = true, 0
+	sweepNow := now.Add(35 * day)
+	sw := newChatRetentionSweeper(f.crs)
+	res, err := sw.RunTick(f.ctx, newChatRetentionPolicy(true, cfg, sweepNow))
+	require.NoError(t, err)
+	assert.True(t, res.DeletedDone)
+
+	// Messages of the deleted topic/conversation are purged exactly once; keeper stays.
+	assert.False(t, f.exists(mConv), "conversation-stamped message must be purged")
+	assert.True(t, f.exists(mKeep), "keeper topic message must survive")
+	assert.Equal(t, int64(1), res.Purged.DeletedConv, "messages must be counted once across conversation+topic passes")
+	assert.Equal(t, chatRetentionNoOrphans(), chatRetentionOrphans(t, f.db))
+
+	// Neither row is left live without the other after the sweep.
+	after := hubReadIdentitySnapshot(t, f.db, "sqlite", topicID, convID)
+	assert.NotNil(t, after.topicDeletedAt, "webchat_topic stays soft-deleted")
+	assert.NotNil(t, after.convDeletedAt, "conversations stays soft-deleted")
+	keeperAfter := hubReadIdentitySnapshot(t, f.db, "sqlite", keeperID, keeperConvID)
+	assert.Nil(t, keeperAfter.topicDeletedAt, "keeper topic remains live")
+	assert.Nil(t, keeperAfter.convDeletedAt, "keeper conversation remains live")
 }

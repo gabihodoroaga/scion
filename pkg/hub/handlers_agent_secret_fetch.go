@@ -18,6 +18,8 @@ import (
 	"log/slog"
 	"net/http"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
+	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -70,6 +72,39 @@ func (s *Server) handleAgentSecretFetch(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	if s.secretBackend == nil {
+		writeError(w, http.StatusServiceUnavailable, ErrCodeUnavailable,
+			"secret storage is not configured on this Hub", nil)
+		return
+	}
+
+	ctx := r.Context()
+	ident := GetAgentIdentityFromContext(ctx)
+	correlationID := newMaterialCorrelationID()
+	agentSecretsOn := s.experimentEnabled(experiments.AgentSecrets)
+
+	facts, reason, status := s.materialRuntimePrecheckOpts(ctx, ident, !agentSecretsOn)
+	if status != 0 {
+		event := s.buildMaterialSelectionEvent(ctx, "fetch", correlationID, nil, reason, nil)
+		s.logMaterialSelection(ctx, event)
+
+		if status == http.StatusInternalServerError {
+			writeError(w, status, ErrCodeRuntimeError, agentSecretAccessErrorMessage, nil)
+			return
+		}
+		writeError(w, status, ErrCodeForbidden, agentSecretAccessDeniedMessage, nil)
+		return
+	}
+
+	// A nil or absent authz service fails the whole request closed (a
+	// per-item entitled_but_unavailable inside a 200 would not match that).
+	if s.authzService == nil {
+		event := s.buildMaterialSelectionEvent(ctx, "fetch", correlationID, facts, ReasonBackendError, nil)
+		s.logMaterialSelection(ctx, event)
+		writeError(w, http.StatusInternalServerError, ErrCodeRuntimeError, agentSecretAccessErrorMessage, nil)
+		return
+	}
+
 	r.Body = http.MaxBytesReader(w, r.Body, 64*1024) // 64 KB payload limit
 
 	var req secretFetchRequest
@@ -93,60 +128,44 @@ func (s *Server) handleAgentSecretFetch(w http.ResponseWriter, r *http.Request) 
 		"keys", req.Keys,
 	)
 
-	if s.secretBackend == nil {
-		writeError(w, http.StatusServiceUnavailable, ErrCodeUnavailable,
-			"secret storage is not configured on this Hub", nil)
-		return
-	}
-
-	ctx := r.Context()
-	ident := GetAgentIdentityFromContext(ctx)
-	correlationID := newMaterialCorrelationID()
-
-	facts, reason, status := s.materialRuntimePrecheck(ctx, ident)
-	if status != 0 {
-		event := s.buildMaterialSelectionEvent(ctx, "fetch", correlationID, nil, reason, nil)
-		s.logMaterialSelection(ctx, event)
-
-		if status == http.StatusInternalServerError {
-			writeError(w, status, ErrCodeRuntimeError, agentSecretAccessErrorMessage, nil)
-			return
-		}
-		writeError(w, status, ErrCodeForbidden, agentSecretAccessDeniedMessage, nil)
-		return
-	}
-
-	// A nil or absent authz service fails the whole request closed (a
-	// per-item entitled_but_unavailable inside a 200 would not match that).
-	if s.authzService == nil {
-		event := s.buildMaterialSelectionEvent(ctx, "fetch", correlationID, facts, ReasonBackendError, nil)
-		s.logMaterialSelection(ctx, event)
-		writeError(w, http.StatusInternalServerError, ErrCodeRuntimeError, agentSecretAccessErrorMessage, nil)
-		return
-	}
-
 	results := make([]secretFetchResult, 0, len(req.Keys))
 	items := make([]MaterialSelectionEventItem, 0, len(req.Keys))
 	var decisionCache projectDecisionCache
 
 	for _, key := range req.Keys {
-		item, sv, permission, detail := s.selectRuntimeMaterial(ctx, ident, facts, store.ScopeProject, key, &decisionCache)
+		var (
+			item       ItemResult
+			sv         *secret.SecretWithValue
+			permission string
+			detail     string
+		)
+		if agentSecretsOn {
+			agentItem, agentSV, agentPerm, agentDetail := s.selectRuntimeMaterial(ctx, ident, facts, store.ScopeAgent, key, &decisionCache)
+			if agentItem.Selected || agentItem.Allowed || agentItem.Reason == ReasonBackendError {
+				item, sv, permission, detail = agentItem, agentSV, agentPerm, agentDetail
+			} else {
+				// Not found at agent scope: fall back to project scope.
+				item, sv, permission, detail = s.selectRuntimeMaterial(ctx, ident, facts, store.ScopeProject, key, &decisionCache)
+			}
+		} else {
+			item, sv, permission, detail = s.selectRuntimeMaterial(ctx, ident, facts, store.ScopeProject, key, &decisionCache)
+		}
 		items = append(items, materialSelectionItem(item, permission, detail))
 
 		switch {
 		case item.Selected:
 			results = append(results, secretFetchResult{Key: key, Value: sv.Value, Status: "ok"})
-			s.logAgentSecretReadCompat(ctx, agent.Subject, facts.ProjectID, store.ScopeProject, facts.ProjectID, key, true, "", true, correlationID)
+			s.logAgentSecretReadCompatVersion(ctx, agent.Subject, facts.ProjectID, item.Scope, item.ScopeID, key, sv.Version, true, "", true, correlationID)
 		case item.Allowed || item.Reason == ReasonBackendError:
-			// The project-level decision allowed this item (or check 7 hit an
+			// The decision allowed this item (or check 7 hit an
 			// infrastructure error before deciding). Either way a backend
 			// fault or a check-9 record race confirms nothing about the key,
 			// so it is reported unavailable rather than not found.
 			results = append(results, secretFetchResult{Key: key, Status: "entitled_but_unavailable", Error: "secret unavailable"})
-			s.logAgentSecretReadCompat(ctx, agent.Subject, facts.ProjectID, store.ScopeProject, facts.ProjectID, key, false, item.Reason, true, correlationID)
+			s.logAgentSecretReadCompat(ctx, agent.Subject, facts.ProjectID, item.Scope, item.ScopeID, key, false, item.Reason, true, correlationID)
 		default:
 			results = append(results, secretFetchResult{Key: key, Status: "not_found", Error: "secret not found"})
-			s.logAgentSecretReadCompat(ctx, agent.Subject, facts.ProjectID, store.ScopeProject, facts.ProjectID, key, false, item.Reason, true, correlationID)
+			s.logAgentSecretReadCompat(ctx, agent.Subject, facts.ProjectID, item.Scope, item.ScopeID, key, false, item.Reason, true, correlationID)
 		}
 	}
 

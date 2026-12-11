@@ -155,7 +155,7 @@ func TestDeletionInfo_MatchesStoreJSON(t *testing.T) {
 
 	now := time.Date(2026, 10, 3, 10, 0, 0, 0, time.UTC)
 	blocks := true
-	in := store.DeletionInfo{State: "failed", Code: "in_doubt", Error: "e", Soft: true, Claim: 7, StartedAt: now, LeaseExpiresAt: &now, ExpiresAt: &now, Stage: store.DeletionStageFinalizing, BlocksStart: &blocks}
+	in := store.DeletionInfo{State: "failed", Code: "in_doubt", Error: "e", Soft: true, Claim: 7, StartedAt: now, LeaseExpiresAt: &now, ExpiresAt: &now, Stage: store.DeletionStageFinalizing, BlocksStart: &blocks, CanForceDelete: true}
 	data, err := json.Marshal(in)
 	require.NoError(t, err)
 	var out DeletionInfo
@@ -271,6 +271,15 @@ func TestWaitForAgentDeletion_Outcomes(t *testing.T) {
 			wantPolls: 4,
 		},
 		{
+			name:      "404 before any read cannot observe",
+			steps:     []getStep{{err: apiErr(http.StatusNotFound)}},
+			want:      DeletionUnobservable,
+			wantPolls: 1,
+			check: func(t *testing.T, r DeletionWaitResult) {
+				assert.True(t, apiclient.IsNotFoundError(r.Err))
+			},
+		},
+		{
 			name:      "403 cannot observe",
 			steps:     []getStep{{agent: deleting()}, {err: apiErr(http.StatusForbidden)}},
 			want:      DeletionUnobservable,
@@ -309,15 +318,15 @@ func TestWaitForAgentDeletion_Outcomes(t *testing.T) {
 		},
 		{
 			name:      "408 and 429 are retried",
-			steps:     []getStep{{err: apiErr(http.StatusRequestTimeout)}, {err: apiErr(http.StatusTooManyRequests)}, {err: apiErr(http.StatusNotFound)}},
+			steps:     []getStep{{err: apiErr(http.StatusRequestTimeout)}, {err: apiErr(http.StatusTooManyRequests)}, {agent: deleting()}, {err: apiErr(http.StatusNotFound)}},
 			want:      DeletionConfirmed,
-			wantPolls: 3,
+			wantPolls: 4,
 		},
 		{
 			name:      "transient errors keep polling",
-			steps:     []getStep{{err: apiErr(http.StatusBadGateway)}, {err: errors.New("connection reset")}, {err: apiErr(http.StatusNotFound)}},
+			steps:     []getStep{{err: apiErr(http.StatusBadGateway)}, {err: errors.New("connection reset")}, {agent: deleting()}, {err: apiErr(http.StatusNotFound)}},
 			want:      DeletionConfirmed,
-			wantPolls: 3,
+			wantPolls: 4,
 		},
 		{
 			name:      "timeout while still deleting",

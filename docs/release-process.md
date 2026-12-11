@@ -75,16 +75,19 @@ immutable identifiers for published builds.
 1. Develop and merge changes on `main`. Nightlies are tagged from `main` every day.
 2. Cut a new release line from `main` with `cut-preview.sh`. This creates the next
    `release/vX.Y` branch and its first `vX.Y.0-preview.1` tag.
-3. Every Friday, the weekly preview workflow fast-forwards `release/vX.Y` to the most recent
-   nightly that passed CI and tags the next `vX.Y.0-preview.N`. The release branch is not frozen
-   when it is cut; it follows `main` one tested nightly at a time.
+3. Every Friday, when a newer nightly that passed CI exists, the weekly preview workflow
+   fast-forwards `release/vX.Y` to the most recent one and tags the next `vX.Y.0-preview.N`
+   (otherwise it tags nothing). The release branch is not frozen when it is cut; it follows `main`
+   one tested nightly at a time.
 4. To stabilize before stable, freeze the line: land fixes on `main` and cherry-pick them to the
    release branch. A cherry-pick makes the branch diverge from `main`, so the weekly workflow
    stops fast-forwarding it and fails loudly instead. During the freeze, tag each candidate with
    `bump-preview.sh`.
 5. Once the latest preview is approved, promote it to stable with `promote-stable.sh`. Promotion
-   tags the exact tested release-branch commit without a pre-release suffix. Then cut the next
-   release line.
+   tags the exact tested release-branch commit without a pre-release suffix and, in the same
+   atomic push, creates the next `release/vX.(Y+1)` branch. The weekly preview workflow then tags
+   `vX.(Y+1).0-preview.1` on it once a newer nightly passes CI (see
+   [Promote a preview to stable](#promote-a-preview-to-stable)).
 
 ## Operator runbook
 
@@ -154,7 +157,7 @@ weekly fast-forward.
 ### Promote a preview to stable
 
 ```bash
-./scripts/release/promote-stable.sh [--dry-run] [release-branch]
+./scripts/release/promote-stable.sh [--dry-run] [--no-next-branch] [release-branch]
 ```
 
 [`promote-stable.sh`](../scripts/release/promote-stable.sh) also selects the highest versioned
@@ -164,7 +167,43 @@ release branch when no branch is provided. It:
 2. Finds the highest preview tag for the selected release line.
 3. Verifies that the preview tag and the remote release branch HEAD point to the same commit.
 4. Removes the `-preview.N` suffix to derive the stable `vX.Y.Z` tag.
-5. Verifies that the stable tag does not already exist, then creates and pushes it.
+5. Verifies that the stable tag does not already exist.
+6. Selects the next release branch, `release/vX.(Y+1)`, and refuses if it already exists on
+   `origin`. Its base commit is:
+   - the stable commit, when the newest `nightly-YYYYMMDD` tag on `origin/main` contains it (the
+     normal case: the release branch was only fast-forwarded to nightlies);
+   - otherwise that newest nightly (the release branch has freeze cherry-picks, or its head is
+     newer than the newest nightly).
+
+   The base is never newer than the newest nightly, so the weekly workflow can fast-forward the
+   branch. If no nightly is reachable from `origin/main`, the script refuses.
+7. Shows the stable tag and commit, and the next branch with its base commit and the rule that
+   chose it, then asks for confirmation.
+8. Creates the stable tag and pushes it together with the next branch in one
+   `git push --atomic`: either both refs are created on `origin` or neither is. The branch push
+   carries an empty lease, so it is refused if the branch appeared on `origin` after step 6.
+
+No preview tag is created for the next line. The weekly preview workflow only takes a nightly
+that the branch does not already contain, so `vX.(Y+1).0-preview.1` is tagged on the first run
+after a nightly newer than the base commit has passed CI. To get it sooner, either:
+
+- dispatch the [weekly preview workflow](#weekly-preview-roll-forward) by hand. This tags
+  `vX.(Y+1).0-preview.1` at once only when a nightly on `main` is newer than the base commit,
+  which is the case when the stable commit is older than the newest nightly. When the base is the
+  newest nightly (the stable commit is that nightly, or the second base rule applied), a dispatch
+  tags nothing until the next nightly passes CI. The script prints which case applies after the
+  promotion; or
+- promote with `--no-next-branch` (only the stable tag is pushed), then run `cut-preview.sh`,
+  which cuts `release/vX.(Y+1)` and its first preview from `main` HEAD.
+
+A major-version bump (for example `v0.x` to `v1.0`) uses `--no-next-branch`; then cut the new
+line by hand.
+
+Do not run `cut-preview.sh` after a promotion that created the next branch: it always cuts the
+line after the highest existing branch, so it would create `release/vX.(Y+2)`.
+
+`--dry-run` prints both refs and pushes nothing. Its tests run with
+`./scripts/release/test-promote-stable.sh`.
 
 The commit equality check prevents promotion when fixes on the release branch have not yet been
 published and tested as a preview. If it fails, publish another preview before promoting.
@@ -282,28 +321,181 @@ notifications without implementing a separate release-discovery path.
 [`build-release.yml`](../.github/workflows/build-release.yml) runs when a stable, preview,
 release-candidate, or nightly tag is pushed. It:
 
-1. Builds the web UI and cross-compiles Scion for all supported platforms.
-2. Builds the Linux plugin binaries.
-3. Packages and uploads the build artifacts.
-4. Generates a `SHA256SUMS` checksums file covering every published asset.
-5. Creates a GitHub release and marks non-stable channels as pre-releases. Preview, rc and
-   stable releases link the docs release notes page for the tag and list the pull requests
-   since the previous release in the same channel (see [Release notes](#release-notes)).
-6. Force-updates the matching `stable`, `preview`, or `nightly` channel branch.
-7. Updates the corresponding channel in `LATEST.json` on `main`.
-8. For preview tags only, calls [`publish-homebrew.yml`](../.github/workflows/publish-homebrew.yml)
-   (see [Homebrew publishing](#homebrew-publishing)).
+1. Verifies that `pkg/version.DowngradeFloor` is not dated after the release's UTC date (see
+   [Downgrade floor guard](#downgrade-floor-guard)).
+2. Builds the web UI, cross-compiles Scion for all supported platforms, and builds `sciontool`
+   for Linux.
+3. Builds the Linux plugin binaries.
+4. Packages and uploads the build artifacts.
+5. Generates a `SHA256SUMS` checksums file covering every published asset.
+6. Creates the GitHub release as a **draft** with every asset, and marks non-stable channels as
+   pre-releases. Preview, rc and stable releases link the docs release notes page for the tag
+   and list the pull requests since the previous release in the same channel (see
+   [Release notes](#release-notes)).
+7. Calls [`docs-snapshot.yml`](../.github/workflows/docs-snapshot.yml) to build and attach a
+   versioned documentation tarball (`scion-docs-<tag>.tar.gz` and `.sha256`) to the draft
+   (see [Versioned documentation snapshots](#versioned-documentation-snapshots)).
+8. Publishes the release (`publish-release`; stable releases become "latest"), even if the docs
+   snapshot failed, then force-updates the matching `stable`, `preview`, or `nightly` channel
+   branch. See [Immutable releases](#immutable-releases).
+9. After publishing, updates the corresponding channel in `LATEST.json` on `main`.
+10. After publishing, for stable, release-candidate, and preview tags (skipping nightly), calls
+    [`publish-homebrew.yml`](../.github/workflows/publish-homebrew.yml) (see
+    [Homebrew publishing](#homebrew-publishing)), with `publish_formula` enabled only for preview
+    tags.
 
-Release-candidate tags route to the preview branch and preview manifest entry. They are not
-published to Homebrew.
+Release-candidate tags route to the preview branch and preview manifest entry. Stable,
+release-candidate, and preview tags all publish container images to `ghcr.io/homebrew-scion`; only
+preview tags update the `homebrew-scion` tap formula.
+
+### Immutable releases
+
+The repository runs with GitHub **release immutability** (Settings > General >
+Releases > Enable release immutability; an organization policy can also enable it). It applies to
+every release published after it is enabled, nightlies included. Once a release is published,
+its tag cannot move and its assets cannot be added, replaced or removed. A release can still be
+deleted (the nightly cleanup does this), but its tag name can never be reused.
+
+So everything a release carries is attached while it is a draft: `build-release.yml` creates the
+draft with the binaries and `SHA256SUMS`, `docs-snapshot.yml` adds the docs tarball to the draft,
+and only then does `publish-release` publish it. Consequences:
+
+- If the docs snapshot fails, the release is still published, without a docs tarball, and that
+  cannot be fixed afterwards. For a stable release, Pages assembly falls back to a published
+  preview or release-candidate snapshot on the exact same commit SHA when one exists; otherwise the
+  versioned docs site lacks that release.
+- A manual `docs-snapshot.yml` run (backfill) needs a published release and works only for
+  releases published before immutability was enabled.
+- If a run fails after `Create Release` succeeded, rerun the failed jobs: `publish-release`
+  publishes the existing draft, and does nothing for a release that is already published. If
+  `Create Release` itself failed partway, delete the leftover draft before rerunning: the action
+  updates an existing draft in place, and that update can drop the generated release notes.
+- Release immutability is enabled (since 2026-12-07). Enable it on a new repository only once
+  this draft flow is on `main` and one release (for example the next nightly) has gone through
+  it. The older flow published first and attached the docs snapshot afterwards, which
+  immutability refuses.
+- **A tag push runs `build-release.yml` from the tagged commit, not from `main`.** A tag on a
+  commit older than the draft flow (GoogleCloudPlatform/scion#6643, merged 2026-12-06) builds
+  with the old flow, so its docs snapshot is refused and lost for good. This happened to
+  `v0.4.0`, promoted from a 2026-12-04 preview; Pages assembly now serves the same-commit
+  preview snapshot for it. Before tagging an old commit (a patch release on an old line, or a
+  promotion of an old preview), check that `.github/workflows/build-release.yml` at that commit
+  has the `publish-release` job; if not, cherry-pick the draft flow onto the release branch
+  first. `promote-stable.sh` requires the newest preview tag to be the branch head, so cut a new
+  preview there with `bump-preview.sh` before promoting.
+
+### Downgrade floor guard
+
+[`check-downgrade-floor.sh`](../scripts/release/check-downgrade-floor.sh) prevents cutting a
+release whose `pkg/version.DowngradeFloor` is dated later than the release itself. A preview,
+release-candidate, or stable release published before its own `nightly-YYYYMMDD` floor date sorts
+below the floor in `pkg/version/update.BelowFloor` and is refused as a downgrade target
+(`below_downgrade_floor`).
+
+The guard runs automatically in three places:
+
+- [`build-release.yml`](../.github/workflows/build-release.yml) runs it as a pre-flight gate before
+  building binaries or publishing any GitHub release (covering manual tag pushes as well as
+  workflow-dispatched cuts).
+- [`build-preview-weekly.yml`](../.github/workflows/build-preview-weekly.yml) runs it against the
+  selected nightly commit (`--ref <sha>`) before pushing the release branch fast-forward and
+  preview tag.
+- [`build-nightly.yml`](../.github/workflows/build-nightly.yml) runs it against `HEAD` before
+  creating and pushing the `nightly-YYYYMMDD` tag.
+
+For preview, release-candidate, and stable tags, the guard compares the floor date against the
+current UTC date (or `--date DATE`). For `nightly-YYYYMMDD[.N]` tags, it compares against the
+date embedded in the tag itself, matching `BelowFloor`'s same-channel comparison. To run a local
+check or dry run before tagging:
+
+```bash
+./scripts/release/check-downgrade-floor.sh v0.4.0-preview.4
+./scripts/release/check-downgrade-floor.sh --ref <sha> --date 2026-11-20T15:18Z v0.4.0-preview.3
+```
+
+Its tests run with `./scripts/release/test-check-downgrade-floor.sh` (also included in
+`make check-custom`).
+
+### Versioned documentation snapshots
+
+The documentation site (`https://googlecloudplatform.github.io/scion/`) serves `main` at the root
+`/scion/<slug>/` path alongside immutable tag snapshots under `/scion/<tag>/<slug>/`:
+
+| Path | Content |
+|------|---------|
+| `/scion/<slug>/` | Latest documentation from `main` (default channel) |
+| `/scion/<tag>/<slug>/` | Immutable snapshot built from `<tag>` (`DOCS_BASE=/scion/<tag>`) |
+| `/scion/main/`, `/scion/stable/`, `/scion/preview/`, `/scion/nightly/` | HTML redirects to the latest `/overview/` page in each channel |
+| `/scion/versions.json` | Channel and version manifest read by the header selectors and outdated-version banner |
+| `/scion/release-notes/**`, `/scion/landing/` | Global pages served from `main` so links in GitHub Release bodies never 404 |
+
+Publishing a versioned snapshot splits across two workflows because the `github-pages` environment
+accepts deployments only from `refs/heads/main`:
+
+1. **Snapshot build (`docs-snapshot.yml`):** Called by `build-release.yml` while the GitHub
+   release is still a draft (or dispatched manually for an already published release; see
+   [Immutable releases](#immutable-releases)). [`build-release-snapshot.sh`](../scripts/docs/build-release-snapshot.sh)
+   extracts `docs-site/` from `refs/tags/<tag>`, builds the static site with
+   `DOCS_BASE=/scion/<tag> DOCS_CHANNEL=<channel> DOCS_VERSION=<tag>`, verifies with
+   `verify-snapshot-links.mjs` that no unprefixed `/scion/` internal links leaked into the HTML, and
+   uploads `scion-docs-<tag>.tar.gz` and `scion-docs-<tag>.tar.gz.sha256` to the tag's GitHub
+   release.
+2. **Pages assembly (`docs.yml`):** Triggered on pushes to `main` touching `docs-site/` or
+   `scripts/docs/`, on `workflow_dispatch`, and via `workflow_run` when `Build Multi-Arch Release`,
+   `Nightly Release`, `Weekly Preview Release`, or `Build Docs Snapshot` completes with a
+   succeeded `Build and Upload Docs Snapshot` job. [`assemble-pages.mjs`](../docs-site/scripts/assemble-pages.mjs)
+   builds `main`, downloads and verifies SHA-256 checksums and tar paths for all retained release
+   snapshots, writes `/scion/versions.json` and `/scion/{main,stable,preview,nightly}/index.html`,
+   and deploys the combined artifact from `main`.
+
+**Retention policy.** `assemble-pages.mjs` retains:
+
+- **Stable:** all non-draft `vX.Y.Z` releases that carry snapshot assets. If a published `vX.Y.Z`
+  release lacks its own snapshot assets (for example, an immutable release whose snapshot upload
+  failed or that predated the draft-then-publish flow), `assemble-pages.mjs` falls back to a
+  published `vX.Y.Z-preview.N` or `vX.Y.Z-rc.N` release on the exact same commit SHA that carries
+  verified snapshot assets: it extracts that snapshot at `/scion/<preview-tag>/` with the same
+  SHA-256 and tar safety checks, lists `vX.Y.Z` under Stable in `/scion/versions.json` pointing to
+  `/scion/<preview-tag>`, and writes redirects at `/scion/stable/` and `/scion/vX.Y.Z/`. The
+  promoted preview is still pruned from the Preview channel. If no preview or release-candidate
+  snapshot exists for that exact commit SHA, the stable release is omitted rather than matched to an
+  unrelated commit.
+- **Preview:** the single most recent active `vX.Y.Z-preview.N` or `vX.Y.Z-rc.N` release overall,
+  across all unreleased lines (`maxActivePreviews = 1`). Pre-releases are pruned automatically once
+  their target `vX.Y.Z` is promoted to `stable` (or when a `.0` preview line is superseded by a stable
+  release on the same or higher minor line), even if the older stable release predates docs snapshots.
+- **Nightly:** `nightly-YYYYMMDD` releases from the last 14 days (matching nightly release cleanup).
+
+**Backfilling or rerunning snapshots.** `assemble-pages.mjs` fails closed if a retained release's
+tarball and `.sha256` checksum do not match. To attach snapshots to historical releases (such as
+`v0.3.0` and `v0.4.0-preview.2`) or, for releases published before [release immutability](#immutable-releases) was enabled,
+repair an interrupted asset upload, dispatch
+`docs-snapshot.yml` from `main` with one or more space- or comma-separated tags:
+
+```bash
+gh workflow run docs-snapshot.yml -R GoogleCloudPlatform/scion \
+  -f tags="v0.3.0 v0.4.0-preview.2"
+```
+
+For tags created before native docs versioning landed,
+[`prepare-legacy-snapshot.mjs`](../docs-site/scripts/prepare-legacy-snapshot.mjs) automatically
+overlays the current versioning UI and Sätteri link-rewriter shell onto the extracted tag while
+preserving that tag's own Markdown content, sidebar, and redirects. To test a snapshot build
+locally:
+
+```bash
+./scripts/docs/build-release-snapshot.sh --tag v0.3.0 --out-dir /tmp/scion-docs-out
+```
 
 ### Nightly scheduling workflow
 
 [`build-nightly.yml`](../.github/workflows/build-nightly.yml) runs on a daily 03:00 UTC schedule
 (7:00 PM Pacific the previous evening) or by manual dispatch. It compares `main` with the latest
-nightly tag and pushes a new dated tag only when new commits exist. That tag starts
-`build-release.yml`, which builds and publishes the nightly release. After creating a new nightly
-tag, the workflow deletes nightly GitHub releases and tags older than 14 days.
+nightly tag, verifies `pkg/version.DowngradeFloor` is not dated after the new tag
+([Downgrade floor guard](#downgrade-floor-guard)), and pushes a new dated tag only when new
+commits exist. That tag starts `build-release.yml`, which builds and publishes the nightly
+release. After creating a new nightly tag, the workflow deletes nightly GitHub releases and tags
+older than 14 days.
 
 GitHub cron schedules are UTC-only, so the nightly and weekly preview schedules are adjusted by
 hand at each daylight saving change to keep 7:00 PM and 7:00 AM Pacific. The 03:00 and 15:00 UTC
@@ -333,30 +525,78 @@ times are for Pacific standard time; when daylight saving starts in March, rever
    first, then the highest `N` within it, both compared numerically, or `vX.Y.0-preview.1` if
    there is none. It fails if that tag exists or if that `vX.Y.Z` has already been promoted to
    stable.
-6. Pushes the fast-forward of `release/vX.Y` and the new tag in one atomic push (a plain push,
-   which the remote rejects unless the branch update is a fast-forward).
-7. Calls `build-release.yml` with the tag, because tags pushed with `GITHUB_TOKEN` do not start
-   other workflows. The build publishes the pre-release, moves the `preview` branch and updates
-   `LATEST.json`.
+6. Verifies `pkg/version.DowngradeFloor` at the chosen commit is not dated after the current UTC
+   date ([Downgrade floor guard](#downgrade-floor-guard)).
+7. Pushes the fast-forward of `release/vX.Y` and the new tag in one atomic push (a plain push,
+   which the remote rejects unless the branch update is a fast-forward), over SSH with the
+   `RELEASE_DEPLOY_KEY` deploy key ([The deploy key](#the-deploy-key)).
+8. The tag push starts `build-release.yml` through its `push: tags` trigger (a tag pushed with a
+   deploy key starts workflows; one pushed with `GITHUB_TOKEN` would not). The build publishes the
+   pre-release, moves the `preview` branch, updates `LATEST.json` and publishes to Homebrew.
+
+#### The deploy key
+
+`GITHUB_TOKEN` cannot be granted the `workflows` permission, and GitHub refuses a push with it
+when the branch update brings in changes under `.github/workflows/` (since the 2026-11-27 run;
+the 2026-11-20 run with similar changes was accepted). A deploy key with write access is not
+subject to that check, so the job pushes with one. It is scoped to this repository and is not tied
+to a person. A repository admin sets it up once:
+
+1. Generate a key pair locally: `ssh-keygen -t ed25519 -N '' -C 'scion weekly preview push' -f
+   scion-release-key`.
+2. Settings > Deploy keys > Add deploy key: paste `scion-release-key.pub` and tick **Allow write
+   access**. (If the button is missing, the organization disables deploy keys.)
+3. Settings > Environments > New environment `release`, with deployment branches **selected only:
+   `main`**, before adding the secret. Add the environment secret `RELEASE_DEPLOY_KEY` with the
+   contents of `scion-release-key`, never as a repository secret. Then delete both local files.
+
+The key can push any branch or tag that rulesets allow: the `main` ruleset (pull request
+required) still applies, because deploy keys do not bypass rulesets unless added as bypass actors.
+If a tag ruleset limits who can create `v*` tags, add the deploy key as a bypass actor for it.
+Rotate the key by adding a new one, replacing the secret, then deleting the old key. Without the
+secret the workflow fails in its first step.
 
 ### Homebrew publishing
 
-The `homebrew-scion` tap (`brew install homebrew-scion/scion/scion`) follows the preview channel.
-After `build-release.yml` publishes a `vX.Y.Z-preview.N` release, its `publish-homebrew` job calls
-[`publish-homebrew.yml`](../.github/workflows/publish-homebrew.yml), which:
+The `homebrew-scion` tap formula (`brew install homebrew-scion/scion/scion`) follows the preview
+channel only, while `ghcr.io/homebrew-scion` publishes release-tagged container images for
+**stable** (`vX.Y.Z`), **release-candidate** (`vX.Y.Z-rc.N`), and **preview** (`vX.Y.Z-preview.N`)
+releases (never `nightly-*`). After `build-release.yml` publishes any of those releases, its
+`publish-homebrew` job calls
+[`publish-homebrew.yml`](../.github/workflows/publish-homebrew.yml) (with `publish_formula: true`
+for preview tags and `false` for stable and rc tags), which:
 
-1. Checks that the tag is a preview tag and that the `HOMEBREW_SCION_TOKEN` secret is set. Without
-   the secret it skips both steps below with a notice and does not fail the release.
+1. Checks that the tag matches `vX.Y.Z`, `vX.Y.Z-rc.N`, or `vX.Y.Z-preview.N` (no leading zeros)
+   and that the `HOMEBREW_SCION_TOKEN` secret is set. Without the secret the job fails with an
+   error and skips both steps below. The release itself is already published, so only the
+   `Publish to Homebrew` job is red; see "Rerunning a failed publish" below.
 2. Checks out the release tag. The "Verify checkout is the release tag" step fails the job unless
    `git describe --tags --exact-match` prints exactly the tag and the tree's `hack/version.sh`
-   stamps exactly that tag, so the images never carry binaries that report `dev`. The job then
-   runs `image-build/scripts/build-images.sh --registry
-   ghcr.io/homebrew-scion --target all --tag <tag> --platform all --push`. One job builds the whole
-   image chain for amd64 and arm64 (arm64 under QEMU), without a build cache. **Expect it to take
-   about 1.5 to 3 hours**; the job times out after 6 hours.
-3. When the images were pushed, regenerates `Formula/scion.rb` with
+   stamps exactly that tag, so built images never carry binaries that report `dev`. It then logs in
+   to `ghcr.io` and publishes every image in `resolve_targets all` to `ghcr.io/homebrew-scion`:
+   - **Preview tags (`vX.Y.Z-preview.N`):** runs `image-build/scripts/build-images.sh --registry
+     ghcr.io/homebrew-scion --target all --tag <tag> --platform all --push`. One job builds the
+     whole image chain for amd64 and arm64 (arm64 under QEMU), without a build cache. **Expect it
+     to take about 1.5 to 3 hours**; the job times out after 6 hours.
+   - **Stable (`vX.Y.Z`) and release-candidate (`vX.Y.Z-rc.N`) tags:** runs
+     [`retag-homebrew-images.sh`](../scripts/release/retag-homebrew-images.sh) to find existing
+     `vX.Y.Z-rc.N` or `vX.Y.Z-preview.N` tags pointing to the exact same commit (preferring the
+     matching `vX.Y.Z` base, highest semver, and `rc` over `preview`), verifies every catalog image
+     (`resolve_targets all`) exists on `ghcr.io/homebrew-scion` at that source tag, and retags each
+     verified manifest digest to `:<tag>` (and creates `:<short-sha>` if missing) via
+     `docker buildx imagetools create`. Retagging skips disk cleanup and QEMU and finishes in under
+     a minute. If no same-commit preview/rc tag exists, or any catalog image is missing at the
+     source tag, the workflow logs a notice and falls back automatically to the full multi-arch
+     `build-images.sh` build above.
+   - **Anonymous pull verification (both paths):** after retagging or building, verifies that every
+     catalog image in `resolve_targets all` responds HTTP 200 to an anonymous GHCR manifest request
+     at `:<tag>`.
+3. For **preview tags only** (`is_preview == 'true'` and `publish_formula` is true), after the
+   images job succeeds (or is skipped), regenerates `Formula/scion.rb` with
    [`update-homebrew-formula.sh`](../scripts/release/update-homebrew-formula.sh) and commits it to
-   `homebrew-scion/homebrew-scion`. If the image build fails, the formula is not updated.
+   `homebrew-scion/homebrew-scion`. If the image build fails, the formula is not updated. Even a
+   manual `workflow_dispatch` on a stable or rc tag with default `publish_formula: true` skips the
+   formula job so the tap stays preview-only.
 
 The formula installs the upstream release tarballs (`scion-{darwin,linux}-{amd64,arm64}.tar.gz`)
 with the sha256 values from the release's `SHA256SUMS`; nothing is rebuilt. It installs only
@@ -364,18 +604,26 @@ with the sha256 values from the release's `SHA256SUMS`; nothing is rebuilt. It i
 the onboarding wizard on first start.
 
 Images are tagged only with the release tag, for example
-`ghcr.io/homebrew-scion/scion-claude:v0.3.0-preview.5`, plus the immutable `:<short-sha>` tag that
-`build-images.sh` always adds. Preview publishing never moves `:latest` and adds no `:preview` tag.
-A release build of Scion (`vX.Y.Z`, `vX.Y.Z-preview.N` or `vX.Y.Z-rc.N`) pulls the images tagged
-with its own version when `image_tag` is unset (the `hub.image_tag_version_default` experiment, on
-by default), so a Homebrew install pulls exactly the images this job pushes. Development and
-nightly builds, and an `image_tag` of `latest`, keep `:latest`, which in `ghcr.io/homebrew-scion`
-is an old v0.2 image (harnesses added since have no `:latest` there at all). The version comes
-from the build's version stamp only: a build of a tagged commit with local changes counts as that
-release. The formula caveats name the release-tagged images.
+`ghcr.io/homebrew-scion/scion-claude:v0.4.0` or
+`ghcr.io/homebrew-scion/scion-claude:v0.4.0-preview.6`, plus the immutable `:<short-sha>` tag that
+`build-images.sh` always adds (and `retag-homebrew-images.sh` ensures is present). Publishing to
+`ghcr.io/homebrew-scion` never moves `:latest` and adds no `:preview` or `:stable` channel tags.
+A release build of Scion (`vX.Y.Z`, `vX.Y.Z-preview.N`, `vX.Y.Z-rc.N` or `nightly-YYYYMMDD`) pulls
+the images tagged with its own version when `image_tag` is unset (the `hub.image_tag_version_default`
+experiment, on by default), so Homebrew and release-tarball installs pull the matching images this
+job publishes. Development builds, and an `image_tag` of `latest`, keep `:latest`, which in
+`ghcr.io/homebrew-scion` is an old v0.2 image (harnesses added since have no `:latest` there at
+all). The version comes from the build's version stamp only: a build of a tagged commit with local
+changes counts as that release. The formula caveats name the release-tagged images.
 Operators who move to a release build while their custom `image_registry` holds only `:latest`
 images must opt out (`image_tag: latest`, or disable `hub.image_tag_version_default`) or push
 images tagged with the release version.
+
+**Version stamp caveat on retagged stable/rc images.** When a stable or rc tag retags the verified
+manifest digests of a same-commit preview/rc build, the binaries embedded inside those container
+images (such as `sciontool`) keep the source preview/rc tag's version stamp on that identical git
+commit (for example, `v0.4.0-preview.6`). If the run instead falls back to a full rebuild, the
+rebuilt container binaries are stamped with the stable or rc tag itself.
 
 **The secret.** `HOMEBREW_SCION_TOKEN` is used for both the tap commit and the ghcr push. Store it
 as a secret of a GitHub environment named `homebrew` in `GoogleCloudPlatform/scion`, not as a
@@ -383,15 +631,31 @@ repository secret; the three jobs of `publish-homebrew.yml` run in that environm
 admin creates the environment once (Settings > Environments) and configures it so that a run from
 an edited branch cannot read the secret:
 
-- **Deployment branches and tags:** selected only, with the branch `main` (scheduled weekly runs and
-  manual reruns) and the tag pattern `v*-preview.*` (tag-push builds).
-- **Tags:** limit who can create `v*` tags with a tag ruleset, because a pushed preview tag can
-  reach the environment.
+- **Deployment branches and tags:** selected only, with the branch `main` (manual reruns and
+  backfills) and the tag pattern `v*.*.*` (tag-push builds for stable, rc, and preview tags,
+  including weekly previews). GitHub Environment rules use `fnmatch` glob syntax (not regular
+  expressions); `v*.*.*` matches `vX.Y.Z`, `vX.Y.Z-rc.N`, and `vX.Y.Z-preview.N` while excluding
+  `nightly-*`, and `publish-homebrew.yml`'s `gate` job enforces the strict release-tag regex. (If
+  upgrading an existing environment that only allowed `v*-preview.*`, a repository admin must
+  update or add tag rules, for example replacing `v*-preview.*` with `v*.*.*`, before stable or rc
+  tag pushes can read `HOMEBREW_SCION_TOKEN`.)
+- **Tags:** limit who can create `v*` tags with a tag ruleset, because any matching pushed release
+  tag can reach the environment.
 - **Order:** add these rules before adding the secret. A run that references an environment that
   does not exist yet creates it without any rules.
 - **Environment secret only:** jobs in an environment also see repository secrets, so a
   `HOMEBREW_SCION_TOKEN` repository secret would bypass the branch and tag rules. Never add it at
   repository level.
+- **Callers pass the secret:** a reusable workflow sees an environment secret only when its caller
+  passes that secret, at every level of nesting. `build-release.yml` calls `publish-homebrew.yml`,
+  passing `HOMEBREW_SCION_TOKEN` by name (declared under `on.workflow_call.secrets`; the
+  environment's value takes precedence; `publish-homebrew.yml` marks it required). Weekly previews
+  and stable/rc tag promotions start `build-release.yml` from the tag push, so there is no caller
+  above it today. A new caller on the stable, rc, or preview path must pass it too. A direct caller
+  of `publish-homebrew.yml` that omits it fails before any job starts. A caller higher up the chain
+  that omits it passes an empty value, and the gate job fails. Pass it by name rather than with
+  `secrets: inherit`, which the GitHub Actions scan flags. A manual run of `publish-homebrew.yml`
+  from `main` is not nested, so it always sees the secret.
 - **Required reviewers (optional):** GitHub applies them to every run that uses the environment,
   not only to manual dispatches, so each of the three jobs then waits for approval, including on
   the scheduled weekly run.
@@ -410,26 +674,35 @@ single `env:` line, so the change is that line plus the token check in the gate 
 
 The images job's anonymous pull check fails on purpose when a new harness image is first published:
 its package starts private. An org admin makes it public in the `homebrew-scion` organization's
-package settings, then reruns the publish with images on, as below (it rebuilds and re-pushes every
-image, and the check runs again). A rerun with `publish_images=false` skips the check and publishes
-the formula with no pull check at all, so choose it knowingly.
+package settings, then reruns the publish with images on, as below (for preview tags it rebuilds
+and re-pushes every image; for stable/rc tags it retags from the same-commit preview/rc images, and
+the pull check runs again). A rerun with `publish_images=false` skips the check and (for preview
+tags) publishes the formula with no pull check at all, so choose it knowingly.
 
 **A red `Publish to Homebrew` job does not mean the release failed.** It runs after the GitHub
 release, channel branch and `LATEST.json` steps, and nothing is rolled back when it fails: the
 release is published, and only the Homebrew images or formula are missing or stale. Fix the cause
 and rerun the publish as below. Rerunning the whole release workflow is not needed.
 
-**Rerunning a failed publish.** Run the workflow by hand from `main` (the default; other branches
-cannot use the `homebrew` environment) with the tag. Turn off a step that already succeeded:
+**Rerunning a failed publish or backfilling a stable/rc release.** Run the workflow by hand from
+`main` (the default; other branches cannot use the `homebrew` environment) with the tag. Because
+the images job stages `scripts/release/` from the workflow's ref (`main` on manual runs), a manual
+dispatch can also backfill an older stable release such as `v0.4.0` even if that tag predates
+`retag-homebrew-images.sh`. Turn off a step that already succeeded:
 
 ```bash
-gh workflow run publish-homebrew.yml -R GoogleCloudPlatform/scion -f tag=v0.3.0-preview.5
-gh workflow run publish-homebrew.yml -R GoogleCloudPlatform/scion -f tag=v0.3.0-preview.5 \
+gh workflow run publish-homebrew.yml -R GoogleCloudPlatform/scion -f tag=v0.4.0
+gh workflow run publish-homebrew.yml -R GoogleCloudPlatform/scion -f tag=v0.4.0-preview.6
+gh workflow run publish-homebrew.yml -R GoogleCloudPlatform/scion -f tag=v0.4.0-preview.6 \
   -f publish_images=false
 ```
 
-The script refuses to replace a newer version already in the tap, so rerunning an older preview
-cannot move users backwards; it fails instead.
+For stable and rc tags, the formula job is skipped automatically even when `publish_formula` is
+left at its default (`true`). For preview tags, the formula script refuses to replace a newer
+version already in the tap, so rerunning an older preview cannot move users backwards; it fails
+instead.
+
+The retag helper's tests run with `./scripts/release/test-retag-homebrew-images.sh`.
 
 **Older Linux hosts.** On Linux hosts whose glibc is older than 2.39 or libstdc++ older than
 6.0.33 (Homebrew's own build baseline, for example Debian 12, Ubuntu 22.04 or RHEL 9), Homebrew
@@ -472,6 +745,13 @@ The main `scion` binary is published for:
 Linux and macOS artifacts are gzip-compressed tar archives (`.tar.gz`) containing `scion`. Windows
 artifacts are zip archives (`.zip`) containing `scion.exe`. The Telegram, Discord, Slack, and Teams
 plugins are built for Linux on both amd64 and arm64; plugin builds are not published for macOS.
+
+`sciontool`, the in-container helper that runs as PID 1 in agent images, is published for Linux
+only, as `sciontool-linux-amd64.tar.gz` and `sciontool-linux-arm64.tar.gz` (each containing
+`sciontool`). It is built the same way `image-build/scion-base/Dockerfile` builds it: without cgo,
+with `-tags no_embed_web`, stamped with the release version, and checked by
+`image-build/lib/assert-no-cgo.sh`, so it can stand in for the `sciontool` that image builds
+compile. Releases cut before this asset was added do not have it.
 
 ## Release notes
 

@@ -38,8 +38,10 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/config/opsettings"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -131,6 +133,7 @@ func TestReincarnateAgent_RejectsUnsupportedOverrides(t *testing.T) {
 	disp := newReincarnateTestDispatcher()
 	srv, s, project, broker := setupReincarnateTestServer(t, disp)
 	agent := newReincarnateTestAgent(t, s, project, broker, nil)
+	setServerExperimentDefault(t, srv, experiments.ReincarnateHarnessSwitch, false)
 	self := agentIdentityFor(agent.ID, project.ID)
 
 	cases := []ReincarnateAgentRequest{
@@ -162,7 +165,6 @@ func TestReincarnateAgent_RejectsUnsupportedOverrides(t *testing.T) {
 // re-registration.
 func TestBrokerHeartbeat_RefreshesCapabilities(t *testing.T) {
 	srv, s := testServer(t)
-	grantDevUserRuntimeBrokerAccess(t, s)
 	ctx := context.Background()
 
 	broker := &store.RuntimeBroker{
@@ -196,7 +198,6 @@ func TestBrokerHeartbeat_RefreshesCapabilities(t *testing.T) {
 // the field is a "refresh if present" signal, not a full replace.
 func TestBrokerHeartbeat_NoCapabilities_LeavesStoredCapabilitiesUntouched(t *testing.T) {
 	srv, s := testServer(t)
-	grantDevUserRuntimeBrokerAccess(t, s)
 	ctx := context.Background()
 
 	broker := &store.RuntimeBroker{
@@ -1384,8 +1385,8 @@ type httpReprovisionDispatcher struct {
 	http *HTTPAgentDispatcher
 }
 
-func (d *httpReprovisionDispatcher) DispatchAgentReprovision(ctx context.Context, agent *store.Agent) error {
-	return d.http.DispatchAgentReprovision(ctx, agent)
+func (d *httpReprovisionDispatcher) DispatchAgentReprovision(ctx context.Context, agent *store.Agent, opts ReprovisionOptions) error {
+	return d.http.DispatchAgentReprovision(ctx, agent, opts)
 }
 
 // TestReincarnateAgent_RowEnvMatchesFreshConfigAfterReprovision proves the
@@ -1436,10 +1437,10 @@ func TestReincarnateAgent_RowEnvMatchesFreshConfigAfterReprovision(t *testing.T)
 	require.NotNil(t, final.AppliedConfig)
 	fresh, _, err := srv.buildFreshAppliedConfig(ctx, final, project, "")
 	require.NoError(t, err)
-	assert.Equal(t, fresh.Env, final.AppliedConfig.Env, "the row's env must equal the fresh derivation's env")
-	assert.NotContains(t, final.AppliedConfig.Env, "STORED_VAR")
-	assert.NotContains(t, final.AppliedConfig.Env, "RESOLVED_VAR")
-	assert.Equal(t, KeyDiff{}, computeReincarnationPlan(final.AppliedConfig, fresh, nil, "").EnvKeys, "the next plan must show no env change")
+	testutil.AssertEnvMapEqual(t, fresh.Env, final.AppliedConfig.Env, "the row's env must equal the fresh derivation's env")
+	testutil.AssertEnvMapNotContainsKey(t, final.AppliedConfig.Env, "STORED_VAR")
+	testutil.AssertEnvMapNotContainsKey(t, final.AppliedConfig.Env, "RESOLVED_VAR")
+	assert.Equal(t, KeyDiff{}, computeReincarnationPlan(final.AppliedConfig, fresh, nil, planImageContext{SameBroker: true}).EnvKeys, "the next plan must show no env change")
 }
 
 // imageRegistryPlan runs a dry-run reincarnate against an agent whose image
@@ -1629,12 +1630,12 @@ func TestUpdateReincarnationStep_ClearExit(t *testing.T) {
 func recordPreviousRunExit(t *testing.T, s store.Store, agentID, phase, reason string, code int) {
 	t.Helper()
 	ctx := context.Background()
-	a, err := s.GetAgent(ctx, agentID)
-	require.NoError(t, err)
-	a.Phase = phase
-	a.ExitReason = reason
-	a.ExitCode = &code
-	require.NoError(t, s.UpdateAgent(ctx, a))
+	require.NoError(t, s.UpdateAgentStatus(ctx, agentID, store.AgentStatusUpdate{
+		Phase:        phase,
+		ExitReason:   reason,
+		ExitCode:     &code,
+		ReportSource: store.StatusReportSourceRuntime,
+	}))
 	got, err := s.GetAgent(ctx, agentID)
 	require.NoError(t, err)
 	require.Equal(t, reason, got.ExitReason, "the previous run's reason is stored")
@@ -1770,12 +1771,15 @@ func TestCopyBrokerEcho_MirrorsApplyBrokerAgentConfig(t *testing.T) {
 	base := store.AgentAppliedConfig{
 		Image: "ghcr.io/test-org/base:v1", HarnessConfig: "base-hc", HarnessAuth: "base-auth",
 		Profile: "base-profile", Model: "base-model", Task: "base-task",
+		CreateInputs: &store.AgentCreateInputs{},
 	}
 	echoed := base
+	echoed.CreateInputs = &store.AgentCreateInputs{}
 	applyBrokerAgentConfig(&store.Agent{AppliedConfig: &echoed}, info)
 	require.NotEqual(t, base, echoed, "the populated broker answer must change the config")
 
 	dst := base
+	dst.CreateInputs = &store.AgentCreateInputs{}
 	copyBrokerEcho(&dst, &echoed, true)
 	assert.Equal(t, echoed, dst, "copyBrokerEcho must copy every AppliedConfig field applyBrokerAgentConfig writes")
 }
@@ -2046,16 +2050,16 @@ func TestReincarnateAgent_FreshConfigDoesNotAliasEnv(t *testing.T) {
 	fresh, _, err := srv.buildFreshAppliedConfig(context.Background(), agent, project, "")
 	require.NoError(t, err)
 
-	assert.NotContains(t, fresh.Env, "TEMPLATE_DEFAULT_KEY", "template env is not copied into AppliedConfig.Env (ptone/scion#4222)")
+	testutil.AssertEnvMapNotContainsKey(t, fresh.Env, "TEMPLATE_DEFAULT_KEY", "template env is not copied into AppliedConfig.Env (ptone/scion#4222)")
 	require.Equal(t, "explicit-value", fresh.Env["EXPLICIT_KEY"])
 	require.NotNil(t, fresh.InlineConfig)
-	assert.NotContains(t, fresh.InlineConfig.Env, "TEMPLATE_DEFAULT_KEY",
+	testutil.AssertEnvMapNotContainsKey(t, fresh.InlineConfig.Env, "TEMPLATE_DEFAULT_KEY",
 		"template env must NOT appear in the new generation's InlineConfig.Env")
 	assert.Equal(t, "explicit-value", fresh.InlineConfig.Env["EXPLICIT_KEY"])
 
 	// Mutating AppliedConfig.Env after the fact must not reach InlineConfig.Env.
 	fresh.Env["MUTATED_AFTER"] = "x"
-	assert.NotContains(t, fresh.InlineConfig.Env, "MUTATED_AFTER")
+	testutil.AssertEnvMapNotContainsKey(t, fresh.InlineConfig.Env, "MUTATED_AFTER")
 }
 
 func containsAll(s string, subs ...string) bool {
@@ -2217,19 +2221,20 @@ func TestReincarnateAgent_AC8_OrphanCannotWedgeAfterConflict(t *testing.T) {
 // write.
 type conflictOnFailedWriteStore struct {
 	store.Store
-	mu   sync.Mutex
-	done bool
+	done *atomic.Bool
 }
 
 func (f *conflictOnFailedWriteStore) UpdateAgent(ctx context.Context, a *store.Agent) error {
-	f.mu.Lock()
-	if !f.done && a.ReincarnationState == store.ReincarnationStateFailed {
-		f.done = true
-		f.mu.Unlock()
+	if f.done != nil && a.ReincarnationState == store.ReincarnationStateFailed && f.done.CompareAndSwap(false, true) {
 		return store.ErrVersionConflict
 	}
-	f.mu.Unlock()
 	return f.Store.UpdateAgent(ctx, a)
+}
+
+func (f *conflictOnFailedWriteStore) WithTx(ctx context.Context, fn func(tx store.Store) error) error {
+	return f.Store.WithTx(ctx, func(tx store.Store) error {
+		return fn(&conflictOnFailedWriteStore{Store: tx, done: f.done})
+	})
 }
 
 // TestReincarnateAgent_FailReincarnationConflictDoesNotWedgeAgent is the
@@ -2251,7 +2256,7 @@ func TestReincarnateAgent_FailReincarnationConflictDoesNotWedgeAgent(t *testing.
 	// reads srv.store and can outlive waitForReincarnationSettled, so a
 	// restore write would race it (ptone/scion#3184).
 	installStoreFault(t, srv, func(inner store.Store, _ *storeFaultSwitch) *conflictOnFailedWriteStore {
-		return &conflictOnFailedWriteStore{Store: inner}
+		return &conflictOnFailedWriteStore{Store: inner, done: &atomic.Bool{}}
 	})
 	rec := httptest.NewRecorder()
 	srv.handleReincarnateAgent(rec, reincarnateRequest(t, agent.ID, self, ReincarnateAgentRequest{Handoff: "h"}), agent.ID)
@@ -2325,12 +2330,12 @@ func (d *phaseObservingDispatcher) DispatchAgentStop(ctx context.Context, a *sto
 	return d.reincarnateTestDispatcher.DispatchAgentStop(ctx, a)
 }
 
-func (d *phaseObservingDispatcher) DispatchAgentReprovision(ctx context.Context, a *store.Agent) error {
+func (d *phaseObservingDispatcher) DispatchAgentReprovision(ctx context.Context, a *store.Agent, opts ReprovisionOptions) error {
 	cur, err := d.s.GetAgent(ctx, a.ID)
 	if err == nil {
 		d.phaseAtReprovision = cur.Phase
 	}
-	return d.reincarnateTestDispatcher.DispatchAgentReprovision(ctx, a)
+	return d.reincarnateTestDispatcher.DispatchAgentReprovision(ctx, a, opts)
 }
 
 // TestReincarnateAgent_WorkerDoesNotClobberReportedPhase: the worker's
@@ -2498,8 +2503,8 @@ func TestBuildReincarnationPreamble_A26StepsAndNoHandoff(t *testing.T) {
 			" 1. Verify your environment: `git status` shows the branch and state your handoff describes, and any files your handoff names as canonical are readable.\n",
 			"step 1 must keep A23's neutral wording regardless of workspace mode")
 		assert.Contains(t, preamble,
-			fmt.Sprintf(" 3. Message %s that generation %d is up, and state your next action.\n", requesterHandle, toGeneration),
-			"step 3 (§3.9, A26.1) must name both the resolved requester and the target generation")
+			fmt.Sprintf(" 3. Unless your handoff's \"Immediate active work\" section says otherwise, message %s that generation %d is up, and state your next action.\n", requesterHandle, toGeneration),
+			"step 3 (§3.9, A26.1) must name both the resolved requester and the target generation and defer to the handoff")
 		assert.Contains(t, preamble,
 			" 4. Continue from the handoff's \"Immediate active work\" section below (its next action). Do not redo anything listed under \"Do not redo\".\n",
 			"step 4 (§3.9, come in per A26) must point at the handoff template's real section headings")
@@ -2524,8 +2529,9 @@ func TestBuildReincarnationPreamble_A26StepsAndNoHandoff(t *testing.T) {
 				assertA26Steps(t, preamble, tc.agent, 4)
 				assert.Contains(t, preamble,
 					"No handoff was provided. Reconstruct context from your branch, your conversations "+
-						"(`scion conversation list`), and any project scratchpad before acting.",
-					"the no-handoff fallback text (§3.9, come in per A26) must name `scion conversation list`")
+						"(`scion conversation list`), and any project scratchpad before acting. "+
+						"Follow your installed skills for workflow guidance, and check with the owner if older notes conflict with them.",
+					"the no-handoff fallback text (§3.9, come in per A26) must name `scion conversation list` and direct workflow guidance to installed skills")
 			})
 		})
 	}
@@ -2549,8 +2555,8 @@ func TestBuildReincarnationPreamble_A262_SelfRequest(t *testing.T) {
 			`You are generation 3 of agent "self-agt" (id agent-self), reincarnated at its own request.`,
 			"the header must say the migration was self-requested, never name a requester handle")
 		assert.Contains(t, preamble,
-			` 3. Message the owner named in your handoff's "Authority and ownership" section that generation 3 is up, and state your next action. If the handoff names none, message user:owner@example.com.`,
-			"step 3 must point at the handoff, then give the resolved creator hint as its own sentence (A26.3 N2)")
+			` 3. Unless your handoff's "Immediate active work" section says otherwise, message the owner named in your handoff's "Authority and ownership" section that generation 3 is up, and state your next action. If the handoff names none, message user:owner@example.com.`,
+			"step 3 must defer to the handoff, point at Authority and ownership, then give the resolved creator hint as its own sentence (A26.3 N2)")
 		assert.NotContains(t, preamble, "agent:"+agent.Slug,
 			"the preamble must never emit the agent's own handle (A26.2 R1)")
 	})
@@ -2562,7 +2568,7 @@ func TestBuildReincarnationPreamble_A262_SelfRequest(t *testing.T) {
 		assert.Contains(t, preamble,
 			`You are generation 3 of agent "self-agt" (id agent-self), reincarnated at its own request.`)
 		assert.Contains(t, preamble,
-			` 3. Message the owner named in your handoff's "Authority and ownership" section that generation 3 is up, and state your next action.`+"\n",
+			` 3. Unless your handoff's "Immediate active work" section says otherwise, message the owner named in your handoff's "Authority and ownership" section that generation 3 is up, and state your next action.`+"\n",
 			"with no creator hint, step 3 must end right after the handoff-driven instruction, no parenthetical")
 		assert.NotContains(t, preamble, "If the handoff names none",
 			"no creator hint means no fallback clause at all")
@@ -2589,8 +2595,57 @@ func TestBuildReincarnationPreamble_A262_UnresolvedRequester(t *testing.T) {
 	assert.NotContains(t, preamble, "on request of",
 		"no tautological fallback clause in the header")
 	assert.Contains(t, preamble,
-		" 3. Message whoever requested this migration that generation 5 is up, and state your next action.\n",
-		"step 3 still keeps the generic fallback phrase so there is some instruction")
+		" 3. Unless your handoff's \"Immediate active work\" section says otherwise, message whoever requested this migration that generation 5 is up, and state your next action.\n",
+		"step 3 still keeps the generic fallback phrase while deferring to the handoff")
+}
+
+// TestBuildReincarnationPreamble_Step3DefersToHandoff verifies that across all
+// requester branches, step 3 defers to the handoff's "Immediate active work"
+// section so a handoff instructing the new generation to stay idle or quiet
+// does not conflict with an unconditional "Message ..." instruction
+// (ptone/scion#8830).
+func TestBuildReincarnationPreamble_Step3DefersToHandoff(t *testing.T) {
+	srv, _ := testServer(t)
+	start := time.Date(2026, 9, 29, 8, 0, 0, 0, time.UTC)
+	agent := &store.Agent{ID: "agent-idle", Slug: "idle-agt"}
+	idleHandoff := "## Immediate active work (status, next action)\nStay idle and quiet; do not message anyone until prompted."
+
+	cases := []struct {
+		name      string
+		requester reincarnationRequesterContext
+		wantStep3 string
+	}{
+		{
+			name:      "self with resolved creator",
+			requester: reincarnationRequesterContext{IsSelf: true, CreatorHandle: "user:owner@example.com", CreatorResolved: true},
+			wantStep3: ` 3. Unless your handoff's "Immediate active work" section says otherwise, message the owner named in your handoff's "Authority and ownership" section that generation 2 is up, and state your next action. If the handoff names none, message user:owner@example.com.` + "\n",
+		},
+		{
+			name:      "self without resolved creator",
+			requester: reincarnationRequesterContext{IsSelf: true},
+			wantStep3: ` 3. Unless your handoff's "Immediate active work" section says otherwise, message the owner named in your handoff's "Authority and ownership" section that generation 2 is up, and state your next action.` + "\n",
+		},
+		{
+			name:      "resolved requester",
+			requester: reincarnationRequesterContext{Handle: "user:requester@example.com", Resolved: true},
+			wantStep3: ` 3. Unless your handoff's "Immediate active work" section says otherwise, message user:requester@example.com that generation 2 is up, and state your next action.` + "\n",
+		},
+		{
+			name:      "unresolved requester fallback",
+			requester: reincarnationRequesterContext{},
+			wantStep3: ` 3. Unless your handoff's "Immediate active work" section says otherwise, message whoever requested this migration that generation 2 is up, and state your next action.` + "\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			preamble := srv.buildReincarnationPreamble(agent, 2, idleHandoff, start, tc.requester, nil)
+			assert.Contains(t, preamble, tc.wantStep3)
+			assert.NotContains(t, preamble, " 3. Message ",
+				"step 3 must not emit an unconditional Message instruction")
+			assert.Contains(t, preamble, idleHandoff)
+		})
+	}
 }
 
 // TestReincarnationChangesLine is the design Amendment A26.3 FYI-1 test for
@@ -3420,6 +3475,12 @@ func (f *failStartingWriteStore) UpdateAgent(ctx context.Context, a *store.Agent
 	return f.Store.UpdateAgent(ctx, a)
 }
 
+func (f *failStartingWriteStore) WithTx(ctx context.Context, fn func(tx store.Store) error) error {
+	return f.Store.WithTx(ctx, func(tx store.Store) error {
+		return fn(&failStartingWriteStore{Store: tx})
+	})
+}
+
 // TestReincarnateAgent_StartingWriteFailure_RerendersPreviousConfig covers
 // ptone/scion#1935: the starting-step row write fails after
 // a successful reprovision (no start dispatched, so no container), so
@@ -3566,7 +3627,7 @@ func TestReincarnateAgent_AC6_NonCreatorRequesterGetsNotifiedOnFailure(t *testin
 	// AppliedConfig.Task still holds the fresh preamble (design §3.4
 	// Amendment A4.3).
 	assert.Contains(t, final.AppliedConfig.Task,
-		fmt.Sprintf("Message agent:%s that generation", coordinator.Slug),
+		fmt.Sprintf("message agent:%s that generation", coordinator.Slug),
 		"the resolved requester handle must reach the dispatched preamble text")
 
 	require.Eventually(t, func() bool {
@@ -3604,7 +3665,7 @@ func TestReincarnateAgent_SelfRequest_PreambleNeverEmitsOwnHandle(t *testing.T) 
 	task := final.AppliedConfig.Task
 	assert.Contains(t, task, "reincarnated at its own request",
 		"a self-migration's header must say so, not name a requester")
-	assert.Contains(t, task, `Message the owner named in your handoff's "Authority and ownership" section`,
+	assert.Contains(t, task, `message the owner named in your handoff's "Authority and ownership" section`,
 		"step 3 must point at the handoff, not the agent's own identity")
 	assert.NotContains(t, task, "agent:"+agent.Slug,
 		"the preamble must never tell the new generation to message its own handle (A26.2 R1)")
@@ -3944,6 +4005,7 @@ func TestSweepStaleReincarnations_MarksNonTerminalFailed(t *testing.T) {
 	agent.ReincarnationState = store.ReincarnationStateProvisioning
 	agent.Phase = "provisioning"
 	require.NoError(t, s.UpdateAgent(context.Background(), agent))
+	require.NoError(t, s.UpdateAgentStatus(context.Background(), agent.ID, store.AgentStatusUpdate{Phase: "provisioning"}))
 	require.NoError(t, s.CreateAgentReincarnation(context.Background(), &store.AgentReincarnation{
 		AgentID:        agent.ID,
 		FromGeneration: 1,
@@ -4012,6 +4074,7 @@ func TestSweepStaleReincarnations_RestoresPreviousEnvIntoAgentRow(t *testing.T) 
 	agent.Phase = "provisioning"
 	agent.AppliedConfig = &store.AgentAppliedConfig{Image: "fresh-image:v2"}
 	require.NoError(t, s.UpdateAgent(ctx, agent))
+	require.NoError(t, s.UpdateAgentStatus(ctx, agent.ID, store.AgentStatusUpdate{Phase: "provisioning"}))
 
 	n, err := srv.sweepStaleReincarnationsOlderThan(ctx, time.Now().Add(time.Hour))
 	require.NoError(t, err)
@@ -4021,9 +4084,66 @@ func TestSweepStaleReincarnations_RestoresPreviousEnvIntoAgentRow(t *testing.T) 
 	require.NoError(t, err)
 	assert.Equal(t, store.ReincarnationStateFailed, after.ReincarnationState)
 	require.NotNil(t, after.AppliedConfig)
-	assert.Equal(t, previous.AppliedConfig, after.AppliedConfig,
+	assertAppliedConfigEqualRedacted(t, previous.AppliedConfig, after.AppliedConfig,
 		"rollback must restore the previous applied config exactly, env maps included")
-	assert.Equal(t, map[string]string{"EXPLICIT_VAR": "explicit-value"}, after.AppliedConfig.Env)
+	testutil.AssertEnvMapEqual(t, map[string]string{"EXPLICIT_VAR": "explicit-value"}, after.AppliedConfig.Env)
+}
+
+func assertAppliedConfigEqualRedacted(t *testing.T, want, got *store.AgentAppliedConfig, msgAndArgs ...any) {
+	t.Helper()
+	if want == nil || got == nil {
+		assert.Equal(t, want == nil, got == nil, msgAndArgs...)
+		return
+	}
+	testutil.AssertEnvMapEqual(t, want.Env, got.Env, msgAndArgs...)
+
+	stripInline := func(c *api.ScionConfig) *api.ScionConfig {
+		if c == nil {
+			return nil
+		}
+		cp := *c
+		cp.Env = nil
+		if c.Telemetry != nil {
+			tel := *c.Telemetry
+			if c.Telemetry.Cloud != nil {
+				cloud := *c.Telemetry.Cloud
+				cloud.Headers = nil
+				tel.Cloud = &cloud
+			}
+			cp.Telemetry = &tel
+		}
+		return &cp
+	}
+	compareInline := func(w, g *api.ScionConfig) {
+		if w == nil || g == nil {
+			assert.Equal(t, w == nil, g == nil, msgAndArgs...)
+			return
+		}
+		testutil.AssertEnvMapEqual(t, w.Env, g.Env, msgAndArgs...)
+		if w.Telemetry != nil && w.Telemetry.Cloud != nil && g.Telemetry != nil && g.Telemetry.Cloud != nil {
+			testutil.AssertEnvMapEqual(t, w.Telemetry.Cloud.Headers, g.Telemetry.Cloud.Headers, msgAndArgs...)
+		}
+	}
+
+	compareInline(want.InlineConfig, got.InlineConfig)
+	if want.CreateInputs != nil && got.CreateInputs != nil {
+		compareInline(want.CreateInputs.InlineConfig, got.CreateInputs.InlineConfig)
+	}
+
+	wCopy, gCopy := *want, *got
+	wCopy.Env, gCopy.Env = nil, nil
+	wCopy.InlineConfig, gCopy.InlineConfig = stripInline(want.InlineConfig), stripInline(got.InlineConfig)
+	if want.CreateInputs != nil {
+		ci := *want.CreateInputs
+		ci.InlineConfig = stripInline(want.CreateInputs.InlineConfig)
+		wCopy.CreateInputs = &ci
+	}
+	if got.CreateInputs != nil {
+		ci := *got.CreateInputs
+		ci.InlineConfig = stripInline(got.CreateInputs.InlineConfig)
+		gCopy.CreateInputs = &ci
+	}
+	assert.Equal(t, &wCopy, &gCopy, msgAndArgs...)
 }
 
 // TestSweepStaleReincarnations_IgnoresTerminalRecords is the companion test:
@@ -4066,10 +4186,12 @@ func TestSweepStaleReincarnations_TerminalAgentRecordOnly_AgentNone(t *testing.T
 	// afterward, exactly as a real completed reincarnation would leave them.
 	agent.ReincarnationState = store.ReincarnationStateNone
 	agent.Generation = 2
-	agent.Phase = "running"
-	agent.Activity = "working"
 	agent.AppliedConfig.Image = "gen-2-image"
 	require.NoError(t, s.UpdateAgent(context.Background(), agent))
+	require.NoError(t, s.UpdateAgentStatus(context.Background(), agent.ID, store.AgentStatusUpdate{
+		Phase:    "running",
+		Activity: "working",
+	}))
 	beforeVersion := agent.StateVersion
 	require.NoError(t, s.CreateAgentReincarnation(context.Background(), &store.AgentReincarnation{
 		AgentID:               agent.ID,
@@ -4109,10 +4231,12 @@ func TestSweepStaleReincarnations_TerminalAgentRecordOnly_AgentFailed(t *testing
 	srv, s, project, broker := setupReincarnateTestServer(t, disp)
 	agent := newReincarnateTestAgent(t, s, project, broker, nil)
 	agent.ReincarnationState = store.ReincarnationStateFailed
-	agent.Phase = "error"
-	agent.Message = "reincarnation failed: an earlier, unrelated failure"
 	agent.AppliedConfig.Image = "restored-gen-1-image"
 	require.NoError(t, s.UpdateAgent(context.Background(), agent))
+	require.NoError(t, s.UpdateAgentStatus(context.Background(), agent.ID, store.AgentStatusUpdate{
+		Phase:   "error",
+		Message: "reincarnation failed: an earlier, unrelated failure",
+	}))
 	beforeVersion := agent.StateVersion
 	require.NoError(t, s.CreateAgentReincarnation(context.Background(), &store.AgentReincarnation{
 		AgentID:               agent.ID,
@@ -4180,13 +4304,13 @@ func (d *gatedDispatcher) gate() error {
 	return nil
 }
 
-func (d *gatedDispatcher) DispatchAgentReprovision(ctx context.Context, a *store.Agent) error {
+func (d *gatedDispatcher) DispatchAgentReprovision(ctx context.Context, a *store.Agent, opts ReprovisionOptions) error {
 	if d.step == "reprovision" {
 		if err := d.gate(); err != nil {
 			return err
 		}
 	}
-	return d.reincarnateTestDispatcher.DispatchAgentReprovision(ctx, a)
+	return d.reincarnateTestDispatcher.DispatchAgentReprovision(ctx, a, opts)
 }
 
 func (d *gatedDispatcher) DispatchAgentStart(ctx context.Context, a *store.Agent, task string, resume bool) error {
@@ -4293,7 +4417,6 @@ type notificationRace struct {
 func newNotificationRace(t *testing.T, disp AgentDispatcher) *notificationRace {
 	t.Helper()
 	srv, s, project, broker := setupReincarnateTestServer(t, disp)
-	grantDevUserRuntimeBrokerAccess(t, s)
 
 	pub := NewChannelEventPublisher()
 	srv.SetEventPublisher(pub)
@@ -4836,10 +4959,10 @@ type twoGateDispatcher struct {
 	inReprov, relReprov, inStart, relStart chan struct{}
 }
 
-func (d *twoGateDispatcher) DispatchAgentReprovision(ctx context.Context, a *store.Agent) error {
+func (d *twoGateDispatcher) DispatchAgentReprovision(ctx context.Context, a *store.Agent, opts ReprovisionOptions) error {
 	close(d.inReprov)
 	<-d.relReprov
-	return d.reincarnateTestDispatcher.DispatchAgentReprovision(ctx, a)
+	return d.reincarnateTestDispatcher.DispatchAgentReprovision(ctx, a, opts)
 }
 
 func (d *twoGateDispatcher) DispatchAgentStart(ctx context.Context, a *store.Agent, task string, resume bool) error {
@@ -5405,9 +5528,9 @@ func TestDispatchAgentEventHandler_SetsCreateInputs(t *testing.T) {
 	ms := newMockStore()
 	ms.projects["project-1"] = &store.Project{ID: "project-1", Name: "test-project"}
 	creatorID := seedFullRoleDispatchCreator(ms, "project-1")
-	srv := newEventHandlerTestServer(&resolvingTemplateStore{ms})
+	srv := newEventHandlerTestServer(newResolvingTemplateStore(ms))
 
-	err := srv.dispatchAgentEventHandler()(context.Background(), withMockAgentRevision(store.ScheduledEvent{
+	err := fireScheduledActionForTest(context.Background(), srv, "dispatch_agent", withMockAgentRevision(store.ScheduledEvent{
 		ID:        "dispatch-createinputs-1",
 		ProjectID: "project-1",
 		EventType: "dispatch_agent",
@@ -5422,7 +5545,20 @@ func TestDispatchAgentEventHandler_SetsCreateInputs(t *testing.T) {
 	require.NotNil(t, created.AppliedConfig.CreateInputs,
 		"scheduled dispatch must persist CreateInputs, or the agent is stuck looking legacy to reincarnate forever")
 	assert.Equal(t, "sched-branch", created.AppliedConfig.CreateInputs.Branch)
-	assert.True(t, created.AppliedConfig.CreateInputs.NoAuth, "every scheduled agent is NoAuth by construction")
+	assert.False(t, created.AppliedConfig.CreateInputs.NoAuth, "default scheduled agent launches with credentials (NoAuth=false)")
+
+	err = fireScheduledActionForTest(context.Background(), srv, "dispatch_agent", withMockAgentRevision(store.ScheduledEvent{
+		ID:        "dispatch-createinputs-noauth",
+		ProjectID: "project-1",
+		EventType: "dispatch_agent",
+		Payload:   `{"agentName":"sched-createinputs-noauth","branch":"sched-branch","noAuth":true}`,
+		CreatedBy: creatorID,
+	}, creatorID))
+	require.NoError(t, err)
+	optOut := findMockAgent(ms, "sched-createinputs-noauth")
+	require.NotNil(t, optOut)
+	require.NotNil(t, optOut.AppliedConfig.CreateInputs)
+	assert.True(t, optOut.AppliedConfig.CreateInputs.NoAuth, "explicit payload.noAuth=true persists in CreateInputs")
 }
 
 func TestReincarnateAgent_AC2b_TemplateHarnessConfigBeatsHubDefault(t *testing.T) {
@@ -5686,9 +5822,12 @@ func TestReincarnateAgent_AC2b_Matrix_CreateAndReincarnateAgree(t *testing.T) {
 			// does not appear anywhere else in this test, so a passing
 			// assertion below can only mean the value was re-derived, not
 			// coincidentally inherited. CreateInputs is left untouched —
-			// it's the real one create persisted. ---
+			// it's the real one create persisted.
+			// HarnessConfig is NOT staled: plain reincarnate pins the live
+			// HarnessConfig when CreateInputs.HarnessConfig is empty so a
+			// changed default cannot implicitly switch an agent's harness
+			// (ptone/scion#7918). ---
 			staleThinking := 99
-			created.AppliedConfig.HarnessConfig = "stale-hc-from-old-generation"
 			created.AppliedConfig.HarnessAuth = "stale-auth"
 			created.AppliedConfig.NoAuth = false
 			created.AppliedConfig.Model = "stale-model"
@@ -5729,7 +5868,7 @@ func TestReincarnateAgent_AC2b_Matrix_CreateAndReincarnateAgree(t *testing.T) {
 				assert.Equal(t, *want.ThinkingLevel, *fresh.ThinkingLevel, "ThinkingLevel must match what create produced")
 			}
 			assert.Equal(t, want.Image, fresh.Image, "Image must match what create produced")
-			assert.Equal(t, wantEnv, fresh.Env, "Env must match what create produced")
+			testutil.AssertEnvMapEqual(t, wantEnv, fresh.Env, "Env must match what create produced")
 			assert.Equal(t, want.HarnessConfigID, fresh.HarnessConfigID, "HarnessConfigID must match what create produced")
 			assert.Equal(t, want.HarnessConfigHash, fresh.HarnessConfigHash, "HarnessConfigHash must match what create produced")
 			assert.Equal(t, want.TemplateHash, fresh.TemplateHash, "TemplateHash must match what create produced")

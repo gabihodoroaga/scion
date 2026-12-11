@@ -37,8 +37,13 @@ type fakeProjectsHub struct {
 	projects []hubclient.Project
 
 	// agentsRemain makes a DELETE without force=true answer 409 conflict
-	// listing an agent, as the hub does while agents remain.
-	agentsRemain bool
+	// listing an agent, as the hub does while agents remain. When
+	// agentsRemainBody is non-empty, it overrides the default 409 JSON body.
+	agentsRemain     bool
+	agentsRemainBody string
+	// storageKept makes a DELETE answer 200 OK with storageKept instead of
+	// 204 No Content (ptone/scion#4474).
+	storageKept []hubclient.StorageKeptItem
 
 	mu       sync.Mutex
 	requests []string
@@ -81,12 +86,21 @@ func (f *fakeProjectsHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodDelete {
 					if f.agentsRemain && r.URL.Query().Get("force") != "true" {
 						w.WriteHeader(http.StatusConflict)
-						_, _ = w.Write([]byte(`{"error":{"code":"conflict","message":"cannot delete","details":{"agents":[{"id":"a-1","slug":"worker","deletionState":"failed"}],"truncated":true}}}`))
+						body := f.agentsRemainBody
+						if body == "" {
+							body = `{"error":{"code":"conflict","message":"cannot delete","details":{"agents":[{"id":"a-1","slug":"worker","deletionState":"failed"}],"truncated":true}}}`
+						}
+						_, _ = w.Write([]byte(body))
 						return
 					}
 					f.mu.Lock()
 					f.deletes = append(f.deletes, id)
 					f.mu.Unlock()
+					if len(f.storageKept) > 0 {
+						w.WriteHeader(http.StatusOK)
+						_ = json.NewEncoder(w).Encode(hubclient.DeleteProjectResult{StorageKept: f.storageKept})
+						return
+					}
 					w.WriteHeader(http.StatusNoContent)
 					return
 				}
@@ -223,9 +237,9 @@ func TestRunHubProjectsInfo_Resolve(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			hub := setupProjectsDeleteTest(t, true)
-			origJSON := hubOutputJSON
-			t.Cleanup(func() { hubOutputJSON = origJSON })
-			hubOutputJSON = true
+			origJSON := outputJSONFlag
+			t.Cleanup(func() { outputJSONFlag = origJSON })
+			outputJSONFlag = true
 
 			var runErr error
 			out := captureStdout(t, func() {

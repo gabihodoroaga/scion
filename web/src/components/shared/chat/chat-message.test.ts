@@ -29,6 +29,8 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { vi } from 'vitest';
 import { setPreferredTimeZone } from '../../../utils/time.js';
 
+const renderFragmentSpy = vi.fn();
+
 // A stand-in for marked + DOMPurify. It reproduces the shapes the mention
 // post-processing has to cope with — paragraphs, fenced code, inline code and
 // links — without pulling the real parser into the test.
@@ -42,7 +44,8 @@ vi.mock('../../../utils/markdown.js', () => {
     getMarkdownRenderer: () =>
       Promise.resolve({
         render,
-        renderFragment: (markdown: string) => {
+        renderFragment: (markdown: string, options?: unknown) => {
+          renderFragmentSpy(markdown, options);
           const tpl = document.createElement('template');
           tpl.innerHTML = render(markdown);
           return tpl.content;
@@ -101,7 +104,236 @@ describe('scion-chat-message @mentions', () => {
     expect(spans).toHaveLength(1);
     expect(spans[0].classList.contains('clickable')).toBe(true);
     expect(spans[0].getAttribute('data-mention')).toBe('native-chat-lead');
+    expect(spans[0].getAttribute('tabindex')).toBe('0');
+    expect(spans[0].getAttribute('role')).toBe('button');
     expect(spans[0].textContent).toBe('@native-chat-lead');
+  });
+
+  it('activates mention-click with Enter and Space from keyboard focus', async () => {
+    const el = await mount('hello @coder');
+    const seen: string[] = [];
+    const onMentionClick = (e: Event): void => {
+      seen.push((e as CustomEvent<{ slug: string }>).detail.slug);
+    };
+    document.addEventListener('mention-click', onMentionClick);
+    try {
+      const span = mentions(el)[0];
+      span.focus();
+      const enter = new KeyboardEvent('keydown', {
+        key: 'Enter',
+        bubbles: true,
+        composed: true,
+        cancelable: true,
+      });
+      span.dispatchEvent(enter);
+      expect(enter.defaultPrevented).toBe(true);
+
+      const space = new KeyboardEvent('keydown', {
+        key: ' ',
+        bubbles: true,
+        composed: true,
+        cancelable: true,
+      });
+      span.dispatchEvent(space);
+      expect(space.defaultPrevented).toBe(true);
+    } finally {
+      document.removeEventListener('mention-click', onMentionClick);
+    }
+
+    expect(seen).toEqual(['coder', 'coder']);
+  });
+
+  it('does not add button semantics to a mention nested inside a markdown link', async () => {
+    const el = await mount('see [@coder](https://example.com)');
+    const span = mentions(el)[0];
+    expect(span.getAttribute('data-mention')).toBe('coder');
+    expect(span.hasAttribute('tabindex')).toBe(false);
+    expect(span.hasAttribute('role')).toBe(false);
+  });
+
+  it('evaluates mention-contextmenu selection at pointerdown and only when covering the mention', async () => {
+    const el = await mount('check `token` and @coder');
+    const span = mentions(el)[0];
+    const code = el.shadowRoot!.querySelector('code')!;
+    const sel = window.getSelection()!;
+    const seen: string[] = [];
+    el.addEventListener('mention-contextmenu', (e): void => {
+      seen.push((e as CustomEvent<{ slug: string }>).detail.slug);
+    });
+
+    try {
+      // 1. Selection covering a sibling element does not suppress mention-contextmenu.
+      const siblingRange = document.createRange();
+      siblingRange.selectNodeContents(code);
+      sel.removeAllRanges();
+      sel.addRange(siblingRange);
+      span.dispatchEvent(
+        new PointerEvent('pointerdown', {
+          bubbles: true,
+          composed: true,
+          button: 2,
+          clientX: 10,
+          clientY: 10,
+        })
+      );
+      span.dispatchEvent(
+        new MouseEvent('contextmenu', {
+          bubbles: true,
+          composed: true,
+          cancelable: true,
+          button: 2,
+          clientX: 10,
+          clientY: 10,
+        })
+      );
+      expect(seen).toEqual(['coder']);
+
+      // 2. macOS word selection created after pointerdown does not suppress mention-contextmenu.
+      sel.removeAllRanges();
+      span.dispatchEvent(
+        new PointerEvent('pointerdown', {
+          bubbles: true,
+          composed: true,
+          button: 2,
+          clientX: 10,
+          clientY: 10,
+        })
+      );
+      const wordRange = document.createRange();
+      wordRange.selectNodeContents(span);
+      sel.addRange(wordRange);
+      span.dispatchEvent(
+        new MouseEvent('contextmenu', {
+          bubbles: true,
+          composed: true,
+          cancelable: true,
+          button: 2,
+          clientX: 10,
+          clientY: 10,
+        })
+      );
+      expect(seen).toEqual(['coder', 'coder']);
+
+      // 3. Selection already covering @coder at pointerdown suppresses mention-contextmenu.
+      span.dispatchEvent(
+        new PointerEvent('pointerdown', {
+          bubbles: true,
+          composed: true,
+          button: 2,
+          clientX: 10,
+          clientY: 10,
+        })
+      );
+      span.dispatchEvent(
+        new MouseEvent('contextmenu', {
+          bubbles: true,
+          composed: true,
+          cancelable: true,
+          button: 2,
+          clientX: 10,
+          clientY: 10,
+        })
+      );
+      expect(seen).toEqual(['coder', 'coder']);
+    } finally {
+      sel.removeAllRanges();
+    }
+  });
+
+  it('clears browser-created press selection when mention-contextmenu is handled and expires stale press snapshots', async () => {
+    vi.useFakeTimers();
+    try {
+      const el = await mount('hello @coder');
+      const span = mentions(el)[0];
+      const sel = window.getSelection()!;
+      const handled: string[] = [];
+      el.addEventListener('mention-contextmenu', (e): void => {
+        e.preventDefault();
+        handled.push((e as CustomEvent<{ slug: string }>).detail.slug);
+      });
+
+      // 1. Handled mention-contextmenu clears selection created after pointerdown so a repeat right-click still fires.
+      for (let i = 0; i < 2; i++) {
+        span.dispatchEvent(
+          new PointerEvent('pointerdown', {
+            bubbles: true,
+            composed: true,
+            button: 2,
+            clientX: 10,
+            clientY: 10,
+          })
+        );
+        const wordRange = document.createRange();
+        wordRange.selectNodeContents(span);
+        sel.removeAllRanges();
+        sel.addRange(wordRange);
+        const ctx = new MouseEvent('contextmenu', {
+          bubbles: true,
+          composed: true,
+          cancelable: true,
+          button: 2,
+          clientX: 10,
+          clientY: 10,
+        });
+        span.dispatchEvent(ctx);
+        expect(ctx.defaultPrevented).toBe(true);
+        expect(sel.rangeCount).toBe(0);
+      }
+      expect(handled).toEqual(['coder', 'coder']);
+
+      // 2. Once CONTEXT_PRESS_WINDOW_MS expires, an earlier uncovered press does not mask a live selection.
+      span.dispatchEvent(
+        new PointerEvent('pointerdown', {
+          bubbles: true,
+          composed: true,
+          button: 2,
+          clientX: 10,
+          clientY: 10,
+        })
+      );
+      vi.advanceTimersByTime(1100);
+      const laterRange = document.createRange();
+      laterRange.selectNodeContents(span);
+      sel.addRange(laterRange);
+      const staleCtx = new MouseEvent('contextmenu', {
+        bubbles: true,
+        composed: true,
+        cancelable: true,
+        button: 2,
+        clientX: 10,
+        clientY: 10,
+      });
+      span.dispatchEvent(staleCtx);
+      expect(staleCtx.defaultPrevented).toBe(false);
+      expect(handled).toEqual(['coder', 'coder']);
+      sel.removeAllRanges();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not treat a collapsed Caret selection as covering the message when getComposedRanges re-targets to a host', async () => {
+    const el = await mount('hello @coder');
+    // Chromium re-targets a collapsed Caret inside an unrelated shadow tree to
+    // a non-collapsed StaticRange spanning the shadow host in light DOM.
+    const retargeted = {
+      collapsed: false,
+      startContainer: document.body,
+      startOffset: 0,
+      endContainer: document.body,
+      endOffset: document.body.childNodes.length,
+    } as StaticRange;
+    const spy = vi.spyOn(window, 'getSelection').mockReturnValue({
+      type: 'Caret',
+      isCollapsed: true,
+      rangeCount: 1,
+      getComposedRanges: () => [retargeted],
+    } as unknown as Selection);
+    try {
+      expect(el.hasSelectionForContextMenu(el)).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('emits a composed mention-click with the slug when a mention is clicked', async () => {
@@ -158,6 +390,40 @@ describe('scion-chat-message @mentions', () => {
     content.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true }));
 
     expect(listener).not.toHaveBeenCalled();
+  });
+
+  it('converts @<email> to a clickable mention only for known Scion users (ptone/scion#8133)', async () => {
+    const el = await mount('cc @alice@example.com and @unknown@example.com; mail user@example.com');
+    // Before roster arrives, neither @email is known so none should highlight.
+    expect(mentions(el)).toHaveLength(0);
+
+    // Once members arrive on the thread, known user email renders & acts as that user's mention.
+    el.members = [{ name: 'Alice Smith', email: 'alice@example.com', kind: 'user' }];
+    await el.updateComplete;
+    await Promise.resolve();
+    await el.updateComplete;
+
+    const spans = mentions(el);
+    expect(spans).toHaveLength(1);
+    expect(spans[0].getAttribute('data-mention')).toBe('alice-smith');
+    expect(spans[0].textContent).toBe('@alice-smith');
+
+    const seen: string[] = [];
+    const onMentionClick = (e: Event): void => {
+      seen.push((e as CustomEvent<{ slug: string }>).detail.slug);
+    };
+    document.addEventListener('mention-click', onMentionClick);
+    try {
+      spans[0].dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true }));
+    } finally {
+      document.removeEventListener('mention-click', onMentionClick);
+    }
+    expect(seen).toEqual(['alice-smith']);
+
+    const content = el.shadowRoot?.querySelector('.md-content');
+    expect(content?.textContent).toBe(
+      'cc @alice-smith and @unknown@example.com; mail user@example.com'
+    );
   });
 });
 
@@ -288,24 +554,24 @@ describe('scion-chat-message attachment previews', () => {
       60
     );
     expect(dialog?.querySelector('sl-button[href]')?.getAttribute('href')).toBe(
-      '/api/v1/chat/attachments/att-expand'
+      '/api/v1/chat/attachments/att-expand?download=1'
     );
   });
 
-  it('offers a download link beside every preview', async () => {
-    respondWith('hello');
+  it('offers a forced-attachment download link beside every preview (including markdown)', async () => {
+    respondWith('# Hello\nworld');
     const el = await mountAttachments([
-      { id: 'att-dl', name: 'hello.txt', mime: 'text/plain', size: 5 },
+      { id: 'att-dl', name: 'notes.md', mime: 'text/markdown', size: 13 },
     ]);
 
     const download = el.shadowRoot?.querySelector(
       '.preview-actions sl-icon-button[name="download"]'
     );
-    expect(download?.getAttribute('href')).toBe('/api/v1/chat/attachments/att-dl');
-    expect(download?.getAttribute('download')).toBe('hello.txt');
+    expect(download?.getAttribute('href')).toBe('/api/v1/chat/attachments/att-dl?download=1');
+    expect(download?.getAttribute('download')).toBe('notes.md');
   });
 
-  it('leaves binary and oversized attachments as download chips', async () => {
+  it('leaves binary and oversized attachments as forced-attachment download chips', async () => {
     const el = await mountAttachments([
       { id: 'att-zip', name: 'bundle.zip', mime: 'application/zip', size: 1024 },
       { id: 'att-pdf', name: 'report.pdf', mime: 'application/pdf', size: 1024 },
@@ -313,7 +579,13 @@ describe('scion-chat-message attachment previews', () => {
     ]);
 
     expect(el.shadowRoot?.querySelectorAll('.attachment-preview')).toHaveLength(0);
-    expect(el.shadowRoot?.querySelectorAll('.download-chip')).toHaveLength(3);
+    const chips = el.shadowRoot?.querySelectorAll('.download-chip');
+    expect(chips).toHaveLength(3);
+    expect(Array.from(chips ?? []).map((c) => c.getAttribute('href'))).toEqual([
+      '/api/v1/chat/attachments/att-zip?download=1',
+      '/api/v1/chat/attachments/att-pdf?download=1',
+      '/api/v1/chat/attachments/att-huge?download=1',
+    ]);
     expect(apiFetchMock).not.toHaveBeenCalled();
   });
 
@@ -360,7 +632,7 @@ describe('scion-chat-message attachment previews', () => {
     expect(actions).not.toBeNull();
 
     const download = actions?.querySelector('sl-icon-button[name="download"]');
-    expect(download?.getAttribute('href')).toBe('/api/v1/chat/attachments/att-img');
+    expect(download?.getAttribute('href')).toBe('/api/v1/chat/attachments/att-img?download=1');
     expect(download?.getAttribute('download')).toBe('shot.png');
 
     // The toolbar's expand opens the same overlay the thumbnail does.
@@ -1111,6 +1383,109 @@ describe('scion-chat-message delivery state', () => {
     expect(state?.textContent).toContain('Agent unreachable');
   });
 
+  it('shows deleted-agent label and tooltip when reason ends in (deleted)', async () => {
+    const el = await mountOutbound({
+      dispatchState: 'failed',
+      dispatchFailureReason: 'Agent unreachable (deleted)',
+      dispatchFailureCode: 'agent_unreachable',
+      routedTo: 'worker-1',
+    });
+
+    const state = deliveryState(el);
+    expect(state?.textContent).toContain('Not delivered — @worker-1 was deleted');
+    expect(state?.classList.contains('failed')).toBe(true);
+    const tooltip = el.shadowRoot?.querySelector('sl-tooltip');
+    expect(tooltip?.getAttribute('content')).toBe('Mention a live agent with @ to resend.');
+  });
+
+  it('shows deleted-agent label on history rows without a dispatchFailureCode', async () => {
+    const el = await mountOutbound({
+      dispatchState: 'failed',
+      dispatchFailureReason: 'Agent unreachable (deleted)',
+      dispatchFailureCode: '',
+      routedTo: 'worker-2',
+    });
+
+    const state = deliveryState(el);
+    expect(state?.textContent).toContain('Not delivered — @worker-2 was deleted');
+  });
+
+  it('renders failed delivery state for other human viewers when sender is human', async () => {
+    const el = await mountOutbound({
+      fromAgent: true,
+      senderIsAgent: false,
+      sender: 'user:alice',
+      dispatchState: 'failed',
+      dispatchFailureReason: 'Agent unreachable (deleted)',
+      dispatchFailureCode: 'agent_unreachable',
+      routedTo: 'worker-1',
+    });
+
+    const state = deliveryState(el);
+    expect(state?.textContent).toContain('Not delivered — @worker-1 was deleted');
+  });
+
+  it('never renders failed delivery state on agent-sent messages', async () => {
+    const byFlag = await mountOutbound({
+      fromAgent: true,
+      senderIsAgent: true,
+      sender: 'agent:worker-1',
+      dispatchState: 'failed',
+      dispatchFailureReason: 'Agent unreachable (deleted)',
+      dispatchFailureCode: 'agent_unreachable',
+    });
+    expect(deliveryState(byFlag)).toBeNull();
+
+    const byPrefix = await mountOutbound({
+      fromAgent: true,
+      senderIsAgent: false,
+      sender: 'agent:worker-1',
+      dispatchState: 'failed',
+      dispatchFailureReason: 'Agent unreachable (deleted)',
+      dispatchFailureCode: 'agent_unreachable',
+    });
+    expect(deliveryState(byPrefix)).toBeNull();
+  });
+
+  it('keeps non-failed delivery states hidden for other human viewers', async () => {
+    for (const dispatchState of ['dispatched', 'deferred', 'no_recipient', 'pending']) {
+      const el = await mountOutbound({
+        fromAgent: true,
+        senderIsAgent: false,
+        sender: 'user:alice',
+        dispatchState,
+      });
+      expect(deliveryState(el)).toBeNull();
+    }
+  });
+
+  it('keeps failed delivery state hidden on deleted messages for all viewers', async () => {
+    const el = await mountOutbound({
+      fromAgent: true,
+      senderIsAgent: false,
+      sender: 'user:alice',
+      dispatchState: 'failed',
+      dispatchFailureReason: 'Agent unreachable (deleted)',
+      dispatchFailureCode: 'agent_unreachable',
+      routedTo: 'worker-1',
+      deletedAt: '2026-11-21T12:00:00Z',
+    });
+    expect(deliveryState(el)).toBeNull();
+  });
+
+  it('handles nullish sender and dispatchFailureReason safely on failed messages', async () => {
+    const el = await mountOutbound({
+      fromAgent: true,
+      senderIsAgent: false,
+      sender: undefined as unknown as string,
+      dispatchState: 'failed',
+      dispatchFailureReason: undefined as unknown as string,
+      dispatchFailureCode: 'agent_unreachable',
+    });
+    const state = deliveryState(el);
+    expect(state?.textContent).toContain('Agent unreachable');
+  });
+
   it('keeps the generic "Failed" label for a non-unreachable dispatch error', async () => {
     const el = await mountOutbound({
       dispatchState: 'failed',
@@ -1135,6 +1510,76 @@ describe('scion-chat-message delivery state', () => {
     expect(state?.textContent).not.toContain('Agent unreachable');
   });
 
+  // ptone/scion#7405: pending-TTL expiry may represent an AC-3/AC-4 row that
+  // was or may have been delivered; never claim "Failed".
+  it('shows "Delivery unconfirmed" when dispatchFailureCode is delivery_unconfirmed', async () => {
+    const el = await mountOutbound({
+      dispatchState: 'failed',
+      dispatchFailureReason: 'expired: stuck in pending state beyond TTL',
+      dispatchFailureCode: 'delivery_unconfirmed',
+    });
+
+    const state = deliveryState(el);
+    expect(state?.textContent).toContain('Delivery unconfirmed');
+    expect(state?.textContent).not.toContain('Failed');
+    expect(state?.classList.contains('failed')).toBe(true);
+    const tooltip = el.shadowRoot?.querySelector('sl-tooltip');
+    expect(tooltip?.getAttribute('content')).toBe(
+      'Delivery unconfirmed: it may have been delivered; check before resending'
+    );
+  });
+
+  it('falls back to matching the pending-TTL reason for history rows without a code', async () => {
+    const el = await mountOutbound({
+      dispatchState: 'failed',
+      dispatchFailureReason: 'expired: stuck in pending state beyond TTL',
+      dispatchFailureCode: '',
+    });
+
+    const state = deliveryState(el);
+    expect(state?.textContent).toContain('Delivery unconfirmed');
+    expect(state?.textContent).not.toContain('Failed');
+    const tooltip = el.shadowRoot?.querySelector('sl-tooltip');
+    expect(tooltip?.getAttribute('content')).toBe(
+      'Delivery unconfirmed: it may have been delivered; check before resending'
+    );
+  });
+
+  // ptone/scion#8678: unknown-outcome finalization (#5058 / #8667) records
+  // dispatch_failure_reason "dispatch outcome unknown"; render the same
+  // "Delivery unconfirmed" badge and tooltip rather than generic "Failed".
+  it('shows "Delivery unconfirmed" when dispatchFailureReason is dispatch outcome unknown', async () => {
+    const el = await mountOutbound({
+      dispatchState: 'failed',
+      dispatchFailureReason: 'dispatch outcome unknown',
+      dispatchFailureCode: '',
+    });
+
+    const state = deliveryState(el);
+    expect(state?.textContent).toContain('Delivery unconfirmed');
+    expect(state?.textContent).not.toContain('Failed');
+    expect(state?.classList.contains('failed')).toBe(true);
+    const tooltip = el.shadowRoot?.querySelector('sl-tooltip');
+    expect(tooltip?.getAttribute('content')).toBe(
+      'Delivery unconfirmed: it may have been delivered; check before resending'
+    );
+  });
+
+  // ptone/scion#10322: exec-path partial delivery (unconfirmed) renders a
+  // warning-toned "Unconfirmed" badge so live SSE partial updates stay visible.
+  it('shows "Unconfirmed" for dispatchState=partial', async () => {
+    const el = await mountOutbound({
+      dispatchState: 'partial',
+    });
+
+    const state = deliveryState(el);
+    expect(state).toBeTruthy();
+    expect(state?.classList.contains('partial')).toBe(true);
+    expect(state?.textContent?.trim()).toBe('Unconfirmed');
+    const tooltip = el.shadowRoot?.querySelector('sl-tooltip');
+    expect(tooltip?.getAttribute('content')).toBe('Delivery unconfirmed: check before resending');
+  });
+
   // ptone/scion#4480: a dispatched message was accepted by the agent's
   // runtime, not confirmed read, so the receipt never claims "Delivered".
   it('shows "Accepted" for dispatchState=dispatched', async () => {
@@ -1145,8 +1590,64 @@ describe('scion-chat-message delivery state', () => {
     const state = deliveryState(el);
     expect(state).toBeTruthy();
     expect(state?.classList.contains('dispatched')).toBe(true);
-    expect(state?.textContent).toContain('Accepted');
+    expect(state?.textContent?.trim()).toBe('Accepted');
     expect(state?.textContent).not.toContain('Delivered');
+  });
+
+  // ptone/scion#9015: auto-resume progression renders "Resuming agent…"
+  // followed by "Sending…" and plain "Accepted" (no ellipsis).
+  it('shows "Resuming agent…" for dispatchState=resuming and "Sending…" for dispatchState=pending', async () => {
+    const resumingEl = await mountOutbound({
+      dispatchState: 'resuming',
+    });
+    const resumingState = deliveryState(resumingEl);
+    expect(resumingState).toBeTruthy();
+    expect(resumingState?.classList.contains('resuming')).toBe(true);
+    expect(resumingState?.textContent?.trim()).toBe('Resuming agent…');
+    expect(resumingState?.querySelector('sl-icon')?.getAttribute('name')).toBe('hourglass-split');
+
+    const pendingEl = await mountOutbound({
+      dispatchState: 'pending',
+    });
+    const pendingState = deliveryState(pendingEl);
+    expect(pendingState).toBeTruthy();
+    expect(pendingState?.classList.contains('pending')).toBe(true);
+    expect(pendingState?.textContent?.trim()).toBe('Sending…');
+    expect(pendingState?.querySelector('sl-icon')?.getAttribute('name')).toBe('clock');
+  });
+
+  // ptone/scion#9015 (M2): co-members receive the pre-dispatch pending echo so
+  // the message appears promptly, but someone else's message (fromAgent=true
+  // in v2) must never render a visible "Sending…" status.
+  it('does not render dispatchState=pending on another member message', async () => {
+    const el = await mountOutbound({
+      fromAgent: true,
+      senderIsAgent: false,
+      sender: 'user:alice@example.com',
+      dispatchState: 'pending',
+    });
+    expect(deliveryState(el)).toBeNull();
+  });
+
+  // ptone/scion#9015: once the broker confirms session injection succeeded,
+  // the receipt moves to "Delivered", and "Seen" still takes precedence once read.
+  it('shows "Delivered" for dispatchState=delivered and "Seen" when read', async () => {
+    const el = await mountOutbound({
+      dispatchState: 'delivered',
+    });
+
+    const state = deliveryState(el);
+    expect(state).toBeTruthy();
+    expect(state?.classList.contains('delivered')).toBe(true);
+    expect(state?.textContent).toContain('Delivered');
+    expect(state?.querySelector('sl-icon')?.getAttribute('name')).toBe('check2');
+
+    el.seen = true;
+    await el.updateComplete;
+    const seenState = deliveryState(el);
+    expect(seenState?.classList.contains('seen')).toBe(true);
+    expect(seenState?.textContent).toContain('Seen');
+    expect(seenState?.querySelector('sl-icon')?.getAttribute('name')).toBe('check2-all');
   });
 
   // F5 (p2a-r2 review): design agent-reincarnate §3.7 — a message to a
@@ -1167,6 +1668,18 @@ describe('scion-chat-message delivery state', () => {
     expect(icon?.getAttribute('name')).toBe('pause-circle');
   });
 
+  // ptone/scion#10525 (OQ2): comment-free decision confirmations stored with
+  // dispatchState=not_applicable must not show an "Accepted" or other delivery badge.
+  it('renders no delivery badge for dispatchState=not_applicable', async () => {
+    const el = await mountOutbound({
+      dispatchState: 'not_applicable',
+      interruptDowngraded: true,
+    });
+
+    expect(deliveryState(el)).toBeNull();
+    expect(el.shadowRoot?.textContent).not.toContain('Accepted');
+  });
+
   it('shows a "Not delivered to any agent" hint for dispatchState=no_recipient', async () => {
     const el = await mountOutbound({
       dispatchState: 'no_recipient',
@@ -1175,11 +1688,35 @@ describe('scion-chat-message delivery state', () => {
     const state = deliveryState(el);
     expect(state).toBeTruthy();
     expect(state?.classList.contains('no-recipient')).toBe(true);
+    expect(state?.classList.contains('no-recipient-subtle')).toBe(false);
     expect(state?.classList.contains('dispatched')).toBe(false);
     expect(state?.textContent).toContain('Not delivered to any agent');
     expect(state?.textContent).toContain('mention an agent');
     const icon = state?.querySelector('sl-icon');
     expect(icon?.getAttribute('name')).toBe('info-circle');
+  });
+
+  it('suppresses the inline notice and renders a subtle icon + tooltip when suppressNoRecipientNotice is true', async () => {
+    const el = await mountOutbound({
+      dispatchState: 'no_recipient',
+      suppressNoRecipientNotice: true,
+    });
+
+    const state = deliveryState(el);
+    expect(state).toBeTruthy();
+    expect(state?.classList.contains('no-recipient')).toBe(true);
+    expect(state?.classList.contains('no-recipient-subtle')).toBe(true);
+    expect(state?.textContent?.trim()).toBe('');
+    expect(state?.getAttribute('role')).toBe('status');
+    expect(state?.getAttribute('aria-label')).toContain('Not delivered to any agent');
+
+    const icon = state?.querySelector('sl-icon');
+    expect(icon?.getAttribute('name')).toBe('info-circle');
+    expect(icon?.getAttribute('aria-hidden')).toBe('true');
+
+    const tooltip = state?.closest('sl-tooltip');
+    expect(tooltip?.getAttribute('content')).toContain('Not delivered to any agent');
+    expect(tooltip?.getAttribute('content')).toContain('mention an agent');
   });
 });
 
@@ -1192,12 +1729,10 @@ declare global {
 describe('scion-chat-message gs:// linkification', () => {
   beforeEach(() => {
     document.body.innerHTML = '';
-    window.__SCION_FEATURES__ = { 'web.gcs_links': true };
   });
 
   afterEach(() => {
     document.body.innerHTML = '';
-    delete window.__SCION_FEATURES__;
   });
 
   /**
@@ -1281,12 +1816,6 @@ describe('scion-chat-message gs:// linkification', () => {
   it('links an agent message rendered the same way (fromAgent=true, senderIsAgent=true) as the positive control', async () => {
     const el = await mountGcs('gs://bkt/dir/file.md', true, true);
     expect(gcsLinks(el)).toHaveLength(1);
-  });
-
-  it('does not link when the web.gcs_links experiment is off, even for an agent message', async () => {
-    window.__SCION_FEATURES__ = { 'web.gcs_links': false };
-    const el = await mountGcs('gs://bkt/dir/file.md', true);
-    expect(gcsLinks(el)).toHaveLength(0);
   });
 
   it('links a gs:// URI at the very start of the body', async () => {
@@ -1889,11 +2418,19 @@ describe('scion-chat-message code block copy (ptone/scion#7555)', () => {
     const el = await mount('run ```make fixture``` now');
     let btn: HTMLButtonElement | null = null;
     await vi.waitFor(() => {
-      btn = el.shadowRoot!.querySelector<HTMLButtonElement>('.md-content pre .copy-btn');
+      btn = el.shadowRoot!.querySelector<HTMLButtonElement>('.md-content .md-pre-wrap .copy-btn');
       expect(btn).not.toBeNull();
     });
     return btn!;
   }
+
+  it('wraps <pre> in .md-pre-wrap with .copy-btn as a sibling', async () => {
+    const btn = await copyButton();
+    const wrap = btn.parentElement;
+    expect(wrap?.classList.contains('md-pre-wrap')).toBe(true);
+    expect(wrap?.querySelector('pre')).not.toBeNull();
+    expect(wrap?.querySelector('pre .copy-btn')).toBeNull();
+  });
 
   it('copies the code and shows "Copied!" on the button, with no toast', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
@@ -1923,5 +2460,547 @@ describe('scion-chat-message code block copy (ptone/scion#7555)', () => {
     expect(writeText).toHaveBeenCalledWith('make fixture');
     expect(showToast).toHaveBeenCalledTimes(1);
     expect(btn.textContent).toBe('Copy');
+  });
+});
+
+describe('scion-chat-message hub-only images', () => {
+  beforeEach(() => {
+    document.body.innerHTML = '';
+    apiFetchMock.mockReset();
+    renderFragmentSpy.mockReset();
+    vi.stubGlobal('IntersectionObserver', undefined);
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    document.body.innerHTML = '';
+  });
+
+  it('passes sameOriginImagesOnly: true when rendering a message body', async () => {
+    await mount('Hello ![ext](https://elsewhere.example/a.png)');
+    expect(renderFragmentSpy).toHaveBeenCalledWith(
+      'Hello ![ext](https://elsewhere.example/a.png)',
+      { sameOriginImagesOnly: true }
+    );
+  });
+
+  it('passes same-origin-images to scion-markdown-preview for inline markdown attachments', async () => {
+    apiFetchMock.mockResolvedValueOnce(
+      new Response('# Title\n\n![ext](https://elsewhere.example/a.png)', { status: 200 })
+    );
+    const el = document.createElement('scion-chat-message') as ScionChatMessage;
+    el.body = 'See notes';
+    el.attachmentRefs = [
+      {
+        id: 'att-md-1',
+        name: 'notes.md',
+        mime: 'text/markdown',
+        size: 50,
+      } satisfies AttachmentRefInfo,
+    ];
+    document.body.appendChild(el);
+    await el.updateComplete;
+
+    await vi.waitFor(async () => {
+      await el.updateComplete;
+      const preview = el.shadowRoot?.querySelector('scion-markdown-preview');
+      expect(preview).not.toBeNull();
+      expect(preview?.hasAttribute('same-origin-images')).toBe(true);
+    });
+  });
+});
+
+describe('scion-chat-message reactions (ptone/scion#10495)', () => {
+  beforeEach(() => {
+    document.body.innerHTML = '';
+    delete window.__SCION_FEATURES__;
+  });
+
+  afterEach(() => {
+    document.body.innerHTML = '';
+    delete window.__SCION_FEATURES__;
+  });
+
+  const sampleReactions = {
+    rev: 2,
+    items: [
+      {
+        emoji: '👍',
+        name: '+1',
+        count: 3,
+        mine: true,
+        actors: [
+          { kind: 'user', id: 'u1', name: 'Alice', reactedAt: '2026-12-01T18:00:00Z' },
+          { kind: 'user', id: 'u2', name: 'Bob', reactedAt: '2026-12-01T18:01:00Z' },
+          { kind: 'user', id: 'u3', name: 'Carol', reactedAt: '2026-12-01T18:02:00Z' },
+        ],
+      },
+      {
+        emoji: '🚀',
+        name: 'rocket',
+        count: 1,
+        mine: false,
+        actors: [{ kind: 'user', id: 'u2', name: 'Bob', reactedAt: '2026-12-01T18:03:00Z' }],
+      },
+    ],
+  };
+
+  it('hides reaction chips and add button when web.chat_reactions flag is off', async () => {
+    const el = await mount('Ship it');
+    el.messageId = 'msg-1';
+    el.canReact = true;
+    el.reactions = sampleReactions;
+    await el.updateComplete;
+
+    expect(el.shadowRoot?.querySelector('.reactions')).toBeNull();
+    expect(el.shadowRoot?.querySelector('.msg-react-btn')).toBeNull();
+  });
+
+  it('renders chips with aria-pressed, aria-label, tooltip, and trailing add chip when enabled', async () => {
+    window.__SCION_FEATURES__ = { 'web.chat_reactions': true };
+    const el = await mount('Ship it');
+    el.messageId = 'msg-1';
+    el.canReact = true;
+    el.reactions = sampleReactions;
+    await el.updateComplete;
+
+    const chips = el.shadowRoot?.querySelectorAll<HTMLButtonElement>('.reaction-chip[data-emoji]');
+    expect(chips?.length).toBe(2);
+    expect(chips?.[0].getAttribute('aria-pressed')).toBe('true');
+    expect(chips?.[0].getAttribute('aria-label')).toBe('👍 3 reactions, including you');
+    expect(chips?.[0].getAttribute('title')).toBe('Alice, Bob, Carol');
+    expect(chips?.[0].disabled).toBe(false);
+
+    expect(chips?.[1].getAttribute('aria-pressed')).toBe('false');
+    expect(chips?.[1].getAttribute('aria-label')).toBe('🚀 1 reaction');
+    expect(chips?.[1].getAttribute('title')).toBe('Bob');
+
+    expect(el.shadowRoot?.querySelector('.reaction-add-chip')).not.toBeNull();
+    expect(el.shadowRoot?.querySelector('.reaction-add-chip sl-icon')?.getAttribute('name')).toBe(
+      'emoji-smile'
+    );
+    expect(el.shadowRoot?.querySelector('.msg-react-btn')).toBeNull();
+  });
+
+  it('hides reaction chips and add button when deletedAt is set', async () => {
+    window.__SCION_FEATURES__ = { 'web.chat_reactions': true };
+    const el = await mount('Deleted');
+    el.messageId = 'msg-1';
+    el.canReact = true;
+    el.reactions = sampleReactions;
+    el.deletedAt = '2026-12-01T19:00:00Z';
+    await el.updateComplete;
+
+    expect(el.shadowRoot?.querySelector('.reactions')).toBeNull();
+    expect(el.shadowRoot?.querySelector('.msg-react-btn')).toBeNull();
+  });
+
+  it('renders disabled chips and no add buttons when canReact is false (read-only)', async () => {
+    window.__SCION_FEATURES__ = { 'web.chat_reactions': true };
+    const el = await mount('Read only');
+    el.messageId = 'msg-1';
+    el.canReact = false;
+    el.reactions = sampleReactions;
+    await el.updateComplete;
+
+    const events: unknown[] = [];
+    el.addEventListener('reaction-toggle', (e) => events.push((e as CustomEvent).detail));
+
+    const chips = el.shadowRoot?.querySelectorAll<HTMLButtonElement>('.reaction-chip[data-emoji]');
+    expect(chips?.length).toBe(2);
+    expect(chips?.[0].disabled).toBe(true);
+    expect(el.shadowRoot?.querySelector('.msg-react-btn')).toBeNull();
+    expect(el.shadowRoot?.querySelector('.reaction-add-chip')).toBeNull();
+
+    chips?.[0].click();
+    expect(events).toHaveLength(0);
+  });
+
+  it('opens sl-popup 12-emoji picker from trailing add-chip, dispatches reaction-toggle on select, and closes on Escape', async () => {
+    window.__SCION_FEATURES__ = { 'web.chat_reactions': true };
+    const el = await mount('Pick one');
+    el.messageId = 'msg-42';
+    el.canReact = true;
+    el.reactions = sampleReactions;
+    await el.updateComplete;
+
+    const events: Array<{ messageId: string; emoji: string }> = [];
+    el.addEventListener('reaction-toggle', (e) =>
+      events.push((e as CustomEvent<{ messageId: string; emoji: string }>).detail)
+    );
+
+    expect(el.shadowRoot?.querySelector('.msg-react-btn')).toBeNull();
+    const addChip = el.shadowRoot?.querySelector<HTMLButtonElement>('.reaction-add-chip');
+    expect(addChip).not.toBeNull();
+    addChip!.click();
+    await el.updateComplete;
+
+    const popup = el.shadowRoot?.querySelector('sl-popup');
+    expect(popup).not.toBeNull();
+    const pickerBtns = el.shadowRoot?.querySelectorAll<HTMLButtonElement>('.reaction-picker-btn');
+    expect(pickerBtns?.length).toBe(12);
+
+    // Clicking an emoji dispatches reaction-toggle and closes the picker.
+    pickerBtns?.[3].click(); // 🎉
+    await el.updateComplete;
+    expect(events).toEqual([{ messageId: 'msg-42', emoji: '🎉' }]);
+    expect(el.shadowRoot?.querySelector('sl-popup')).toBeNull();
+
+    // Re-open and close with Escape.
+    addChip!.click();
+    await el.updateComplete;
+    const grid = el.shadowRoot?.querySelector<HTMLElement>('.reaction-picker');
+    expect(grid).not.toBeNull();
+    grid!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    await el.updateComplete;
+    expect(el.shadowRoot?.querySelector('sl-popup')).toBeNull();
+  });
+
+  it('uses top-end placement for right-aligned (.from-user) messages, top-start for .from-agent, and binds shift/flip boundaries to enclosing shadow host', async () => {
+    window.__SCION_FEATURES__ = { 'web.chat_reactions': true };
+
+    // Mount inside a host element's shadow root (mirroring `<scion-chat-thread>`).
+    const host = document.createElement('div');
+    const hostShadow = host.attachShadow({ mode: 'open' });
+    document.body.appendChild(host);
+    try {
+      const ownMsg = document.createElement('scion-chat-message') as ScionChatMessage;
+      ownMsg.body = 'Own right-aligned message';
+      ownMsg.messageId = 'msg-own';
+      ownMsg.fromAgent = false;
+      ownMsg.canReact = true;
+      ownMsg.reactions = sampleReactions;
+      hostShadow.appendChild(ownMsg);
+      await ownMsg.updateComplete;
+
+      // Both human and agent bubbles omit the inline toolbar button (ptone/scion#11363)
+      // and open the chip picker via the trailing add-chip.
+      expect(ownMsg.shadowRoot!.querySelector('.msg-react-btn')).toBeNull();
+      ownMsg.shadowRoot!.querySelector<HTMLButtonElement>('.reaction-add-chip')!.click();
+      await ownMsg.updateComplete;
+      const ownPopup = ownMsg.shadowRoot!.querySelector('sl-popup') as HTMLElement & {
+        flipBoundary?: Element;
+        shiftBoundary?: Element;
+      };
+      expect(ownPopup).not.toBeNull();
+      expect(ownPopup.getAttribute('placement')).toBe('top-end');
+      expect(ownPopup.getAttribute('shift-padding')).toBe('8');
+      expect(ownPopup.shiftBoundary).toBe(host);
+      expect(ownPopup.flipBoundary).toBe(host);
+
+      const otherMsg = document.createElement('scion-chat-message') as ScionChatMessage;
+      otherMsg.body = 'Left-aligned message from another participant';
+      otherMsg.messageId = 'msg-other';
+      otherMsg.fromAgent = true;
+      otherMsg.canReact = true;
+      otherMsg.reactions = sampleReactions;
+      hostShadow.appendChild(otherMsg);
+      await otherMsg.updateComplete;
+
+      // Agent/left-aligned bubbles omit the inline toolbar button (ptone/scion#10932)
+      // and open the chip picker via the trailing add-chip with top-start placement.
+      expect(otherMsg.shadowRoot!.querySelector('.msg-react-btn')).toBeNull();
+      otherMsg.shadowRoot!.querySelector<HTMLButtonElement>('.reaction-add-chip')!.click();
+      await otherMsg.updateComplete;
+      const otherPopup = otherMsg.shadowRoot!.querySelector('sl-popup') as HTMLElement & {
+        flipBoundary?: Element;
+        shiftBoundary?: Element;
+      };
+      expect(otherPopup).not.toBeNull();
+      expect(otherPopup.getAttribute('placement')).toBe('top-start');
+      expect(otherPopup.shiftBoundary).toBe(host);
+      expect(otherPopup.flipBoundary).toBe(host);
+    } finally {
+      host.remove();
+    }
+  });
+
+  it('supports keyboard navigation (arrows, Home/End, Enter, Space, Escape) and focus return in the picker grid', async () => {
+    window.__SCION_FEATURES__ = { 'web.chat_reactions': true };
+    const el = await mount('Keyboard picker');
+    el.messageId = 'msg-kbd';
+    el.canReact = true;
+    el.reactions = sampleReactions;
+    await el.updateComplete;
+
+    const events: Array<{ messageId: string; emoji: string }> = [];
+    el.addEventListener('reaction-toggle', (e) =>
+      events.push((e as CustomEvent<{ messageId: string; emoji: string }>).detail)
+    );
+
+    expect(el.shadowRoot!.querySelector('.msg-react-btn')).toBeNull();
+    const addChip = el.shadowRoot!.querySelector<HTMLButtonElement>('.reaction-add-chip')!;
+    expect(addChip.getAttribute('aria-haspopup')).toBe('grid');
+    expect(addChip.getAttribute('aria-expanded')).toBe('false');
+
+    // Open from trailing add-reaction chip: trigger reports aria-expanded=true.
+    addChip.click();
+    await el.updateComplete;
+    expect(addChip.getAttribute('aria-expanded')).toBe('true');
+
+    // Grid ARIA structure: role=grid -> 3 role=row -> 12 role=gridcell -> button.
+    const grid = el.shadowRoot!.querySelector<HTMLElement>('.reaction-picker')!;
+    expect(grid.getAttribute('role')).toBe('grid');
+    expect(grid.getAttribute('aria-label')).toBe('Choose a reaction');
+    expect(grid.querySelectorAll('[role="row"]').length).toBe(3);
+    expect(grid.querySelectorAll('[role="gridcell"]').length).toBe(12);
+
+    const btns = Array.from(grid.querySelectorAll<HTMLButtonElement>('.reaction-picker-btn'));
+    expect(el.shadowRoot!.activeElement).toBe(btns[0]);
+    expect(btns[0].tabIndex).toBe(0);
+    expect(btns[1].tabIndex).toBe(-1);
+
+    // ArrowRight -> index 1, ArrowDown -> index 5, ArrowLeft -> index 4, ArrowUp -> index 0.
+    btns[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    await el.updateComplete;
+    expect(el.shadowRoot!.activeElement).toBe(btns[1]);
+    expect(btns[1].tabIndex).toBe(0);
+
+    btns[1].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    await el.updateComplete;
+    expect(el.shadowRoot!.activeElement).toBe(btns[5]);
+
+    btns[5].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+    await el.updateComplete;
+    expect(el.shadowRoot!.activeElement).toBe(btns[4]);
+
+    // End -> index 11 (🛑), Home -> index 0 (👍).
+    btns[4].dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+    await el.updateComplete;
+    expect(el.shadowRoot!.activeElement).toBe(btns[11]);
+
+    // Enter selects focused emoji, closes picker, and returns focus to the trigger.
+    btns[11].dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await el.updateComplete;
+    expect(events).toEqual([{ messageId: 'msg-kbd', emoji: '🛑' }]);
+    expect(el.shadowRoot!.querySelector('sl-popup')).toBeNull();
+    expect(addChip.getAttribute('aria-expanded')).toBe('false');
+    expect(el.shadowRoot!.activeElement).toBe(addChip);
+
+    // Re-open from trailing add-reaction chip and select with Space.
+    addChip.click();
+    await el.updateComplete;
+    expect(addChip.getAttribute('aria-expanded')).toBe('true');
+
+    const btns2 = Array.from(
+      el.shadowRoot!.querySelectorAll<HTMLButtonElement>('.reaction-picker-btn')
+    );
+    btns2[0].dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    await el.updateComplete;
+    btns2[1].dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
+    await el.updateComplete;
+    expect(events).toEqual([
+      { messageId: 'msg-kbd', emoji: '🛑' },
+      { messageId: 'msg-kbd', emoji: '👎' },
+    ]);
+    expect(el.shadowRoot!.querySelector('sl-popup')).toBeNull();
+    expect(el.shadowRoot!.activeElement).toBe(addChip);
+
+    // Re-open and press Escape: closes and returns focus to addChip.
+    addChip.click();
+    await el.updateComplete;
+    el.shadowRoot!.querySelector<HTMLElement>('.reaction-picker')!.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })
+    );
+    await el.updateComplete;
+    expect(el.shadowRoot!.querySelector('sl-popup')).toBeNull();
+    expect(el.shadowRoot!.activeElement).toBe(addChip);
+  });
+
+  it('caps chip tooltip at 10 actor names followed by "and N others"', async () => {
+    window.__SCION_FEATURES__ = { 'web.chat_reactions': true };
+    const el = await mount('Popular');
+    el.messageId = 'msg-pop';
+    el.canReact = true;
+    const actors = Array.from({ length: 10 }, (_, i) => ({
+      kind: 'user',
+      id: `u${i + 1}`,
+      name: `Member${i + 1}`,
+      reactedAt: `2026-12-01T18:00:${String(i).padStart(2, '0')}Z`,
+    }));
+    el.reactions = {
+      rev: 1,
+      items: [{ emoji: '👍', name: '+1', count: 14, mine: true, actors }],
+    };
+    await el.updateComplete;
+
+    const chip = el.shadowRoot!.querySelector<HTMLButtonElement>(
+      '.reaction-chip[data-emoji="👍"]'
+    )!;
+    expect(chip.getAttribute('title')).toBe(
+      'Member1, Member2, Member3, Member4, Member5, Member6, Member7, Member8, Member9, Member10, and 4 others'
+    );
+  });
+
+  it('moves focus to the actions button when keyboard removal drops the last reaction row', async () => {
+    window.__SCION_FEATURES__ = { 'web.chat_reactions': true };
+    const el = await mount('Last reaction');
+    el.messageId = 'msg-last';
+    el.canReact = true;
+    el.actionsEnabled = true;
+    el.reactions = {
+      rev: 1,
+      items: [
+        {
+          emoji: '👍',
+          name: '+1',
+          count: 1,
+          mine: true,
+          actors: [{ kind: 'user', id: 'u1', name: 'Alice', reactedAt: '2026-12-01T18:00:00Z' }],
+        },
+      ],
+    };
+    await el.updateComplete;
+
+    // Simulate the parent thread clearing reactions when reaction-toggle fires.
+    el.addEventListener('reaction-toggle', () => {
+      el.reactions = { rev: 2, items: [] };
+    });
+
+    // Open picker from the trailing add-reaction chip (which disappears with the row).
+    const addChip = el.shadowRoot!.querySelector<HTMLButtonElement>('.reaction-add-chip')!;
+    addChip.click();
+    await el.updateComplete;
+
+    const thumbBtn = el.shadowRoot!.querySelector<HTMLButtonElement>(
+      '.reaction-picker-btn[data-emoji="👍"]'
+    )!;
+    thumbBtn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await el.updateComplete;
+
+    expect(el.shadowRoot!.querySelector('.reactions')).toBeNull();
+    const actionsBtn = el.shadowRoot!.querySelector<HTMLButtonElement>('.msg-actions')!;
+    expect(el.shadowRoot!.activeElement).toBe(actionsBtn);
+  });
+
+  it('moves focus to the actions button when toggling the last reaction chip directly via keyboard', async () => {
+    window.__SCION_FEATURES__ = { 'web.chat_reactions': true };
+    const el = await mount('Last chip direct toggle');
+    el.messageId = 'msg-last-chip';
+    el.canReact = true;
+    el.actionsEnabled = true;
+    el.reactions = {
+      rev: 1,
+      items: [
+        {
+          emoji: '👍',
+          name: '+1',
+          count: 1,
+          mine: true,
+          actors: [{ kind: 'user', id: 'u1', name: 'Alice', reactedAt: '2026-12-01T18:00:00Z' }],
+        },
+      ],
+    };
+    await el.updateComplete;
+
+    el.addEventListener('reaction-toggle', () => {
+      el.reactions = { rev: 2, items: [] };
+    });
+
+    const chip = el.shadowRoot!.querySelector<HTMLButtonElement>(
+      '.reaction-chip[data-emoji="👍"]'
+    )!;
+    chip.focus();
+    // Keyboard activation dispatches click with detail === 0.
+    chip.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 0 }));
+    await el.updateComplete;
+
+    expect(el.shadowRoot!.querySelector('.reactions')).toBeNull();
+    const actionsBtn = el.shadowRoot!.querySelector<HTMLButtonElement>('.msg-actions')!;
+    expect(el.shadowRoot!.activeElement).toBe(actionsBtn);
+  });
+
+  it('omits inline react button on agent bubbles, centers avatar on name, and floats actions to reclaim right padding (ptone/scion#10932)', async () => {
+    window.__SCION_FEATURES__ = { 'web.chat_reactions': true };
+    const el = await mount('Agent reply with enough text to wrap around the three-dot menu.');
+    el.messageId = 'msg-agent-1';
+    el.fromAgent = true;
+    el.showHeader = true;
+    el.senderName = 'cl-dev';
+    el.canReact = true;
+    el.actionsEnabled = true;
+    el.reactions = sampleReactions;
+    await el.updateComplete;
+
+    // Part 1: no inline emoji button on agent bubble, but reaction chips + trailing add chip still render.
+    expect(el.shadowRoot!.querySelector('.msg-react-btn')).toBeNull();
+    expect(el.shadowRoot!.querySelector('.reactions')).not.toBeNull();
+    expect(el.shadowRoot!.querySelector('.reaction-add-chip')).not.toBeNull();
+
+    // Part 1: actions button is rendered before body inside .bubble-content so float: right wraps text.
+    const bubbleContent = el.shadowRoot!.querySelector<HTMLElement>('.bubble-content')!;
+    expect(bubbleContent.classList.contains('has-actions')).toBe(true);
+    expect(bubbleContent.classList.contains('has-react')).toBe(false);
+    expect(bubbleContent.firstElementChild?.classList.contains('msg-actions')).toBe(true);
+
+    // Part 2 (Option A): avatar and bubble-header sit inside .agent-header-row above .bubble.
+    const wrapper = el.shadowRoot!.querySelector<HTMLElement>('.message-wrapper')!;
+    const headerRow = wrapper.querySelector<HTMLElement>('.agent-header-row');
+    expect(headerRow).not.toBeNull();
+    expect(headerRow!.querySelector('.avatar')).not.toBeNull();
+    expect(headerRow!.querySelector('.bubble-header .sender-name')?.textContent).toBe('cl-dev');
+    expect(headerRow!.nextElementSibling?.classList.contains('bubble')).toBe(true);
+
+    // Grouped agent message: no header row and no .avatar-spacer gutter.
+    el.showHeader = false;
+    await el.updateComplete;
+    expect(el.shadowRoot!.querySelector('.agent-header-row')).toBeNull();
+    expect(el.shadowRoot!.querySelector('.avatar')).toBeNull();
+    expect(el.shadowRoot!.querySelector('.avatar-spacer')).toBeNull();
+
+    // CSS contracts for Option A + right-edge text wrap.
+    const ctor = customElements.get('scion-chat-message') as typeof ScionChatMessage;
+    const styles = ctor.styles;
+    const css = Array.isArray(styles)
+      ? styles.map((s) => s.cssText).join('\n')
+      : (styles?.cssText ?? '');
+    expect(css).toMatch(/\.message-wrapper\.from-agent\s*\{[^}]*flex-direction:\s*column/);
+    expect(css).toMatch(/\.agent-header-row\s*\{[^}]*align-items:\s*center/);
+    expect(css).toMatch(
+      /\.bubble-content\.has-actions:not\(\.no-wrap-actions\)\s*\{[^}]*padding-right:\s*0\.75rem/
+    );
+    expect(css).toMatch(
+      /\.bubble-content\.has-actions:not\(\.no-wrap-actions\)\s*>\s*\.msg-actions\s*\{[^}]*float:\s*right/
+    );
+    expect(css).not.toContain('.msg-react-btn');
+    expect(css).not.toContain('.react-corner');
+    expect(css).not.toContain('.has-react');
+  });
+
+  it('omits inline react button on human bubbles and floats actions to reclaim right padding (ptone/scion#11363)', async () => {
+    window.__SCION_FEATURES__ = { 'web.chat_reactions': true };
+    const el = await mount('Human message with enough text to wrap around the three-dot menu.');
+    el.messageId = 'msg-human-1';
+    el.fromAgent = false;
+    el.showHeader = true;
+    el.senderName = 'Preston';
+    el.canReact = true;
+    el.actionsEnabled = true;
+    el.reactions = sampleReactions;
+    await el.updateComplete;
+
+    expect(el.shadowRoot!.querySelector('.msg-react-btn')).toBeNull();
+    expect(el.shadowRoot!.querySelector('.reactions')).not.toBeNull();
+    expect(el.shadowRoot!.querySelector('.reaction-add-chip')).not.toBeNull();
+
+    const bubbleContent = el.shadowRoot!.querySelector<HTMLElement>('.bubble-content')!;
+    expect(bubbleContent.classList.contains('has-actions')).toBe(true);
+    expect(bubbleContent.classList.contains('has-react')).toBe(false);
+    expect(bubbleContent.firstElementChild?.classList.contains('msg-actions')).toBe(true);
+
+    // Attachment-only human bubble also omits the inline react button and react-corner/has-react classes.
+    const attOnly = await mount('');
+    attOnly.messageId = 'msg-human-att';
+    attOnly.fromAgent = false;
+    attOnly.canReact = true;
+    attOnly.actionsEnabled = true;
+    attOnly.attachments = ['/workspace/note.txt'];
+    await attOnly.updateComplete;
+
+    expect(attOnly.shadowRoot!.querySelector('.msg-react-btn')).toBeNull();
+    const bubble = attOnly.shadowRoot!.querySelector<HTMLElement>('.bubble')!;
+    expect(bubble.classList.contains('has-react')).toBe(false);
+    expect(bubble.classList.contains('react-corner')).toBe(false);
+    expect(bubble.classList.contains('actions-corner')).toBe(true);
   });
 });

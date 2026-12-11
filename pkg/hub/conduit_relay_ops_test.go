@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"log"
 	"log/slog"
 	"net/http"
@@ -479,6 +480,118 @@ func TestRelaySessionRecheck_AgentDeleted(t *testing.T) {
 	assert.Equal(t, uint32(4404), res[0].CloseCode)
 }
 
+// TestRelaySessionRecheck_AgentDelegationStanding: a relay-held agent session
+// whose delegating root user is suspended or removed closes with 4401 at the
+// next periodic re-check without leaking the internal standing reason, while
+// a healthy agent in the same batch stays open.
+func TestRelaySessionRecheck_AgentDelegationStanding(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		orphan func(t *testing.T, ctx context.Context, cf *conduitFixture)
+	}{
+		{
+			name: "root_user_suspended",
+			orphan: func(t *testing.T, ctx context.Context, cf *conduitFixture) {
+				owner, err := cf.store.GetUser(ctx, cf.owner.ID())
+				require.NoError(t, err)
+				owner.Status = store.UserStatusSuspended
+				require.NoError(t, cf.store.UpdateUser(ctx, owner))
+			},
+		},
+		{
+			name: "root_user_removed",
+			orphan: func(t *testing.T, ctx context.Context, cf *conduitFixture) {
+				require.NoError(t, cf.store.DeleteUser(ctx, cf.owner.ID()))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, cf := newUserRelayOps(t)
+			ctx := context.Background()
+
+			healthyAgent := &store.Agent{
+				ID: tid("conduit-healthy-agent"), Slug: "conduit-healthy-agent", Name: "Healthy Agent",
+				ProjectID: cf.agent.ProjectID, OwnerID: cf.stranger.ID(), Ancestry: []string{cf.stranger.ID()},
+				RuntimeBrokerID: "broker-1", Phase: "running",
+			}
+			require.NoError(t, cf.store.CreateAgent(ctx, healthyAgent))
+
+			agentTok, err := cf.srv.GenerateAgentToken(cf.agent.ID, cf.agent.ProjectID, nil, AgentRoleFull, nil)
+			require.NoError(t, err)
+			healthyTok, err := cf.srv.GenerateAgentToken(healthyAgent.ID, healthyAgent.ProjectID, nil, AgentRoleFull, nil)
+			require.NoError(t, err)
+
+			adm := f.mustAdmit(t, http.Header{"X-Scion-Agent-Token": {agentTok}}, "s-agent")
+			healthyAdm := f.mustAdmit(t, http.Header{"X-Scion-Agent-Token": {healthyTok}}, "s-healthy")
+
+			res := sessionRecheck(t, f.hub,
+				relay.HubSessionRecheckItem{SessionID: "s-agent", AdmissionToken: adm.AdmissionToken},
+				relay.HubSessionRecheckItem{SessionID: "s-healthy", AdmissionToken: healthyAdm.AdmissionToken},
+			)
+			require.True(t, res[0].OK && !res[0].Close, "healthy agent passes before orphaning: %+v", res[0])
+			require.True(t, res[1].OK && !res[1].Close, "second healthy agent passes: %+v", res[1])
+
+			tc.orphan(t, ctx, cf)
+
+			res = sessionRecheck(t, f.hub,
+				relay.HubSessionRecheckItem{SessionID: "s-agent", AdmissionToken: adm.AdmissionToken},
+				relay.HubSessionRecheckItem{SessionID: "s-healthy", AdmissionToken: healthyAdm.AdmissionToken},
+			)
+			assert.False(t, res[0].OK, "orphaned agent must not pass recheck: %+v", res[0])
+			assert.True(t, res[0].Close, "orphaned agent must close at recheck: %+v", res[0])
+			assert.Equal(t, uint32(conduit.CloseUnauthenticated), res[0].CloseCode)
+			assert.Equal(t, "agent not in good standing", res[0].Reason)
+
+			assert.True(t, res[1].OK && !res[1].Close, "healthy agent unaffected by another agent's orphaning: %+v", res[1])
+		})
+	}
+}
+
+type relayStandingFaultStore struct {
+	store.Store
+	fault *storeFaultSwitch
+	err   error
+}
+
+func (s *relayStandingFaultStore) GetUser(ctx context.Context, id string) (*store.User, error) {
+	if !s.fault.Active() {
+		return s.Store.GetUser(ctx, id)
+	}
+	return nil, s.err
+}
+
+// TestRelaySessionRecheck_AgentStandingLookupFault: a store fault while
+// evaluating delegation standing during periodic re-check is treated as
+// unavailable (session stays open and its admission token is not re-issued),
+// consistent with other lookup faults in recheckRelayAdmission.
+func TestRelaySessionRecheck_AgentStandingLookupFault(t *testing.T) {
+	srv, st, _, fault := testServerWithStoreFault(t, func(inner store.Store, f *storeFaultSwitch) *relayStandingFaultStore {
+		return &relayStandingFaultStore{Store: inner, fault: f, err: errors.New("user store unavailable")}
+	})
+	cf := newConduitFixtureOn(t, srv, st)
+	f := startRelayOpsHub(t, cf.srv, cf.store)
+
+	start := time.Now()
+	now := relayClock(t, start)
+	agentTok, err := cf.srv.GenerateAgentToken(cf.agent.ID, cf.agent.ProjectID, nil, AgentRoleFull, nil)
+	require.NoError(t, err)
+	adm := f.mustAdmit(t, http.Header{"X-Scion-Agent-Token": {agentTok}}, "s-agent")
+
+	res := sessionRecheck(t, f.hub, relay.HubSessionRecheckItem{SessionID: "s-agent", AdmissionToken: adm.AdmissionToken})
+	require.True(t, res[0].OK && !res[0].Close, "healthy before fault: %+v", res[0])
+
+	// Advance past half-life so a healthy re-check would re-issue the token.
+	*now = start.Add(35 * time.Minute)
+	fault.Arm()
+
+	res = sessionRecheck(t, f.hub, relay.HubSessionRecheckItem{SessionID: "s-agent", AdmissionToken: adm.AdmissionToken})
+	assert.False(t, res[0].OK, "lookup fault must not report OK: %+v", res[0])
+	assert.False(t, res[0].Close, "lookup fault must not close the session: %+v", res[0])
+	assert.Equal(t, uint32(0), res[0].CloseCode)
+	assert.Equal(t, "unavailable", res[0].Reason)
+	assert.Empty(t, res[0].AdmissionToken, "lookup fault must not re-issue admission token")
+}
+
 // TestRelayRefresh_AgentCredential: an agent's in-band credential refresh on
 // a relay-held session is checked by the hub: a valid credential re-issues
 // the token (an expired token is accepted), a bad one is refused 401 with
@@ -661,17 +774,21 @@ func TestRelayRPC_TunnelNeedsRelayFeature(t *testing.T) {
 
 // TestRelayTunnelTargetRefusals: the answers the hub gives a relay for a
 // target that refuses the tunnel's stream follow the in-process mapping:
-// target not found is 404 agent_not_found, forbidden is 403 forbidden.
+// target not found is 404 agent_not_found, forbidden is 403 forbidden, and
+// 4504 upstream_unreachable is 503 upstream_unreachable (while non-target
+// 4504 reasons stay 503 agent_session_unavailable).
 func TestRelayTunnelTargetRefusals(t *testing.T) {
 	refusals, err := relayTunnelTargetRefusals()
 	require.NoError(t, err)
-	require.Len(t, refusals, 2)
+	require.Len(t, refusals, 3)
 	for code, want := range map[uint32]struct {
+		reason string
 		status int32
 		code   string
 	}{
-		relay.CloseTargetNotFound: {http.StatusNotFound, ErrCodeAgentNotFound},
-		conduit.CloseForbidden:    {http.StatusForbidden, ErrCodeForbidden},
+		relay.CloseTargetNotFound: {relay.ReasonTargetNotFound, http.StatusNotFound, ErrCodeAgentNotFound},
+		conduit.CloseForbidden:    {relay.ReasonForbidden, http.StatusForbidden, ErrCodeForbidden},
+		conduit.CloseRelayTimeout: {relay.ReasonUpstreamUnreachable, http.StatusServiceUnavailable, ErrCodeUpstreamUnreachable},
 	} {
 		resp := &conduitv1.RpcResponse{}
 		require.NoError(t, proto.Unmarshal(refusals[code], resp), "close code %d", code)
@@ -679,7 +796,17 @@ func TestRelayTunnelTargetRefusals(t *testing.T) {
 		assert.Contains(t, string(resp.GetBody()), want.code, "close code %d", code)
 		// The same mapping as a tunnel on a hub-held session.
 		var te *conduitTunnelError
-		require.ErrorAs(t, conduitTunnelOpenError(&conduit.CloseError{Code: code}), &te)
+		require.ErrorAs(t, conduitTunnelOpenError(&conduit.CloseError{Code: code, Reason: want.reason}), &te)
 		assert.Equal(t, want.status, int32(conduitTunnelFailures[te.failure].status), "in-process mapping for %d", code)
+		assert.Equal(t, want.code, conduitTunnelFailures[te.failure].code, "in-process code for %d", code)
+	}
+	for _, nonTargetReason := range []string{
+		"",
+		relay.ReasonRegistryUnavailable,
+		relay.ReasonUpstreamUnreachable + ": owner relay link failed",
+	} {
+		var te *conduitTunnelError
+		require.ErrorAs(t, conduitTunnelOpenError(&conduit.CloseError{Code: conduit.CloseRelayTimeout, Reason: nonTargetReason}), &te)
+		assert.Equal(t, tunnelSessionUnavailable, te.failure, "4504 reason %q must stay agent_session_unavailable", nonTargetReason)
 	}
 }

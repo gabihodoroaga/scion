@@ -28,11 +28,13 @@ import (
 )
 
 // DecisionAnswer is one answer to a decision version: the decision log
-// (choices, ptone/scion#7514). Rows are append-only and kept forever. The
-// question, key, version and label are snapshots, so a row reads the same
-// after its decision is replaced or its prompt message is purged, and the
-// answerer's name and email are snapshots kept after the user is deleted
-// (answered_by_user_id is then cleared).
+// (choices, ptone/scion#7514). Rows are append-only apart from
+// answered_by_user_id (cleared when the user is deleted) and facet_indexed
+// (set to true once the row's contribution is recorded in
+// decision_facet_entries), and are kept forever. The question, key, version
+// and label are snapshots, so a row reads the same after its decision is
+// replaced or its prompt message is purged, and the answerer's name and email
+// are snapshots kept after the user is deleted.
 type DecisionAnswer struct {
 	ent.Schema
 }
@@ -66,6 +68,19 @@ func (DecisionAnswer) Fields() []ent.Field {
 			Immutable(),
 		field.String("choice_label").
 			Immutable(),
+		// other_text is the user's trimmed free-form text, set iff
+		// choice_id = "$other" (design-8146 §4.2). Kept on user deletion (D6).
+		field.Text("other_text").
+			Optional().
+			Nillable().
+			Immutable(),
+		// comment is optional single-line plain text (<= 200 runes) attached
+		// to a user's decision answer (ptone/scion#9834). NULL when absent;
+		// kept on user deletion.
+		field.Text("comment").
+			Optional().
+			Nillable().
+			Immutable(),
 		// answered_by_user_id is cleared when the user is deleted; the name
 		// and email snapshots stay.
 		field.String("answered_by_user_id").
@@ -83,10 +98,16 @@ func (DecisionAnswer) Fields() []ent.Field {
 			Values("direct", "agent_interpreted").
 			Immutable(),
 		// outcome: confirm and override only on a direct row that follows
-		// an interpreted one.
+		// an interpreted one; dismiss on a user dismissal row.
 		field.Enum("outcome").
-			Values("answer", "confirm", "override").
+			Values("answer", "confirm", "override", "dismiss").
 			Default("answer").
+			Immutable(),
+		// dismiss_reason is optional plain text (<= 500 runes) set only when
+		// outcome == dismiss.
+		field.Text("dismiss_reason").
+			Optional().
+			Nillable().
 			Immutable(),
 		// interpreted_by_agent_id and source_message_id are set iff the
 		// provenance is agent_interpreted.
@@ -100,9 +121,9 @@ func (DecisionAnswer) Fields() []ent.Field {
 			Immutable(),
 		// surface is where the user acted.
 		field.Enum("surface").
-			Values("native", "slack", "google_chat", "discord", "telegram", "teams", "other").
+			Values("native", "decisions_page", "inbox", "slack", "google_chat", "discord", "telegram", "teams", "other").
 			Immutable(),
-		// response_message_id is the choice-response message.
+		// response_message_id is the decision-response message.
 		field.UUID("response_message_id", uuid.UUID{}).
 			Immutable(),
 		// authorizing_user_id / delegation_grant_id: the same delegated-send
@@ -135,6 +156,12 @@ func (DecisionAnswer) Fields() []ent.Field {
 		field.Bool("matched_default").
 			Default(false).
 			Immutable(),
+		// facet_indexed is true once this row's contribution is recorded in
+		// decision_facet_entries (or skipped because it contributes zero).
+		// Defaults to false so rows written by an older binary trigger fallback
+		// reads until the background indexer processes them.
+		field.Bool("facet_indexed").
+			Default(false),
 		field.Time("created_at").
 			Default(time.Now).
 			Immutable(),
@@ -154,12 +181,19 @@ func (DecisionAnswer) Indexes() []ent.Index {
 			Unique(),
 		// The project's decision log, newest first.
 		index.Fields("project_id", "created_at"),
-		// History joins choice-response messages to their answer.
+		// The decision log filtered by asking agent (Decisions agent
+		// filter on Made), newest first.
+		index.Fields("project_id", "asker_agent_id", "created_at"),
+		// History joins decision-response messages to their answer.
 		index.Fields("response_message_id"),
 		// User deletion clears answered_by_user_id on the user's answers.
 		index.Fields("answered_by_user_id"),
 		// The answers of one set submit.
 		index.Fields("batch_id"),
+		// Partial index for facet-indexer work and fallback probes:
+		// covers queries filtering on project_id WHERE facet_indexed = false.
+		index.Fields("project_id").
+			Annotations(entsql.IndexWhere("facet_indexed = false")),
 	}
 }
 

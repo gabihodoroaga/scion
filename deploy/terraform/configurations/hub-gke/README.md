@@ -23,7 +23,7 @@ Terraform's control.
 | `hub-identity` | the hub, transport and agent GSAs and their IAM, plus (opt-in `hub_workload_identity_ksa`) `roles/iam.workloadIdentityUser` on the hub GSA for `<hub>-system/scion-hub` only |
 | `cloudsql-database` | the hub's database, user and password |
 | `agent-runtime-k8s` | the agent namespace `<hub>`, the agent KSA's Workload Identity binding, and the NFS PV/PVC. With `create_hub_rbac = false`, the chart owns the hub's RBAC instead |
-| `hub-lb` | global IP (`prevent_destroy`), managed cert, HTTPS proxy and forwarding rule, HTTP->HTTPS redirect, health check (`/readyz` on 8080), health-check firewall rule (destination: the pod range only), backend service (IAP, Google-managed OAuth client), and IAP accessor grants |
+| `hub-lb` | global IP (`prevent_destroy`), managed cert, HTTPS proxy and forwarding rule, HTTP->HTTPS redirect, health check (`/readyz` on 8080), backend service (IAP, Google-managed OAuth client), and IAP accessor grants (the health-check firewall rule is owned by `shared-infra` by default; optional per-hub fallback via `create_health_check_firewall = true`) |
 | `hub-gke` | namespace `<hub>-system`, the NEG Service, the session secret, the artifacts bucket and the `helm_release` (which mounts this hub's NFS export in the hub pod; see "Workspace storage") |
 | `hub-test-runner` | only with `test_runner.enabled` (off by default): service accounts `<hub>-uat` and `<hub>-issuer`, token-creator grants for the impersonators, IAP access for `<hub>-uat` on this hub's backend service, and optional alert objects. See "Test hubs (optional)" |
 
@@ -268,30 +268,82 @@ So `hub-gke` puts the marker (never the password) in a pod annotation,
 
 ## Health-check firewall
 
-`<hub>-hub-allow-lb-hc` allows `35.191.0.0/16` and `130.211.0.0/22` to TCP 8080
-on the shared network, with the cluster's pod range as the only destination
-(`destination_ranges`, from the cluster's
-`ip_allocation_policy[0].cluster_ipv4_cidr_block`). NEG endpoints are pod IPs,
-so the rule reaches the pods and no other VM or alias IP in the shared VPC.
-Autopilot nodes carry no tags Terraform controls, so the rule is scoped by
+`configurations/shared-infra` owns a single health-check firewall rule
+(`<shared_prefix>-allow-lb-hc`) for all GKE hubs on the shared cluster. It
+allows `35.191.0.0/16` and `130.211.0.0/22` to the TCP ports listed in
+`gke_hub_health_check_ports` (default `[8080]`) on the shared network, with
+the cluster's pod range as the only destination (`destination_ranges`, from the
+cluster's `ip_allocation_policy[0].cluster_ipv4_cidr_block`). NEG endpoints are
+pod IPs, so the rule reaches the pods and no other VM or alias IP in the shared
+VPC. Autopilot nodes carry no tags Terraform controls, so the rule is scoped by
 port, source range and destination range rather than by target tag.
 
-That scope is the whole pod range, not just this hub. The rule admits the
-Google health-check and GFE ranges to tcp/8080 on **every pod in the
-cluster**: every hub's pods and every agent pod, not only this hub's. This is
-accepted because Autopilot offers no tighter scope without manual steps.
-A single shared-infra rule, replacing the per-hub rules, is tracked in
-ptone/scion#3519.
+That scope is the whole pod range, not a single hub: it admits the Google
+health-check and GFE ranges to the configured TCP port(s) on **every pod in the
+cluster** (every hub's pods and every agent pod). This is accepted because
+Autopilot offers no tighter scope without manual steps, and it is why one
+shared-infra rule serves every hub instead of duplicating identical per-hub
+rules.
+
+If a hub uses a non-default `hub_port`, add that port to
+`gke_hub_health_check_ports` in `configurations/shared-infra` and apply
+`shared-infra` before deploying the hub.
+
+### Migrating existing hubs from per-hub firewall rules
+
+Older deployments created one `<hub>-hub-allow-lb-hc` rule in each hub's state.
+Because `configurations/shared-infra` and `configurations/hub-gke` use separate
+Terraform state files, a `moved` block cannot transfer a resource across them.
+Migrate with zero downtime in this order:
+
+1. **Apply `configurations/shared-infra` first.** This creates
+   `<shared_prefix>-allow-lb-hc` alongside any existing `<hub>-hub-allow-lb-hc`
+   rules with no name collision and no interruption to live traffic or health
+   checks.
+2. **Apply each existing `configurations/hub-gke` root** (keeping the default
+   `create_health_check_firewall = false`). A plan-time lookup
+   (`data.http.shared_health_check`) verifies that
+   `<shared_prefix>-allow-lb-hc` exists, is enabled, and allows `hub_port`
+   before planning any change — so running `hub-gke` (manually or via daily CD)
+   before `shared-infra` fails closed at plan time instead of destroying the
+   live per-hub rule. Once `shared-infra` is applied, the plan shows
+   `module.hub_lb.google_compute_firewall.health_check[0]` will be destroyed
+   (moved from `module.hub_lb.google_compute_firewall.health_check`); because
+   `<shared_prefix>-allow-lb-hc` is already active, health checks are never
+   blocked.
+
+**If you must apply a hub before `shared-infra` can be applied:** temporarily
+set `create_health_check_firewall = true` in that hub's `.tfvars` file. This
+skips the shared-rule lookup, and a `moved` block inside `modules/hub-lb` moves
+the existing state address to `google_compute_firewall.health_check[0]` in
+place with no destroy-then-create. Remove `create_health_check_firewall = true`
+once `shared-infra` has been applied and re-apply the hub to delete the
+redundant per-hub rule.
+
+If you ever need to stop managing a per-hub rule in `hub-gke` without deleting
+it in GCP, run:
+
+```bash
+# Before the moved block has been applied:
+terraform state rm module.hub_lb.google_compute_firewall.health_check
+
+# If the hub was already applied with create_health_check_firewall = true:
+terraform state rm 'module.hub_lb.google_compute_firewall.health_check[0]'
+```
+
+(After `shared-infra` is applied, letting `hub-gke` destroy the redundant
+per-hub rule in step 2 is preferred so no orphaned rule remains in GCP.)
 
 ## Test hubs (optional)
 
 Two independent settings, both off by default. With defaults, neither adds a
 resource or changes the chart values.
 
-**`test_identities_enabled`** sets the chart's `hub.testIdentities.enabled`,
-which lets the hub issue test identities. When false (the default), the value
-is left out of the chart values and the chart's own default (false) applies.
-This is unrelated to test login, which the chart does not offer.
+**`test_identities_enabled`** sets the chart's `hub.hubClass` to `"test"` and
+`hub.testIdentities.enabled` to `true`, which lets the hub issue test
+identities. When false (the default), both values are left out of the chart
+values and the chart's own defaults (`""` and `false`) apply. This is
+unrelated to test login, which the chart does not offer.
 
 **`test_runner`** creates test-runner identities through
 `modules/hub-test-runner`, so an agent on another hub can run user-surface
@@ -338,6 +390,104 @@ plan time.
 | `chart_values` | every non-secret value handed to the chart |
 | `neg_zones` | zones the NEGs are created in and read from (the cluster's `node_locations`) |
 | `test_runner_uat_email`, `test_runner_uat_unique_id`, `test_runner_issuer_email`, `test_runner_issuer_unique_id` | the test-runner accounts; null unless `test_runner.enabled` |
+| `relay_sa_email` | `<hub>-relay` GSA email; null unless `conduit_relay_mode = "external"` |
+
+## Multi-replica HA and separate Conduit Relays (optional)
+
+By default `hub_replica_count = 1` and `conduit_relay_mode = "in_process"`,
+leaving single-replica plans and `chart_values` unchanged.
+
+To run multi-replica HA with separate Conduit Relay pods (`scion server start --role relay`):
+
+```hcl
+hub_replica_count   = 2
+conduit_relay_mode  = "external"
+relay_replica_count = 2
+enable_hub_pdb      = true
+enable_relay_pdb    = true
+```
+
+What Terraform and the `scion-hub` chart wire in this mode:
+
+- **Internal hop TLS (`<hub>-conduit-tls`):** whenever `hub_replica_count > 1`
+  or `conduit_relay_mode = "external"`, `modules/hub-gke` generates a per-hub
+  ECDSA CA (10-year validity, `early_renewal_hours = 2160` / 90 days) and leaf
+  certificate (1-year validity, `early_renewal_hours = 720` / 30 days) with SAN
+  `<hub>-scion-hub-relay.<hub>-system.svc` (`hashicorp/tls`) and mounts it into
+  both Hub and Relay pods (`conduit.internalTls`). Run `terraform apply` at
+  least once inside the 30-day leaf renewal window (daily CD covers this
+  automatically); Hub and Relay pods hot-reload rotated leaf certificates from
+  the mounted Secret without restarting. Because hop clients read `ca.crt` once
+  at startup, roll both `Deployment/<hub>-scion-hub` and
+  `Deployment/<hub>-scion-hub-relay` (`kubectl rollout restart`) after an apply
+  that replaces the 10-year CA inside its 90-day renewal window.
+- **Relay-peer authentication (`<hub>-conduit-peer`):** in `external` mode,
+  `modules/hub-gke` generates a 48-octet secret (distinct from the 64-octet
+  session secret) injected via `SCION_SERVER_HUB_CONDUIT_PEERSECRET`, sets
+  `conduit.peerAuth = "hmac"` so `hub-lb` stays unchanged (`ingress: proxy`
+  forwards WebSocket upgrades through the Hub to Relay pods), and renders the
+  internal `ClusterIP` Service `<hub>-scion-hub-relay:9443` (selecting Hub pods)
+  for `server.relay.hub_internal_url`.
+- **Fresh-DB bootstrap:** when `server.hub.conduit.relay_mode` is `external`
+  and the `experiments` row in `hub_settings` has no explicit `hub.conduit`
+  override yet, the Hub seeds `hub.conduit = true` during operational settings
+  initialization so both Hub and `--role relay` pods boot cleanly on a brand-new
+  database without manual intervention. (On a fresh database, relay pods may
+  restart once if they query `hub_settings` in the brief window before the Hub
+  finishes seeding `hub.conduit = true`; Kubernetes restarts them and the
+  release converges within `helm_timeout`.)
+- **Least-privilege Relay GSA (`<hub>-relay`):** `modules/hub-identity` creates
+  `<hub>-relay` with only `roles/cloudsql.client`,
+  `roles/cloudsql.instanceUser` (pre-granted alongside `cloudsql.client` for
+  parity with the Hub GSA), and `roles/logging.logWriter` (bound via Workload
+  Identity to `<hub>-system/scion-relay` — no Secret Manager, GCS, or
+  `serviceAccountTokenCreator` access). Relay pods receive an isolated
+  `<hub>-scion-hub-relay-settings` Secret containing no Hub session or OAuth
+  secrets, and are probed on `/healthz`. With the default
+  `enable_relay_db_user = false` (kept default so existing hubs see zero plan
+  diff), relay pods still share the `<hub>` PostgreSQL user's password; enable
+  `enable_relay_db_user = true` below to isolate the PostgreSQL role too.
+- **Optional dedicated Relay DB user (`enable_relay_db_user = true`):**
+  requires `conduit_relay_mode = "external"`. `modules/cloudsql-database`
+  creates the Cloud SQL user `<hub>-relay` before `helm_release.hub`, and the
+  chart wires `relay.database.user = "<hub>-relay"` on relay pods plus
+  `server.database.relay_role = "<hub>-relay"` in the Hub's `settings.yaml`. On
+  startup (including a fresh first install and every future schema upgrade), Hub
+  schema migration automatically runs idempotent PostgreSQL `GRANT`s in
+  `current_schema()` giving `<hub>-relay` `CONNECT`/`USAGE` (when missing),
+  `SELECT, INSERT, UPDATE, DELETE` on `relay_instances` and `conduit_sessions`,
+  `SELECT, INSERT, UPDATE` on `conduit_principal_epochs`, and `SELECT` on
+  `hub_settings` — no manual SQL bootstrap step is required. (Note: on shared
+  Cloud SQL instances, all `BUILT_IN` users remain members of
+  `cloudsqlsuperuser`; see `../../README.md`, "Shared-infra trust domain and
+  sizing".)
+- **Disabling `enable_relay_db_user` or rolling back `external -> in_process`:**
+  `google_sql_user.relay` sets `deletion_policy = "ABANDON"`. Once the Hub has
+  granted table/schema/database privileges to `<hub>-relay`, PostgreSQL refuses
+  `DROP ROLE` while those grants exist (`cannot be dropped because some objects
+  depend on it`). With `ABANDON`, applying `enable_relay_db_user = false` (which
+  is also required when rolling `conduit_relay_mode` back from `"external"` to
+  `"in_process"`) updates the Helm release so pods stop using `<hub>-relay`,
+  removes `server.database.relay_role` from the Hub's `settings.yaml`, destroys
+  the `<hub>-relay-db-password` and `<hub>-relay-db-dsn` Secret Manager secrets,
+  and drops `google_sql_user.relay` from Terraform state without failing the
+  apply. The password-bearing `LOGIN` role `<hub>-relay` (with its existing
+  grants) remains in the Cloud SQL instance until you clean it up manually. To
+  remove the abandoned role after the apply completes:
+  1. Connect to the hub database (`<hub_name with - replaced by _>`, for example
+     `tfha_gke_h3`) **as the `<hub>` PostgreSQL user** (the granting role; `DROP
+     OWNED BY` cannot be used without role membership) and revoke its grants in
+     the hub schema (`public` by default):
+     ```sql
+     REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM "<hub>-relay";
+     REVOKE USAGE ON SCHEMA public FROM "<hub>-relay";
+     REVOKE CONNECT ON DATABASE "<hub_db>" FROM "<hub>-relay";
+     ```
+  2. Drop the abandoned role via SQL (`DROP ROLE "<hub>-relay";` from an admin
+     session permitted to drop it) or via the Cloud SQL Admin API:
+     ```bash
+     gcloud sql users delete <hub>-relay --instance=<shared_prefix>-pg --project=<project>
+     ```
 
 ## Destroy
 
@@ -346,7 +496,11 @@ configuration fails on purpose. To retire a hub, first remove the
 `prevent_destroy` line from `modules/hub-lb/main.tf` in a deliberate change,
 then destroy. Expect the hub's DNS record to stop resolving. The agent
 namespace's NFS data follows the same rules as a Cloud Run hub (see
-`../../README.md`, "Destroy runbook").
+`../../README.md`, "Destroy runbook"). If `enable_relay_db_user = true` was ever
+applied, `google_sql_user.relay` is abandoned on destroy (`deletion_policy =
+"ABANDON"`); once the hub database `<hub_db>` is gone, delete the leftover
+`<hub>-relay` Cloud SQL user (`DROP ROLE "<hub>-relay";` or `gcloud sql users
+delete <hub>-relay --instance=<shared_prefix>-pg --project=<project>`).
 
 ## Tests
 
@@ -359,9 +513,9 @@ terraform test
 The tests run with mock providers and need no credentials. They prove the root
 composes and plans, the front-door contract, the LB's timeout and health check,
 the digest pin, `auth=password`, `create_hub_rbac = false`, both
-first-install states, the NEG zones (from `node_locations`) and the GKE version
-check, the firewall's pod-range destination, that the test-hub settings add
-nothing by default, the `test_runner` module wiring and
+first-install states, the NEG zones (from `node_locations`) and the GKE version check, that the
+per-hub health-check firewall is off by default and opts in cleanly, that the
+test-hub settings add nothing by default, the `test_runner` module wiring and
 pass-through outputs, and the `hub.testIdentities.enabled` chart value (the
 `test_runner.impersonators` validations are tested in the module). They
 cannot prove the APIs accept the resources, the NEG timing, or that the hub

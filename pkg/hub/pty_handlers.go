@@ -110,6 +110,14 @@ func (s *Server) handleAgentPTY(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Shell execution containers hold human CLI credentials (ptone/scion#8812
+	// §3.4 S1, G3): no agent principal or delegated agent credential may attach.
+	// Keyed on the agent, not the experiment flag.
+	if isShellAgent(agent) && (isDelegatedAgentIdentity(identity) || identity.Type() == "agent") {
+		writeError(w, http.StatusForbidden, ErrCodeForbidden, "execution container: human principals only", nil)
+		return
+	}
+
 	// An agent delegated credential is decided by its own procedure, on
 	// this handshake only; the established session is not re-checked
 	// (.design/agent-delegation.md §16.6). Every other caller kind keeps
@@ -197,6 +205,10 @@ func (s *Server) handleAgentPTY(w http.ResponseWriter, r *http.Request) {
 // which is a new handshake). A denial answers 403 forbidden and never
 // carries the decision's reason (.design/agent-delegation.md §11.4).
 func (s *Server) authorizeDelegatedAttach(w http.ResponseWriter, r *http.Request, identity Identity, agent *store.Agent) bool {
+	if isShellAgent(agent) {
+		writeError(w, http.StatusForbidden, ErrCodeForbidden, "execution container: human principals only", nil)
+		return false
+	}
 	decision := s.authzService.Decide(r.Context(), AuthzRequest{
 		Principal:  principalContextForIdentity(identity),
 		Credential: credentialContextForIdentity(identity),
@@ -429,14 +441,14 @@ func ptyCloseCause(err error) (int, string) {
 	case errors.As(err, &brokerWrite):
 		return wsprotocol.ClosePTYUpstreamUnavailable, wsprotocol.CloseReasonBrokerWriteFailed
 	case errors.As(err, &clientRead):
-		var ce *websocket.CloseError
-		if errors.As(clientRead.err, &ce) {
+		if isDeliberateClientClose(clientRead.err) {
 			// Close-code row 1000: the client closed deliberately. (gorilla has
 			// already echoed the client's own close frame, so this frame is
 			// best effort.)
 			return websocket.CloseNormalClosure, ""
 		}
-		// Read error without a close frame (pong timeout, TCP loss): the
+		// Read error without a close frame (pong timeout, TCP loss, or a
+		// synthesized local-only CloseError such as 1006 on TCP FIN): the
 		// client did not close deliberately, so never report 1000. The frame
 		// is best effort; a client that still receives it may retry.
 		return wsprotocol.ClosePTYInternalError, wsprotocol.CloseReasonClientReadFailed
@@ -445,6 +457,16 @@ func ptyCloseCause(err error) (int, string) {
 	default:
 		return wsprotocol.ClosePTYInternalError, wsprotocol.CloseReasonInternalError
 	}
+}
+
+// isDeliberateClientClose reports whether err wraps a WebSocket CloseError
+// with a wire-sendable status code. Local-only sentinel codes synthesized by
+// gorilla/websocket when no wire status was received (1006 CloseAbnormalClosure
+// on a TCP FIN without a close frame, 1005 CloseNoStatusReceived on an empty
+// close frame) return false.
+func isDeliberateClientClose(err error) bool {
+	var ce *websocket.CloseError
+	return errors.As(err, &ce) && wsprotocol.IsSendableCloseCode(ce.Code)
 }
 
 // isExpectedPTYEnd reports whether err is an ordinary end of a PTY session
@@ -466,8 +488,7 @@ func isExpectedPTYEnd(err error) bool {
 	if errors.As(err, &streamClosed) {
 		return true
 	}
-	var ce *websocket.CloseError
-	return errors.As(err, &ce)
+	return isDeliberateClientClose(err)
 }
 
 // newPTYSession creates a PTY session on the broker's current control

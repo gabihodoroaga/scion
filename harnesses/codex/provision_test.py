@@ -19,6 +19,7 @@ import json
 import os
 import importlib.util
 import re
+import subprocess
 import tempfile
 import tomllib
 import unittest
@@ -1411,6 +1412,150 @@ class CodexProvisionTest(unittest.TestCase):
         self.assertEqual(len(warnings), 1)
 
 
+class CodexMcpHeaderMappingTest(unittest.TestCase):
+    """ptone/scion#10228: map ${VAR} MCP headers to Codex env-backed fields."""
+
+    def test_bearer_token_env_var_mapping(self) -> None:
+        for transport in ("streamable-http", "sse"):
+            for header_name, header_val, expected_var in (
+                ("Authorization", "Bearer ${SCION_MCP_TOKEN}", "SCION_MCP_TOKEN"),
+                ("authorization", "bearer ${MY_TOKEN}", "MY_TOKEN"),
+                ("AUTHORIZATION", "BEARER  ${UPPER_TOKEN}", "UPPER_TOKEN"),
+            ):
+                with self.subTest(transport=transport, header=header_name, val=header_val):
+                    section = provision._build_mcp_section(
+                        "scion",
+                        {
+                            "transport": transport,
+                            "url": "https://hub.example.com/mcp",
+                            "headers": {header_name: header_val},
+                        },
+                    )
+                    self.assertIsNotNone(section)
+                    assert section is not None
+                    self.assertNotIn("${", section)
+                    parsed = tomllib.loads(section)["mcp_servers"]["scion"]
+                    self.assertEqual(parsed["url"], "https://hub.example.com/mcp")
+                    self.assertEqual(parsed["bearer_token_env_var"], expected_var)
+                    self.assertNotIn("http_headers", parsed)
+                    self.assertNotIn("env_http_headers", parsed)
+
+    def test_env_http_headers_mapping(self) -> None:
+        section = provision._build_mcp_section(
+            "scion",
+            {
+                "transport": "streamable-http",
+                "url": "https://hub.example.com/mcp",
+                "headers": {
+                    "X-Scion-Federation-Token": "${SCION_FEDERATION_TOKEN}",
+                    "X-Api-Key": "${API_KEY}",
+                },
+            },
+        )
+        self.assertIsNotNone(section)
+        assert section is not None
+        self.assertNotIn("${", section)
+        parsed = tomllib.loads(section)["mcp_servers"]["scion"]
+        self.assertEqual(
+            parsed["env_http_headers"],
+            {
+                "X-Api-Key": "API_KEY",
+                "X-Scion-Federation-Token": "SCION_FEDERATION_TOKEN",
+            },
+        )
+        self.assertNotIn("bearer_token_env_var", parsed)
+        self.assertNotIn("http_headers", parsed)
+
+    def test_authorization_non_bearer_env_var_uses_env_http_headers(self) -> None:
+        section = provision._build_mcp_section(
+            "scion",
+            {
+                "transport": "streamable-http",
+                "url": "https://hub.example.com/mcp",
+                "headers": {"Authorization": "${RAW_AUTH_HEADER}"},
+            },
+        )
+        self.assertIsNotNone(section)
+        assert section is not None
+        self.assertNotIn("${", section)
+        parsed = tomllib.loads(section)["mcp_servers"]["scion"]
+        self.assertEqual(parsed["env_http_headers"], {"Authorization": "RAW_AUTH_HEADER"})
+        self.assertNotIn("bearer_token_env_var", parsed)
+        self.assertNotIn("http_headers", parsed)
+
+    def test_literal_headers_remain_in_http_headers(self) -> None:
+        section = provision._build_mcp_section(
+            "scion",
+            {
+                "transport": "streamable-http",
+                "url": "https://hub.example.com/mcp",
+                "headers": {
+                    "Authorization": "Bearer literal-static-value",
+                    "X-Client": "scion",
+                },
+            },
+        )
+        self.assertIsNotNone(section)
+        assert section is not None
+        parsed = tomllib.loads(section)["mcp_servers"]["scion"]
+        self.assertEqual(
+            parsed["http_headers"],
+            {
+                "Authorization": "Bearer literal-static-value",
+                "X-Client": "scion",
+            },
+        )
+        self.assertNotIn("bearer_token_env_var", parsed)
+        self.assertNotIn("env_http_headers", parsed)
+
+    def test_mixed_headers_split_cleanly_and_never_write_token_to_config_toml(self) -> None:
+        secret_bearer = "super-secret-bearer-token-value"
+        secret_fed = "super-secret-federation-token-value"
+        spec = {
+            "transport": "streamable-http",
+            "url": "https://hub.example.com/mcp",
+            "headers": {
+                "Authorization": "Bearer ${SCION_MCP_TOKEN}",
+                "X-Scion-Federation-Token": "${SCION_FEDERATION_TOKEN}",
+                "X-Client": "scion",
+                "Accept": "application/json",
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            with temporary_home(tmp), mock.patch.dict(
+                os.environ,
+                {
+                    "SCION_MCP_TOKEN": secret_bearer,
+                    "SCION_FEDERATION_TOKEN": secret_fed,
+                },
+            ):
+                section = provision._build_mcp_section("scion", spec)
+                self.assertIsNotNone(section)
+                assert section is not None
+                ctx = _test_ctx()
+                provision._write_mcp_to_config(ctx, {"scion": section})
+                config_path = os.path.join(tmp, ".codex", "config.toml")
+                with open(config_path, encoding="utf-8") as f:
+                    raw = f.read()
+
+        self.assertNotIn(secret_bearer, raw)
+        self.assertNotIn(secret_fed, raw)
+        self.assertNotIn("${SCION_MCP_TOKEN}", raw)
+        self.assertNotIn("${SCION_FEDERATION_TOKEN}", raw)
+
+        parsed = tomllib.loads(raw)["mcp_servers"]["scion"]
+        self.assertEqual(parsed["url"], "https://hub.example.com/mcp")
+        self.assertEqual(parsed["bearer_token_env_var"], "SCION_MCP_TOKEN")
+        self.assertEqual(
+            parsed["env_http_headers"],
+            {"X-Scion-Federation-Token": "SCION_FEDERATION_TOKEN"},
+        )
+        self.assertEqual(
+            parsed["http_headers"],
+            {"Accept": "application/json", "X-Client": "scion"},
+        )
+
+
 class CodexShippedHookConfigTest(unittest.TestCase):
     """The shipped home/.codex/config.toml wires every hook event Scion maps.
 
@@ -1580,6 +1725,76 @@ class CodexShippedHookConfigTest(unittest.TestCase):
                 with open(config_path, "rb") as f:
                     data = tomllib.load(f)
         self.assertEqual(data["hooks"], self._load_config()["hooks"])
+
+    def test_no_legacy_notify_or_auto_complete_wired(self) -> None:
+        # ptone/scion#7856: config.toml must not wire legacy `notify` alongside
+        # hooks.Stop, and config.yaml must not export SCION_CODEX_NOTIFY_AUTO_COMPLETE.
+        self.assertNotIn("notify", self._load_config())
+        bundle_cfg_path = os.path.join(self.HARNESS_DIR, "config.yaml")
+        with open(bundle_cfg_path, encoding="utf-8") as f:
+            bundle_cfg_text = f.read()
+        self.assertNotIn("SCION_CODEX_NOTIFY_AUTO_COMPLETE", bundle_cfg_text)
+
+    def test_scion_notify_ignores_turn_complete_and_forwards_stop_once(self) -> None:
+        # Even if an un-upgraded config.toml still calls scion_notify.sh via
+        # `notify`, agent-turn-complete must neither emit task_completed nor
+        # forward to `sciontool hook` (which would double-count max_turns).
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = os.path.join(tmp, "bin")
+            os.makedirs(bin_dir)
+            calls_log = os.path.join(tmp, "calls.jsonl")
+            shim_path = os.path.join(bin_dir, "sciontool")
+            with open(shim_path, "w", encoding="utf-8") as f:
+                f.write(
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, sys\n"
+                    "with open(os.environ['CALLS_LOG'], 'a', encoding='utf-8') as out:\n"
+                    "    out.write(json.dumps({'argv': sys.argv[1:], 'stdin': sys.stdin.read()}) + '\\n')\n"
+                )
+            os.chmod(shim_path, 0o755)
+            env = dict(os.environ)
+            env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
+            env["CALLS_LOG"] = calls_log
+
+            turn_complete = json.dumps(
+                {
+                    "type": "agent-turn-complete",
+                    "title": "Turn 1",
+                    "last-assistant-message": "Still investigating",
+                }
+            )
+            subprocess.run(
+                ["sh", self.NOTIFY_PATH, turn_complete],
+                input="",
+                text=True,
+                env=env,
+                check=True,
+            )
+            subprocess.run(
+                ["sh", self.NOTIFY_PATH],
+                input=turn_complete,
+                text=True,
+                env=env,
+                check=True,
+            )
+            self.assertFalse(
+                os.path.exists(calls_log),
+                "scion_notify.sh must ignore agent-turn-complete so it neither marks COMPLETED nor double-counts max_turns",
+            )
+
+            stop_payload = json.dumps({"hook_event_name": "Stop", "session_id": "s-1"})
+            subprocess.run(
+                ["sh", self.NOTIFY_PATH],
+                input=stop_payload,
+                text=True,
+                env=env,
+                check=True,
+            )
+            with open(calls_log, encoding="utf-8") as f:
+                calls = [json.loads(line) for line in f if line.strip()]
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0]["argv"], ["hook", "--dialect=codex"])
+            self.assertEqual(json.loads(calls[0]["stdin"]), {"hook_event_name": "Stop", "session_id": "s-1"})
 
 
 class _FakeCodexCLI:
@@ -1911,6 +2126,43 @@ class TestCodexAgentPlugins(unittest.TestCase):
         self.assertIn("scion-agent-plugins", data.get("marketplaces", {}))
         self.assertTrue(data["plugins"]["scion-smoke@scion-agent-plugins"]["enabled"])
         self.assertIn("srv", data.get("mcp_servers", {}))
+
+
+class TestSeedConfigFeedbackSuppression(unittest.TestCase):
+    def test_seed_config_disables_feedback_and_preserves_other_settings(self) -> None:
+        seed_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            "home",
+            ".codex",
+            "config.toml",
+        )
+        with open(seed_path, "rb") as f:
+            data = tomllib.load(f)
+
+        self.assertIs(data.get("feedback", {}).get("enabled"), False)
+        self.assertIs(data.get("check_for_update_on_startup"), False)
+        self.assertEqual(data.get("approval_policy"), "never")
+        self.assertIs(data.get("features", {}).get("hooks"), True)
+        self.assertIn("otel", data)
+
+    def test_reconcile_preserves_explicit_user_feedback_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, temporary_home(tmp):
+            codex_dir = os.path.join(tmp, ".codex")
+            os.makedirs(codex_dir, exist_ok=True)
+            config_path = os.path.join(codex_dir, "config.toml")
+            with open(config_path, "w", encoding="utf-8") as f:
+                f.write(
+                    'approval_policy = "never"\n\n'
+                    "[feedback]\n"
+                    "enabled = true\n"
+                )
+            provision._reconcile_codex_toml(_test_ctx(), None, "gpt-5.4")
+            with open(config_path, "rb") as f:
+                data = tomllib.load(f)
+
+        self.assertIs(data.get("feedback", {}).get("enabled"), True)
+        self.assertEqual(data.get("approval_policy"), "never")
+
 
 if __name__ == "__main__":
     unittest.main()

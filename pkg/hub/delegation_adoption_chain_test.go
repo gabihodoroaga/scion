@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/delegationadoption"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/google/uuid"
@@ -120,7 +121,7 @@ func TestAdoptedParentChildCeilingIsSubsetOfAncestors(t *testing.T) {
 
 	_, childEdge := f.childOf(t, f.legacy, "adopt-subset-x")
 	assert.Subset(t, lEdge.PermissionIDs, childEdge.PermissionIDs, "a new child of an adopted parent stays within it")
-	assert.Equal(t, hubDeliveryPermissionList, deliverOf(childEdge.PermissionIDs), "the adopted chain passes delivery eligibility")
+	assert.Equal(t, authz.HubDeliveryPermissionList, deliverOf(childEdge.PermissionIDs), "the adopted chain passes delivery eligibility")
 }
 
 // Parity: the adopted full ceiling is what a session-created full parent
@@ -147,7 +148,7 @@ func TestAdoptedEdgeMatchesNewChildParity(t *testing.T) {
 			childAtV1 = append(childAtV1, id)
 			continue
 		}
-		assert.True(t, legacyChainExcludedPermissions[id], "%s is left out of the adopted ceiling but held by unrecorded chains", id)
+		assert.True(t, authz.LegacyChainExcludedPermissions[id], "%s is left out of the adopted ceiling but held by unrecorded chains", id)
 	}
 	assert.Equal(t, childAtV1, withoutUse)
 	assert.True(t, roleFitsCeiling(adopted.EffectCeiling, AgentRoleFull))
@@ -219,7 +220,7 @@ func TestAdoptedEdgeDeniesOtherProject(t *testing.T) {
 		CreateAgentRequest{Name: "adopt-proj-x"}, f.agentToken(t, f.legacy.ID))
 	assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 	var cause DenyCause
-	allowed, _, err := f.srv.authzService.walkDelegationChainWithCause(ctx, Resource{Type: "agent", ParentType: "project", ParentID: other.ID},
+	allowed, _, err := f.srv.authzService.WalkDelegationChainWithCause(ctx, Resource{Type: "agent", ParentType: "project", ParentID: other.ID},
 		ActionCreate, "agent.create", f.legacy.ID, false, store.RoleScopeProject, other.ID, nil, &cause)
 	require.NoError(t, err)
 	assert.False(t, allowed, "the adopted edge supplies nothing in another project")
@@ -247,8 +248,7 @@ func TestRevokedAdoptedAncestorDeniesDescendant(t *testing.T) {
 	runBootAdoption(t, g.store)
 	legacy, err := g.store.GetAgent(ctx, g.legacy.ID)
 	require.NoError(t, err)
-	legacy.DeletedAt = time.Now()
-	require.NoError(t, g.store.UpdateAgent(ctx, legacy))
+	markAgentSoftDeletedAt(t, ctx, g.store, legacy.ID, time.Now())
 	assert.Equal(t, http.StatusForbidden, g.createAsParent(t, gToken, g.assignBody("adopt-revoke-del-x")).Code)
 }
 
@@ -317,16 +317,15 @@ func TestAdoptedAgentRuntimeSecretFetch(t *testing.T) {
 	assert.Contains(t, rec.Body.String(), "adopt-value")
 }
 
-// Scheduled dispatch writes every child with applied role none (and NoAuth)
-// and an edge of role none. A fire runs on the schedule's recorded
-// authorization revision, so the edge carries recorded V1 scheduler
-// provenance and the automatic cohort leaves it as recorded. This pins the
-// role invariant: if the scheduled-create path ever wrote a real role, the
-// child would hold authority its schedule never granted. Legacy unrecorded
-// scheduled rows are excluded as role_none
-// (TestPlanExcludesRoleNoneScheduledRows).
-func TestScheduledDispatchChildEdgeHasRoleNone(t *testing.T) {
+// A scheduled dispatch fire runs on the schedule's recorded authorization
+// revision, so the child and its delegation edge carry recorded V1 scheduler
+// provenance, the resolved default-ladder role, and NoAuth=false unless opted
+// out (headless-identity-note.md §2–§3), and the automatic adoption cohort
+// leaves the hop as recorded. Legacy unrecorded scheduled rows with role none
+// remain excluded as role_none (TestPlanExcludesRoleNoneScheduledRows).
+func TestScheduledDispatchChildEdgeRecordedRole(t *testing.T) {
 	srv, s, user, project := setupAgentRoleTest(t)
+	linkScheduledDispatchBroker(t, s, project.ID)
 	ctx := context.Background()
 	evt := withSessionRevision(store.ScheduledEvent{
 		ID:         tid("scheduled-dispatch-edge-role"),
@@ -337,16 +336,16 @@ func TestScheduledDispatchChildEdgeHasRoleNone(t *testing.T) {
 		ScheduleID: tid("scheduled-dispatch-edge-role-schedule"),
 		FireAt:     time.Now(),
 	}, user.ID)
-	require.NoError(t, srv.dispatchAgentEventHandler()(ctx, evt))
+	require.NoError(t, fireScheduledActionForTest(ctx, srv, "dispatch_agent", evt))
 	child, err := s.GetAgentBySlug(ctx, project.ID, "scheduled-edge-child")
 	require.NoError(t, err)
 	require.NotNil(t, child.AppliedConfig)
-	assert.Equal(t, string(AgentRoleNone), child.AppliedConfig.AgentRole)
-	assert.True(t, child.AppliedConfig.NoAuth)
+	assert.Equal(t, string(AgentRoleFull), child.AppliedConfig.AgentRole)
+	assert.False(t, child.AppliedConfig.NoAuth)
 
 	edges := activeEdgesFor(t, s, child.ID)
 	require.Len(t, edges, 1)
-	assert.Equal(t, string(AgentRoleNone), edges[0].Role)
+	assert.Equal(t, string(AgentRoleFull), edges[0].Role)
 	assertSchedulerProvenance(t, evt, edges[0], store.DelegationPrincipalUser, user.ID)
 	assert.Equal(t, store.EffectCeiling{Kind: store.EffectCeilingPrincipal}, edges[0].EffectCeiling)
 

@@ -25,11 +25,14 @@ import (
 	"io/fs"
 	"log"
 	"log/slog"
+	"net"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -39,6 +42,7 @@ import (
 	policytroubleshooteriam "cloud.google.com/go/policytroubleshooter/iam/apiv3"
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/metric"
+	"golang.org/x/net/http/httpguts"
 	"google.golang.org/api/option"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent"
@@ -52,11 +56,13 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/ent"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/entc"
 	"github.com/GoogleCloudPlatform/scion/pkg/eventbus"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/harness"
 	"github.com/GoogleCloudPlatform/scion/pkg/hostlimits"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/maintenance"
 	"github.com/GoogleCloudPlatform/scion/pkg/keyring"
+	"github.com/GoogleCloudPlatform/scion/pkg/mcpserver"
 	"github.com/GoogleCloudPlatform/scion/pkg/observability/dbmetrics"
 	"github.com/GoogleCloudPlatform/scion/pkg/observability/dispatchmetrics"
 	"github.com/GoogleCloudPlatform/scion/pkg/observability/hubexport"
@@ -71,17 +77,20 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/runtime"
 	cloudrunruntime "github.com/GoogleCloudPlatform/scion/pkg/runtime/cloudrun"
 	"github.com/GoogleCloudPlatform/scion/pkg/runtimebroker"
+	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/firewallpolicy"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/secretmigration"
 	"github.com/GoogleCloudPlatform/scion/pkg/storage"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/store/entadapter"
+	"github.com/GoogleCloudPlatform/scion/pkg/transportauth"
 	"github.com/GoogleCloudPlatform/scion/pkg/transportauth/adcsource"
 	"github.com/GoogleCloudPlatform/scion/pkg/util"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/asyncwrite"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/cloudrunenv"
 	gcputil "github.com/GoogleCloudPlatform/scion/pkg/util/gcp"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/logging"
+	"github.com/GoogleCloudPlatform/scion/pkg/version"
 	"github.com/GoogleCloudPlatform/scion/web"
 	"github.com/knadh/koanf/v2"
 	"github.com/spf13/cobra"
@@ -232,6 +241,7 @@ func runServerStart(cmd *cobra.Command, args []string) error {
 	// handlers built by initServerLogging follow the shared level state, so
 	// this takes effect for every later record.
 	applyServerLogLevelSetting(cfg.LogLevel)
+	logWorkstationRequestLogNotice(slog.Default(), hostedMode, requestLogger)
 	if enableHub {
 		warnRetiredServerSettings(slog.Default(), serverConfigPath)
 		if err := resolveHubProjectStorage(cfg); err != nil {
@@ -239,15 +249,10 @@ func runServerStart(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// 3. Resolve admin mode settings
+	// 3. Resolve admin mode settings (file tier uses settings.yaml; DB tier
+	// applies the maintenance section from the operational settings snapshot).
 	adminMode := cfg.AdminMode
-	if os.Getenv("SCION_SERVER_ADMIN_MODE") != "" {
-		adminMode = parseBoolEnv("SCION_SERVER_ADMIN_MODE")
-	}
 	maintenanceMessage := cfg.MaintenanceMessage
-	if v := os.Getenv("SCION_SERVER_MAINTENANCE_MESSAGE"); v != "" {
-		maintenanceMessage = v
-	}
 
 	// 4. Ensure global directory exists
 	globalDir, err := config.GetGlobalDir()
@@ -306,47 +311,30 @@ func runServerStart(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// 4b. Workstation mode only: without an image registry the co-located
-	// broker cannot pull agent images. Rather than exiting, start the hub
-	// and web without the broker so the onboarding wizard (which sets the
-	// registry) is reachable. This runs before the hub is created so the
-	// broker is never marked as expected (ExpectEmbeddedBroker), which
-	// would leave /healthz degraded. Hosted mode keeps failing fast at
-	// broker start (step 13). The broker cannot be started in place later,
-	// so the fix is a restart.
+	// 4b. Workstation mode: a co-located broker (hub or web enabled) starts
+	// even when image_registry is not yet configured so the onboarding wizard
+	// can save it via PUT /api/v1/system/registry and live-update the running
+	// broker via the co-located settings overlay without requiring a restart.
+	// A broker-only workstation server has no wizard to set the registry
+	// later, so it fails fast here; hosted mode keeps failing fast at broker
+	// start (step 13).
 	//
-	// A registry saved through the wizard lives in the hub database, which
-	// is not open yet. When the env and file check fails and the hub is
-	// enabled, the decision is deferred until the store is open (step 8)
-	// and completes there, before the hub is created (step 11)
-	// (ptone/scion#3916).
-	registryDecisionDeferred := false
-	registryFromHubDB := false
-	// The env and file check reads the global settings only, like the
-	// readiness check before a daemon start (server_start_ready.go), never
-	// a project found from the working directory (ptone/scion#5362).
+	// The env and file check reads the global settings only, never a project
+	// found from the working directory (ptone/scion#5362).
 	requireServerImageRegistry := func() error { return requireImageRegistryForBrokerAt(globalDir) }
 	if !hostedMode {
-		disableBroker, err := workstationBrokerRegistryDegrade(cfg.RuntimeBroker.Enabled, enableHub || enableWeb, requireServerImageRegistry)
-		if err != nil {
+		if err := workstationBrokerRegistryCheck(cfg.RuntimeBroker.Enabled, enableHub || enableWeb, requireServerImageRegistry); err != nil {
 			return err
-		}
-		switch {
-		case disableBroker && enableHub:
-			// Off until step 8b decides, so the checks before it (the
-			// port check included) treat the broker as not started, as
-			// they did before the deferral; 8b re-checks its port if it
-			// turns the broker back on.
-			registryDecisionDeferred = true
-			cfg.RuntimeBroker.Enabled = false
-		case disableBroker:
-			disableWorkstationBrokerForRegistry(cfg)
 		}
 	}
 
 	// 5. Check if at least one server is enabled
-	if !enableHub && !cfg.RuntimeBroker.Enabled && !enableWeb {
-		return fmt.Errorf("no server components enabled; use --enable-hub, --enable-runtime-broker, or --enable-web")
+	if !enableHub && !cfg.RuntimeBroker.Enabled && !enableWeb && !cfg.MCP.Enabled {
+		return fmt.Errorf("no server components enabled; use --enable-hub, --enable-runtime-broker, --enable-web, or --enable-mcp")
+	}
+	standaloneMCPCfg, err := resolveStandaloneMCPStartup(cfg, enableHub)
+	if err != nil {
+		return err
 	}
 
 	validateHostedBasic(cfg)
@@ -359,6 +347,15 @@ func runServerStart(cmd *cobra.Command, args []string) error {
 	if err := validateBrokerStateDir(cfg); err != nil {
 		return err
 	}
+	if _, err := cfg.RuntimeBroker.InitFirewall.Normalize(); err != nil {
+		return fmt.Errorf("invalid server.broker.init_firewall: %w", err)
+	}
+	if _, err := config.ResolveConduitDeliverRuntimes(cfg.RuntimeBroker.ConduitDeliverRuntimes); err != nil {
+		return fmt.Errorf("invalid server.broker.conduit_deliver_runtimes: %w", err)
+	}
+	if _, err := cfg.Hub.InitFirewall.Normalize(); err != nil {
+		return fmt.Errorf("invalid server.hub.init_firewall: %w", err)
+	}
 
 	// 5b. The convert host lock (convert-apply design section 4.7): a
 	// process that hosts the Runtime Broker refuses to start while a
@@ -368,7 +365,7 @@ func runServerStart(cmd *cobra.Command, args []string) error {
 	// then releases it, so a convert that starts later finds the running
 	// server. On a failed start the deferred release frees it.
 	var convertLock *brokerconvert.HostLock
-	if cfg.RuntimeBroker.Enabled || registryDecisionDeferred {
+	if cfg.RuntimeBroker.Enabled {
 		if convertLock, err = acquireConvertStartLock(globalDir); err != nil {
 			return err
 		}
@@ -425,20 +422,26 @@ func runServerStart(cmd *cobra.Command, args []string) error {
 	// none: each phase keeps its own bound) and its phase deadlines; see
 	// cmd/server_shutdown.go for the order.
 	shutdownPlan := serverShutdownPlan{q: shutdownSeq, budget: serverShutdownBudgetFor(cfg)}
+	shutdownSeq.addStep(shutdownPhaseMark, func() {
+		log.Printf("Shutdown lame-duck window: %s", shutdownPlan.budget.effectiveLameDuck())
+	})
 	// With the budget set, the process exits within the grace whatever
 	// close is still running.
 	shutdownPlan.armExitWatchdog(signalsCtx.Done())
-	// The hub front waits for the co-located broker before it closes its
-	// listener (hub.ShutdownHooks.BeforeHTTPDrain).
+	// The hub front waits for the co-located broker, embedded MCP listener,
+	// and bounded lame-duck window before closing its listener and tearing
+	// down the Hub (hub.ShutdownHooks.BeforeHTTPDrain).
 	brokerStop := newColocatedBrokerStop()
+	mcpStop := newEmbeddedMCPStop()
+	brokerBeforeDrain := brokerStop.beforeHTTPDrain(shutdownClock, brokerStopWaitFallback, shutdownPlan.brokerContext)
 	frontShutdownHooks := hub.ShutdownHooks{
 		Context:          shutdownPlan.teardownContext,
 		HTTPDrainContext: shutdownPlan.httpDrainContext,
-		BeforeHTTPDrain:  brokerStop.beforeHTTPDrain(shutdownClock, brokerStopWaitFallback, shutdownPlan.brokerContext),
+		BeforeHTTPDrain:  composeBeforeHTTPDrain(brokerBeforeDrain, mcpStop, shutdownPlan.httpDrainContext, shutdownPlan.waitLameDuck),
 	}
 
 	var wg sync.WaitGroup
-	errCh := make(chan error, 3)
+	errCh := make(chan error, 8)
 
 	// Server boot hook: warn about legacy environment variables scion no
 	// longer reads, before project discovery and storage init. This is the
@@ -497,23 +500,6 @@ func runServerStart(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	// 8b. Complete the deferred workstation registry decision (step 4b):
-	// a saved hub value, or a hub file-tier value (SCION_SERVER_* /
-	// SCION_SEED_*), keeps the broker; otherwise it is not started.
-	if registryDecisionDeferred {
-		settingStore, _ := s.(store.HubSettingStore)
-		active := colocatedActiveProfile()
-		if managedImageRegistryConfigured(ctx, settingStore, active) || bootstrapImageRegistryConfigured(serverConfigPath, active) {
-			registryFromHubDB = true
-			cfg.RuntimeBroker.Enabled = true
-			if err := checkBrokerPort(cfg); err != nil {
-				return err
-			}
-		} else {
-			disableWorkstationBrokerForRegistry(cfg)
-		}
-	}
-
 	// Load the global settings early so both Hub and Broker can use the
 	// legacy hub.endpoint fallback.
 	brokerSettings, brokerDefaultProfile := loadServerSettings()
@@ -521,15 +507,17 @@ func runServerStart(cmd *cobra.Command, args []string) error {
 		brokerSettings.Hub = &config.HubClientConfig{}
 	}
 
-	// 9. Initialize dev auth
+	// 9. Initialize dev auth. On a hosted server dev auth is allowed only
+	// on a test hub whose test mode startup gate passes, decided here,
+	// before the dev token exists.
+	if err := validateHostedDevAuthTestHub(cfg, hostedMode, cfg.Auth.Enabled, s != nil, testInfraMarkerReader(ctx, entClient)); err != nil {
+		return err
+	}
 	var devAuthToken string
 	if cfg.Auth.Enabled {
 		devAuthToken, err = initDevAuth(cfg, globalDir)
 		if err != nil {
 			return err
-		}
-		if hostedMode {
-			log.Println("WARNING: Development authentication enabled - not for production use")
 		}
 	}
 
@@ -571,6 +559,13 @@ func runServerStart(cmd *cobra.Command, args []string) error {
 		}
 		if gcpBackend, ok := secretBackend.(*secret.GCPBackend); ok {
 			gcpBackend.SetHubName(cfg.Hub.ResolveHubName())
+		}
+		if sbErr == nil && entClient != nil {
+			runWithAdvisoryLock(ctx, s, store.LockPluginSecretsMigration, "retire variable secret leftovers", func() {
+				if err := entc.MigrateRetireVariableSecretTypeLeftovers(ctx, entClient, secretBackend); err != nil {
+					log.Printf("Warning: failed to clean up retired variable secrets: %v", err)
+				}
+			})
 		}
 	}
 
@@ -638,6 +633,15 @@ func runServerStart(cmd *cobra.Command, args []string) error {
 			hubSrv.ExpectEmbeddedBroker()
 		}
 
+		// The artifact store initializes in step 14, after the HTTP listener
+		// starts. Mark it as initializing now whenever the store exposes a
+		// raw SQL handle so /readyz stays 503 (when artifacts are enabled)
+		// and artifact routes return a retryable 503 until SetArtifactStore
+		// completes (ptone/scion#5712).
+		if rawSQLDB(s) != nil {
+			hubSrv.ExpectArtifactStore()
+		}
+
 		// Metrics and traces share one resolved identity. initHubServerFn
 		// has applied the operational settings, so the hub name is the
 		// applied one (ptone/scion#4903).
@@ -659,12 +663,51 @@ func runServerStart(cmd *cobra.Command, args []string) error {
 		}
 		log.Print(obs.Tracing.LogLine())
 
-		// Wire hub OTel metrics export to Cloud Monitoring.
-		if obs.Metrics.Enabled {
-			mp, mpErr := hubmetrics.NewMeterProvider(ctx, obs.Metrics.Project.ID, telemetryID.metricsOptions()...)
+		// Wire hub OTel metrics export to Cloud Monitoring and/or operator OTLP.
+		otlpEndpointConfigured := hubmetrics.HasOTLPEndpointEnv()
+		if otlpEndpointConfigured {
+			obs.OTLPMetrics = &hubexport.OTLPMetricsStatus{
+				Configured: true,
+				Endpoint:   strings.TrimSpace(os.Getenv("SCION_OTEL_ENDPOINT")),
+			}
+		}
+		if obs.Metrics.Enabled || otlpEndpointConfigured {
+			gcpMetricsProjectID := ""
+			if obs.Metrics.Enabled {
+				gcpMetricsProjectID = obs.Metrics.Project.ID
+			}
+			mp, mpErr := hubmetrics.NewMeterProvider(ctx, gcpMetricsProjectID, telemetryID.metricsOptions()...)
 			if mpErr != nil {
-				obs.Metrics = obs.Metrics.Failed(mpErr)
-			} else {
+				var partialErr *hubmetrics.PartialError
+				if errors.As(mpErr, &partialErr) && mp != nil {
+					if partialErr.GCPErr != nil && obs.Metrics.Enabled {
+						obs.Metrics = obs.Metrics.Failed(partialErr.GCPErr)
+					}
+					if obs.OTLPMetrics != nil {
+						if partialErr.OTLPErr != nil {
+							obs.OTLPMetrics.Enabled = false
+							obs.OTLPMetrics.Reason = fmt.Sprintf("exporter could not be created: %v", partialErr.OTLPErr)
+						} else {
+							obs.OTLPMetrics.Enabled = true
+							obs.OTLPMetrics.Reason = "SCION_OTEL_ENDPOINT configured"
+						}
+					}
+				} else {
+					if obs.Metrics.Enabled {
+						obs.Metrics = obs.Metrics.Failed(mpErr)
+					}
+					if obs.OTLPMetrics != nil {
+						obs.OTLPMetrics.Enabled = false
+						obs.OTLPMetrics.Reason = fmt.Sprintf("exporter could not be created: %v", mpErr)
+					}
+					log.Printf("WARNING: hub metrics/OTLP configured but no exporter started; Hub usage OTel re-emission and container suppression are inactive")
+					mp = nil
+				}
+			} else if obs.OTLPMetrics != nil {
+				obs.OTLPMetrics.Enabled = true
+				obs.OTLPMetrics.Reason = "SCION_OTEL_ENDPOINT configured"
+			}
+			if mp != nil {
 				exit.addFlush(mp.Shutdown)
 				lifecycleMeterProvider = mp
 
@@ -698,25 +741,13 @@ func runServerStart(cmd *cobra.Command, args []string) error {
 			}
 		}
 		log.Print(obs.Metrics.LogLine())
+		if obs.OTLPMetrics != nil {
+			log.Print(obs.OTLPMetrics.LogLine())
+		}
 		hubSrv.SetObservabilityExportStatus(obs)
 		wireLifecycleEventsSink(hubSrv, cfg, devAuthToken != "")
 
-		// Wire command bus for cross-node dispatch (B2-4).
-		cmdBus, err := newCommandBus(ctx, cfg, hubSrv)
-		if err != nil {
-			return shutdownSeq.startupErr(ctx, err)
-		}
-		hubSrv.SetCommandBus(cmdBus)
-
-		// Conduit relay (hub.conduit): after operational settings are
-		// loaded (initHubServer) and before the background services start,
-		// which register the registry singleton only when a relay runs.
-		// Mark the hub shutting down first when the shutdown begins
-		// (/readyz 503, new work refused, streams ended).
-		shutdownSeq.addStep(shutdownPhaseMark, hubSrv.BeginShutdown)
-		hubSrv.SetShutdownHooks(frontShutdownHooks)
-
-		if err := startConduit(ctx, shutdownSeq, cfg, hubSrv, hubEndpoints.For(hub.HubEndpointForConduitCheck), &wg, errCh); err != nil {
+		if err := startHubCommandBusAndConduit(ctx, shutdownSeq, cfg, hubSrv, hubEndpoints.For(hub.HubEndpointForConduitCheck), frontShutdownHooks, &wg, errCh); err != nil {
 			return shutdownSeq.startupErr(ctx, err)
 		}
 
@@ -749,6 +780,18 @@ func runServerStart(cmd *cobra.Command, args []string) error {
 			// MountHubAPI); the audit writer closes after every server
 			// has drained (awaitServerExit).
 			log.Printf("Hub API will be mounted on Web server (port %d)", webPort)
+		}
+
+		// 11b. Start embedded MCP server listener if configured (server.mcp.enabled / --enable-mcp).
+		if cfg.MCP.Enabled {
+			if err := startEmbeddedMCPServer(ctx, shutdownSeq, shutdownPlan.httpDrainContext, mcpStop, cfg, hubSrv, &wg, errCh); err != nil {
+				return shutdownSeq.startupErr(ctx, err)
+			}
+		}
+	} else if cfg.MCP.Enabled {
+		// 11c. Start standalone MCP server listener against server.mcp.hub_endpoint.
+		if err := startStandaloneMCPServer(ctx, shutdownSeq, shutdownPlan.httpDrainContext, cfg, standaloneMCPCfg, &wg, errCh); err != nil {
+			return shutdownSeq.startupErr(ctx, err)
 		}
 	}
 
@@ -798,7 +841,7 @@ func runServerStart(cmd *cobra.Command, args []string) error {
 	// allocated outside requests (ptone/scion#4763). No-op elsewhere.
 	cloudrunruntime.WarnCPUAllocationIfNeeded(slog.Default(), os.Getenv, cfg.RuntimeBroker.Enabled)
 	if cfg.RuntimeBroker.Enabled {
-		if !registryFromHubDB {
+		if hostedMode || (!enableHub && !enableWeb) {
 			if err := requireServerImageRegistry(); err != nil {
 				return err
 			}
@@ -856,55 +899,66 @@ func runServerStart(cmd *cobra.Command, args []string) error {
 		// DB handle, not the message broker, so they live outside the broker
 		// gate to work on single-node instances without broker plugins.
 		var webStore hub.WebChatStore
-		if dbProvider, ok := s.(interface{ DB() *sql.DB }); ok {
-			if rawDB := dbProvider.DB(); rawDB != nil {
-				// Artifact store: creates the artifact_* tables (outside
-				// the Ent migration graph, design D3) on every start,
-				// whether or not the hub.artifacts experiment is on.
-				as := artifacts.NewStore(rawDB, cfg.Database.Driver)
-				if err := as.Init(ctx); err != nil {
-					log.Printf("Warning: failed to initialize artifact store: %v", err)
-				} else {
-					hubSrv.SetArtifactStore(as)
-					log.Printf("Artifact store initialized")
+		if rawDB := rawSQLDB(s); rawDB != nil {
+			// Artifact store: creates the artifact_* tables (outside
+			// the Ent migration graph, design D3) on every start,
+			// whether or not the hub.artifacts experiment is on.
+			as := artifacts.NewStore(rawDB, cfg.Database.Driver)
+			if err := as.Init(ctx); err != nil {
+				hubSrv.ArtifactStoreInitFailed()
+				log.Printf("Warning: failed to initialize artifact store: %v", err)
+			} else {
+				hubSrv.SetArtifactStore(as)
+				log.Printf("Artifact store initialized")
+			}
+
+			searchOpts, closeSearch := webChatSearchOptions(cfg)
+			ws := hub.NewWebChatStore(rawDB, cfg.Database.Driver, searchOpts...)
+			if err := ws.Init(); err != nil {
+				closeSearch()
+				log.Printf("Warning: failed to initialize webchat store: %v", err)
+			} else {
+				defer closeSearch()
+				webStore = ws
+				hubSrv.SetWebChatStore(webStore)
+				log.Printf("Web chat store initialized")
+				startChatSearchTrigramIndexBuilder(ctx, cfg, rawDB)
+
+				// Chat message retention purges the web chat tables
+				// and messages in one transaction on this same DB, so
+				// it is wired only once the webchat tables exist.
+				if crp, ok := s.(interface {
+					ChatRetention() store.ChatRetentionStore
+				}); ok {
+					hubSrv.SetChatRetentionStore(crp.ChatRetention())
+					// Preview and manual runs a restart interrupted
+					// would otherwise stay "running" forever.
+					hubSrv.ReconcileInterruptedChatRetentionRuns(context.Background())
+				}
+				if drp, ok := s.(interface {
+					DecisionRetention() store.DecisionRetentionStore
+				}); ok {
+					hubSrv.SetDecisionRetentionStore(drp.DecisionRetention())
+					// Sweep, preview and manual runs a crash/restart interrupted
+					// would otherwise stay "running" forever if the job is
+					// subsequently disabled or idle.
+					hubSrv.ReconcileInterruptedDecisionRetentionRuns(context.Background())
 				}
 
-				searchOpts, closeSearch := webChatSearchOptions(cfg)
-				ws := hub.NewWebChatStore(rawDB, cfg.Database.Driver, searchOpts...)
-				if err := ws.Init(); err != nil {
-					closeSearch()
-					log.Printf("Warning: failed to initialize webchat store: %v", err)
+				// W7: Initialize local-disk attachment store.
+				globalDir, err := config.GetGlobalDir()
+				if err != nil {
+					log.Printf("Warning: could not determine global dir, attachments disabled: %v", err)
 				} else {
-					defer closeSearch()
-					webStore = ws
-					hubSrv.SetWebChatStore(webStore)
-					log.Printf("Web chat store initialized")
-
-					// Chat message retention purges the web chat tables
-					// and messages in one transaction on this same DB, so
-					// it is wired only once the webchat tables exist.
-					if crp, ok := s.(interface {
-						ChatRetention() store.ChatRetentionStore
-					}); ok {
-						hubSrv.SetChatRetentionStore(crp.ChatRetention())
-						// Preview and manual runs a restart interrupted
-						// would otherwise stay "running" forever.
-						hubSrv.ReconcileInterruptedChatRetentionRuns(context.Background())
-					}
-
-					// W7: Initialize local-disk attachment store.
-					globalDir, err := config.GetGlobalDir()
+					attachDir := filepath.Join(globalDir, "attachments")
+					attachStore, err := hub.NewLocalDiskAttachmentStoreWithLimit(attachDir, func() int64 {
+						return hubSrv.ResolvedUploads().EffectiveMaxAttachmentSize()
+					})
 					if err != nil {
-						log.Printf("Warning: could not determine global dir, attachments disabled: %v", err)
+						log.Printf("Warning: failed to initialize attachment store: %v", err)
 					} else {
-						attachDir := filepath.Join(globalDir, "attachments")
-						attachStore, err := hub.NewLocalDiskAttachmentStore(attachDir)
-						if err != nil {
-							log.Printf("Warning: failed to initialize attachment store: %v", err)
-						} else {
-							hubSrv.SetAttachmentStore(attachStore)
-							log.Printf("Attachment store initialized: dir=%s", attachDir)
-						}
+						hubSrv.SetAttachmentStore(attachStore)
+						log.Printf("Attachment store initialized: dir=%s", attachDir)
 					}
 				}
 			}
@@ -989,43 +1043,19 @@ func runServerStart(cmd *cobra.Command, args []string) error {
 					if !pluginMgr.IsSelfManaged(scionplugin.PluginTypeBroker, bt) &&
 						pluginMgr.GetDeploymentMode(scionplugin.PluginTypeBroker, bt) != scionplugin.DeploymentModeHA &&
 						hubSrv != nil && s != nil {
-						// Use the same deterministic UUIDv5 as the α migration so the
-						// broker entity created here matches the migrated ID.
-						pluginBrokerNS := uuid.MustParse("5c104390-a1d0-5e9a-9b1e-5c104390a1d0")
-						legacyID := "plugin-broker-" + bt
-						brokerID := uuid.NewSHA1(pluginBrokerNS, []byte(legacyID)).String()
-						if authSvc := hubSrv.GetBrokerAuthService(); authSvc != nil {
-							// Ensure the runtime broker entity exists (required by
-							// the broker_secrets foreign key constraint).
-							if _, err := s.GetRuntimeBroker(ctx, brokerID); err != nil {
-								pluginBroker := &store.RuntimeBroker{
-									ID:              brokerID,
-									Name:            "plugin-" + bt,
-									Slug:            api.Slugify("plugin-" + bt),
-									Version:         "0.1.0",
-									Status:          store.BrokerStatusOnline,
-									ConnectionState: "embedded",
-									Labels:          map[string]string{"scion.io/plugin": bt},
-									Created:         time.Now(),
-									Updated:         time.Now(),
-								}
-								if createErr := s.CreateRuntimeBrokerClearingCredentials(ctx, pluginBroker); createErr != nil {
-									log.Printf("Warning: failed to register broker entity for plugin %q: %v", bt, createErr)
-								}
-							}
-							// The hub provisions this record in-process: the test
-							// admin tier admits it by this id, never by a stored
-							// attribute.
-							hubSrv.RegisterInProcessPluginBroker(brokerID)
-							secretKey, secretErr := authSvc.GenerateAndStoreSecret(ctx, brokerID)
+						if hubSrv.GetBrokerAuthService() != nil {
+							brokerID, secretKey, secretErr := provisionInProcessPluginBrokerSecret(ctx, s, hubSrv, bt)
 							if secretErr != nil {
-								log.Printf("Warning: failed to generate secret for broker plugin %q: %v", bt, secretErr)
+								log.Printf("Warning: failed to provision secret for broker plugin %q: %v", bt, secretErr)
 							} else {
+								pluginHubURL, pluginPublicURL := hubSrv.PluginHubURLs()
 								hubCreds := map[string]string{
-									"hub_url":     hubSrv.HubEndpointFor(hub.HubEndpointForPluginBrokers),
+									"hub_url":     pluginHubURL,
+									"public_url":  pluginPublicURL,
 									"hmac_key":    secretKey,
 									"broker_id":   brokerID,
 									"plugin_name": bt,
+									scionplugin.ConfigKeyHubInboundConversation: "1",
 								}
 								// Inject project slug map so hub-managed plugins can resolve
 								// human-readable project names without user-level API access.
@@ -1051,10 +1081,7 @@ func runServerStart(cmd *cobra.Command, args []string) error {
 										hubCreds["transport_audience"] = audience
 									}
 								}
-								if cfg.Database.Driver != "" && cfg.Database.Driver != "sqlite" {
-									hubCreds["database_driver"] = cfg.Database.Driver
-									hubCreds["database_url"] = cfg.Database.URL
-								}
+								injectPluginDatabaseCreds(hubCreds, cfg.Database)
 								// Inject chat integration secrets from the secret backend.
 								// Pass the plugin's merged config so secrets are only injected
 								// when not already set by file or inline config.
@@ -1071,10 +1098,11 @@ func runServerStart(cmd *cobra.Command, args []string) error {
 
 					observer := isObserverBroker(pluginMgr, bt)
 					channelID := pluginChannelID(pluginMgr, bt)
+					surface := pluginMgr.GetPluginSurface(scionplugin.PluginTypeBroker, bt)
 					namedBuses = append(namedBuses, eventbus.NamedEventBus{
-						Name: bt, Bus: b, Observer: observer, ChannelID: channelID,
+						Name: bt, Bus: b, Observer: observer, ChannelID: channelID, Surface: surface,
 					})
-					log.Printf("Message broker spoke added: name=%s channel_id=%s observer=%v", bt, channelID, observer)
+					log.Printf("Message broker spoke added: name=%s channel_id=%s surface=%s observer=%v", bt, channelID, surface, observer)
 				}
 
 				// Register the native web channel spoke if web chat store is
@@ -1105,6 +1133,29 @@ func runServerStart(cmd *cobra.Command, args []string) error {
 			}
 		} else if err != nil {
 			log.Printf("Warning: failed to load settings; message broker is not started: %v", err)
+		}
+
+		// Prune stale integration records (runtime_brokers rows with
+		// scion.io/plugin) once on startup: any record not reported by a live
+		// hub instance, not loaded locally, not configured in
+		// server.plugins.broker, and without a valid executable binary on disk
+		// is removed so doctor/health summary no longer shows orphaned entries.
+		if vs, vsErr := loadServerVersionedSettings(); vsErr == nil {
+			configuredPlugins := make(map[string]bool)
+			if vs != nil && vs.Server != nil && vs.Server.Plugins != nil {
+				for name := range vs.Server.Plugins.Broker {
+					configuredPlugins[name] = true
+				}
+			}
+			if pluginsDir, dirErr := scionplugin.DefaultPluginsDir(); dirErr != nil {
+				log.Printf("Warning: skipping stale integration record prune: failed to resolve plugins directory: %v", dirErr)
+			} else if pruned, pruneErr := hubSrv.PruneStalePluginRecords(ctx, configuredPlugins, pluginsDir); pruneErr != nil {
+				log.Printf("Warning: stale integration record prune encountered errors: %v", pruneErr)
+			} else if len(pruned) > 0 {
+				log.Printf("Pruned %d stale integration record(s): %v", len(pruned), pruned)
+			}
+		} else {
+			log.Printf("Warning: skipping stale integration record prune: failed to load settings: %v", vsErr)
 		}
 
 		// Watch the broker plugin sessions: a lost session is respawned
@@ -1227,8 +1278,9 @@ func installServerShutdownSignals(ctx context.Context, notify func(chan<- os.Sig
 // the close is bounded by the writer's own drain timeout.
 //
 // exit (may be nil) ends the wait early (ptone/scion#5054): it is closed
-// when a second signal forces the shutdown, or at the teardown deadline
-// of the shutdown budget (server.hub.conduit.shutdown_grace). The servers
+// when a second signal forces the shutdown, or at exitWaitEnd (after the
+// teardown deadline's unwind/flush window) of the shutdown budget
+// (server.hub.conduit.shutdown_grace). The servers
 // are then still running, so the store and the other deferred closes must
 // not run under them: awaitServerExit closes the audit writer, then
 // flushes the logs (flushLogs, may be nil), both within exitClose's bound,
@@ -1399,7 +1451,7 @@ func initServerLogging(cmd *cobra.Command) (cleanups []func(), requestLogger, me
 	requestLogger, reqLogCleanup, reqErr := logging.NewRequestLogger(reqLogCfg)
 	if reqErr != nil {
 		slog.Warn("Failed to initialize request logger", "error", reqErr)
-		requestLogger = slog.New(slog.NewJSONHandler(io.Discard, nil))
+		requestLogger = slog.New(slog.DiscardHandler)
 	}
 	if reqLogCleanup != nil {
 		cleanups = append(cleanups, reqLogCleanup)
@@ -1462,6 +1514,17 @@ func initServerLogging(cmd *cobra.Command) (cleanups []func(), requestLogger, me
 func applyServerLogLevelSetting(level string) {
 	logging.ApplyLogLevelSetting("server.log_level", level)
 	logging.LogResolvedLevel(slog.Default())
+}
+
+// logWorkstationRequestLogNotice emits a single startup notice in workstation
+// mode when HTTP request logging is inactive (neither SCION_SERVER_REQUEST_LOG_PATH
+// nor Cloud Logging is enabled). Hosted hubs are unchanged.
+func logWorkstationRequestLogNotice(logger *slog.Logger, hosted bool, requestLogger *slog.Logger) {
+	if logger == nil || hosted || logging.IsRequestLoggerEnabled(requestLogger) {
+		return
+	}
+	logger.Info("HTTP request logging is off; set SCION_SERVER_REQUEST_LOG_PATH=<path> to write JSON request logs to a file",
+		"env_var", logging.EnvRequestLogPath)
 }
 
 // applyServerListenHosts applies the listen-host rules for the hub/web
@@ -1589,6 +1652,9 @@ func loadAndReconcileConfig(cmd *cobra.Command) (*config.GlobalConfig, error) {
 	if err := validateDebugEndpoints(hostedMode, enableDebugEndpoints); err != nil {
 		return nil, err
 	}
+	if err := validateTestLogin(hostedMode, enableTestLogin, cfg.Hub.HubClass, cfg.Auth.Mode); err != nil {
+		return nil, err
+	}
 	// Test mode: the flag-only checks (removed flags, G3, G5) run before
 	// anything else is reconciled; the full gate runs at hub construction.
 	if err := validateTestModeFlagsEarly(cmd); err != nil {
@@ -1620,6 +1686,14 @@ func loadAndReconcileConfig(cmd *cobra.Command) (*config.GlobalConfig, error) {
 		}
 	}
 
+	// Reject Layer-1 SCION_SERVER_* variables on hub-enabled processes before
+	// opening the database or binding listeners; log one WARN on broker-only
+	// and --role relay processes (accepting SCION_SERVER_HUB_ENDPOINT on
+	// broker-only processes).
+	if err := checkLayer1ServerEnv(slog.Default(), os.Environ(), serverRole, enableHub); err != nil {
+		return nil, err
+	}
+
 	// Override with command-line flags
 	if cmd.Flags().Changed("port") {
 		cfg.Hub.Port = hubPort
@@ -1629,6 +1703,9 @@ func loadAndReconcileConfig(cmd *cobra.Command) (*config.GlobalConfig, error) {
 	}
 	if cmd.Flags().Changed("enable-runtime-broker") {
 		cfg.RuntimeBroker.Enabled = enableRuntimeBroker
+	}
+	if cmd.Flags().Changed("enable-mcp") {
+		cfg.MCP.Enabled = enableMCP
 	}
 	if cmd.Flags().Changed("runtime-broker-port") {
 		cfg.RuntimeBroker.Port = runtimeBrokerPort
@@ -1644,6 +1721,11 @@ func loadAndReconcileConfig(cmd *cobra.Command) (*config.GlobalConfig, error) {
 	}
 	applyKeyringFlagOverrides(cmd.Flags(), cfg)
 	applyConduitFlagOverrides(cmd, cfg)
+
+	// cfg.Auth.Enabled is final here (settings, environment, --dev-auth).
+	if err := validateHostedDevAuth(hostedMode, cfg.Auth.Enabled, testModeRequested()); err != nil {
+		return nil, err
+	}
 
 	applyServerListenHosts(cfg, hostedMode, cmd.Flags().Changed("host"), hubHost, enableHub)
 
@@ -1695,6 +1777,66 @@ func validateDebugEndpoints(hosted, enabled bool) error {
 	return nil
 }
 
+// validateTestLogin refuses --enable-test-login in proxy auth mode (even on a
+// test hub) and in hosted mode unless the hub is declared a test hub
+// (server.hub.class: test). The test-login endpoint signs anyone in without
+// authentication, so on a production hub or behind an authenticating front
+// proxy it is not allowed. Hosted-mode non-proxy test hubs (the web e2e
+// harness, the perf benchmarks) set the class to keep using it.
+func validateTestLogin(hosted, enabled bool, hubClass, authMode string) error {
+	if !enabled {
+		return nil
+	}
+	if strings.EqualFold(strings.TrimSpace(authMode), "proxy") {
+		return fmt.Errorf("--enable-test-login is not allowed in proxy auth mode (server.auth.mode=proxy); the test-login endpoint bypasses proxy authentication")
+	}
+	if hosted && !config.IsTestHubClass(hubClass) {
+		return fmt.Errorf("--enable-test-login is not allowed in hosted mode unless %s is %q; the test-login endpoint bypasses authentication", config.HubClassKey, config.HubClassTest)
+	}
+	return nil
+}
+
+// validateHostedDevAuth refuses dev auth in hosted mode. Dev auth is a
+// single-user workstation mechanism; a hosted server must authenticate users
+// with OAuth or an authenticating proxy, whatever host it listens on. The
+// one exception is a designated test hub: when --test-mode requests a level
+// (testModeRequested), the decision is left to validateHostedDevAuthTestHub,
+// which allows dev auth only when the test mode startup gate passes.
+func validateHostedDevAuth(hosted, devAuthEnabled, testModeRequested bool) error {
+	if hosted && devAuthEnabled && !testModeRequested {
+		return hostedDevAuthRefusal()
+	}
+	return nil
+}
+
+// hostedDevAuthRefusal is the error that refuses dev auth in hosted mode.
+func hostedDevAuthRefusal() error {
+	return fmt.Errorf("dev auth is not allowed in hosted mode; it is for single-user workstation servers only. " +
+		"Disable it (--dev-auth=false, or server.auth.dev_mode: false / SCION_SERVER_AUTH_DEVMODE=false) " +
+		"and configure OAuth or proxy authentication")
+}
+
+// scheduleMinIntervalSetting resolves server.hub.schedules.min_interval
+// (validated by validateServerPreflight; the default otherwise).
+func scheduleMinIntervalSetting(cfg *config.GlobalConfig) time.Duration {
+	d, err := cfg.Hub.Schedules.MinIntervalDuration()
+	if err != nil {
+		return config.DefaultScheduleMinInterval
+	}
+	return d
+}
+
+// scheduleMaxActivePerProjectSetting resolves
+// server.hub.schedules.max_active_per_project (validated by
+// validateServerPreflight; the default otherwise).
+func scheduleMaxActivePerProjectSetting(cfg *config.GlobalConfig) int {
+	n, err := cfg.Hub.Schedules.MaxActivePerProjectValue()
+	if err != nil {
+		return config.DefaultScheduleMaxActivePerProject
+	}
+	return n
+}
+
 // validateHostedBasic runs lightweight checks that apply to all --hosted
 // deployments (both single-instance VMs and Cloud Run HA). The session
 // secret backs hub JWT signing and web sessions only, so a broker-only
@@ -1725,12 +1867,15 @@ func validateHostedHAPreflight(cfg *config.GlobalConfig) error {
 
 	// --- Universal HA consistency checks (all auth modes) ---
 
-	// Require an explicitly configured hub_id so all instances share the same
-	// GCS prefix, secret scopes, and DB lookups. Without this, each Cloud Run
-	// instance derives a different hubId from its hostname, causing divergent
-	// state (audit finding C1).
+	// Require an explicitly configured hub_id so GCS prefixes, secret scopes,
+	// and DB lookups stay pinned and portable across deployments. On Cloud Run,
+	// config.ResolveHubIDFromEnv derives a hash of K_SERVICE — shared across
+	// instances of one service, but implicit, tied to the service name, and not
+	// portable across renames, redeployments, or other deployments. On other
+	// multi-instance runtimes without K_SERVICE (such as GKE), the fallback
+	// derives from the host.
 	if cfg.Hub.IsHubIDUnconfigured() {
-		return fmt.Errorf("hosted HA deployment requires an explicit server.hub.hub_id; without it each instance derives a different ID from its hostname, causing divergent GCS prefixes and secret scopes")
+		return fmt.Errorf("hosted HA deployment requires an explicit server.hub.hub_id; a derived hub ID is implicit, tied to the service name (or host), and not portable across renames or redeployments, risking mismatched GCS prefixes and secret scopes")
 	}
 
 	if !strings.EqualFold(cfg.Database.Driver, "postgres") {
@@ -1828,11 +1973,55 @@ func validateServerPreflight(cfg *config.GlobalConfig) error {
 		return err
 	}
 	cfg.Hub.AgentEndpoint = normalized
+	internalURL, err := config.ValidateHubInternalURL(cfg.Hub.InternalURL)
+	if err != nil {
+		return err
+	}
+	cfg.Hub.InternalURL = internalURL
+	publicIngressURL, err := config.ValidatePublicIngressURL(cfg.Hub.PublicIngress.URL)
+	if err != nil {
+		return err
+	}
+	cfg.Hub.PublicIngress.URL = publicIngressURL
+	if err := config.ValidatePublicIngressDisabledCategories(cfg.Hub.PublicIngress.DisabledCategories); err != nil {
+		return err
+	}
+	if cfg.Hub.PublicIngress.URL != "" {
+		if config.ContentURLSameHost(cfg.Hub.PublicIngress.URL, cfg.Hub.Endpoint) {
+			return fmt.Errorf("%s: must not share a host name with %s", config.HubPublicIngressURLKey, config.PublicURLKey)
+		}
+		if config.ContentURLSameHost(cfg.Hub.PublicIngress.URL, cfg.Hub.ContentURL) {
+			return fmt.Errorf("%s: must not share a host name with %s", config.HubPublicIngressURLKey, config.ContentURLKey)
+		}
+		if config.ContentURLSameHost(cfg.Hub.PublicIngress.URL, cfg.Hub.AgentEndpoint) {
+			return fmt.Errorf("%s: must not share a host name with server.hub.agent_endpoint", config.HubPublicIngressURLKey)
+		}
+	}
+	allowedImportSources, err := config.NormalizeAllowedImportSources(cfg.Hub.AllowedImportSources)
+	if err != nil {
+		return err
+	}
+	cfg.Hub.AllowedImportSources = allowedImportSources
 	if err := cfg.Hub.Conduit.Validate(); err != nil {
 		return err
 	}
 	warnConduitTargetStreamDeadlines(cfg.Hub.Conduit)
 	if err := cfg.Hub.PortProxy.Validate(); err != nil {
+		return err
+	}
+	if err := cfg.Hub.SystemOne.Validate(); err != nil {
+		return err
+	}
+	if err := cfg.Hub.Schedules.Validate(); err != nil {
+		return err
+	}
+	if err := config.ValidateDefaultMessageMode(cfg.Hub.DefaultMessageMode); err != nil {
+		return err
+	}
+	if err := cfg.Hub.Uploads.Validate(); err != nil {
+		return err
+	}
+	if err := cfg.Hub.ProjectBundles.Validate(); err != nil {
 		return err
 	}
 	if err := validateLongLivedRequestSettings(cfg); err != nil {
@@ -1978,7 +2167,238 @@ func checkServerPorts(cfg *config.GlobalConfig) error {
 			return fmt.Errorf("web frontend port %d is already in use by another process", webPort)
 		}
 	}
+	if cfg.MCP.Enabled {
+		mcpHost := cfg.MCP.Host
+		if mcpHost == "" {
+			mcpHost = cfg.Hub.Host
+		}
+		if mcpHost == "" {
+			mcpHost = "0.0.0.0"
+		}
+		mcpPort := cfg.MCP.Port
+		if mcpPort == 0 {
+			mcpPort = mcpserver.DefaultPort
+		}
+		status := checkPort(mcpHost, mcpPort)
+		if status.inUse {
+			if status.isScionServer {
+				return fmt.Errorf("a scion server is already running on port %d\nUse 'scion server status' to check or 'scion server stop' to stop it", mcpPort)
+			}
+			return fmt.Errorf("MCP server port %d is already in use by another process", mcpPort)
+		}
+	}
 	return nil
+}
+
+// standaloneMCPStartupConfig holds the validated Hub endpoint and the
+// process-level transport auth source resolved once at startup for standalone
+// MCP mode so startStandaloneMCPServer does not re-resolve it.
+type standaloneMCPStartupConfig struct {
+	hubEndpoint       string
+	transportAuthSrc  transportauth.TokenSource
+	transportAuthMode transportauth.HeaderMode
+}
+
+// resolveStandaloneMCPStartup validates MCP listener configuration at startup
+// and, in standalone mode (without --enable-hub), resolves the process-level
+// transport auth source once. In embedded mode (--enable-hub),
+// server.mcp.hub_endpoint is ignored and nil is returned.
+func resolveStandaloneMCPStartup(cfg *config.GlobalConfig, hubEnabled bool) (*standaloneMCPStartupConfig, error) {
+	if cfg == nil || !cfg.MCP.Enabled || hubEnabled {
+		return nil, nil
+	}
+	rawEndpoint := strings.TrimSpace(cfg.MCP.HubEndpoint)
+	if rawEndpoint == "" {
+		return nil, fmt.Errorf("--enable-mcp (server.mcp.enabled) without --enable-hub requires %s", config.MCPHubEndpointKey)
+	}
+	hubEndpoint, err := config.ValidateMCPHubEndpoint(rawEndpoint)
+	if err != nil {
+		return nil, err
+	}
+	taSrc, taMode, err := mcpserver.ResolveStandaloneTransportAuth()
+	if err != nil {
+		return nil, err
+	}
+	return &standaloneMCPStartupConfig{
+		hubEndpoint:       hubEndpoint,
+		transportAuthSrc:  taSrc,
+		transportAuthMode: taMode,
+	}, nil
+}
+
+// validateMCPStartup validates MCP listener configuration at startup.
+func validateMCPStartup(cfg *config.GlobalConfig, hubEnabled bool) error {
+	_, err := resolveStandaloneMCPStartup(cfg, hubEnabled)
+	return err
+}
+
+func mcpListenParams(cfg *config.GlobalConfig) (host string, port int, path string) {
+	host = cfg.MCP.Host
+	if host == "" {
+		host = cfg.Hub.Host
+	}
+	port = cfg.MCP.Port
+	if port == 0 {
+		port = mcpserver.DefaultPort
+	}
+	path = cfg.MCP.Path
+	if path == "" {
+		path = mcpserver.DefaultPath
+	}
+	return host, port, path
+}
+
+func launchMCPServer(
+	ctx context.Context,
+	shutdownSeq *serverShutdownSequence,
+	httpDrainCtx func(context.Context) (context.Context, context.CancelFunc),
+	mcpStop *embeddedMCPStop,
+	cfg *config.GlobalConfig,
+	backend mcpserver.HubBackend,
+	healthProbe func(context.Context) error,
+	hubEndpoint string,
+	wg *sync.WaitGroup,
+	errCh chan<- error,
+) error {
+	mcpHost, mcpPort, mcpPath := mcpListenParams(cfg)
+	ver := version.Short()
+
+	mcpSrv, err := mcpserver.New(mcpserver.Options{
+		Host:                   mcpHost,
+		Port:                   mcpPort,
+		Path:                   mcpPath,
+		PublicURL:              cfg.MCP.PublicURL,
+		AllowedOrigins:         cfg.MCP.AllowedOrigins,
+		MaxStreamsPerPrincipal: cfg.MCP.MaxStreamsPerPrincipal,
+		StreamWait:             cfg.MCP.StreamWait,
+		ShutdownContext:        httpDrainCtx,
+		Version:                ver,
+		Backend:                backend,
+		HubHealthProbe:         healthProbe,
+		Logger:                 slog.Default().With("component", "mcp"),
+	})
+	if err != nil {
+		return fmt.Errorf("initializing MCP server: %w", err)
+	}
+
+	shutdownSeq.addStep(shutdownPhaseMark, mcpSrv.BeginShutdown)
+
+	modeLabel := "MCP server"
+	extra := ""
+	if hubEndpoint != "" {
+		modeLabel = "standalone MCP server"
+		extra = fmt.Sprintf(", hub_endpoint=%s", hubEndpoint)
+	}
+	if cfg.MCP.PublicURL != "" {
+		log.Printf("Starting %s on %s:%d (path=%s%s, public_url=%s)", modeLabel, mcpHost, mcpPort, mcpPath, extra, cfg.MCP.PublicURL)
+	} else {
+		log.Printf("Starting %s on %s:%d (path=%s%s)", modeLabel, mcpHost, mcpPort, mcpPath, extra)
+	}
+
+	if mcpStop != nil {
+		mcpStop.markStarted()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if mcpStop != nil {
+			defer mcpStop.markStopped()
+		}
+		if err := mcpSrv.Start(ctx); err != nil {
+			errCh <- fmt.Errorf("mcp server error: %w", err)
+		}
+	}()
+	return nil
+}
+
+// startEmbeddedMCPServer builds and starts the embedded MCP HTTP listener
+// backed by an in-process RoundTripper into hubSrv.Handler(), registering its
+// BeginShutdown hook in shutdownPhaseMark and draining within httpDrainCtx
+// before Hub teardown completes.
+func startEmbeddedMCPServer(
+	ctx context.Context,
+	shutdownSeq *serverShutdownSequence,
+	httpDrainCtx func(context.Context) (context.Context, context.CancelFunc),
+	mcpStop *embeddedMCPStop,
+	cfg *config.GlobalConfig,
+	hubSrv *hub.Server,
+	wg *sync.WaitGroup,
+	errCh chan<- error,
+) error {
+	if cfg == nil || !cfg.MCP.Enabled {
+		return nil
+	}
+	backend := mcpserver.NewBackend(mcpserver.BackendOptions{
+		HubBaseURL: "http://in-process",
+		Transport: &mcpserver.InProcessTransport{
+			Handler: hubSrv.Handler(),
+		},
+		Version: version.Short(),
+		ExperimentChecker: func(_ context.Context, _ mcpserver.Credential, name string) (bool, error) {
+			return hubSrv.ExperimentEnabled(name), nil
+		},
+		DisableTransportAuth: true,
+	})
+	return launchMCPServer(ctx, shutdownSeq, httpDrainCtx, mcpStop, cfg, backend, nil, "", wg, errCh)
+}
+
+// startStandaloneMCPServer builds and starts the standalone MCP HTTP listener
+// backed by a network RoundTripper pointing at server.mcp.hub_endpoint, with
+// a single shared transportauth.TokenSource (for SCION_TRANSPORT_MODE=iap|
+// cloudrun_invoker), cached remote experiment probing, and Hub /healthz
+// readiness monitoring.
+func startStandaloneMCPServer(
+	ctx context.Context,
+	shutdownSeq *serverShutdownSequence,
+	httpDrainCtx func(context.Context) (context.Context, context.CancelFunc),
+	cfg *config.GlobalConfig,
+	startupCfg *standaloneMCPStartupConfig,
+	wg *sync.WaitGroup,
+	errCh chan<- error,
+) error {
+	if cfg == nil || !cfg.MCP.Enabled {
+		return nil
+	}
+	if startupCfg == nil {
+		var err error
+		startupCfg, err = resolveStandaloneMCPStartup(cfg, false)
+		if err != nil {
+			return err
+		}
+	}
+	warnIfPlaintextNonLoopbackHubEndpoint(startupCfg.hubEndpoint, log.Printf)
+
+	backendOpts := mcpserver.BackendOptions{
+		HubBaseURL:           startupCfg.hubEndpoint,
+		Version:              version.Short(),
+		DisableTransportAuth: false,
+		TransportAuthSource:  startupCfg.transportAuthSrc,
+		TransportAuthMode:    startupCfg.transportAuthMode,
+	}
+	return launchMCPServer(ctx, shutdownSeq, httpDrainCtx, nil, cfg, mcpserver.NewBackend(backendOpts), mcpserver.NewHubHealthProbe(backendOpts), startupCfg.hubEndpoint, wg, errCh)
+}
+
+// isNonLoopbackHTTPURL reports whether rawURL uses plaintext http:// to a
+// non-loopback host.
+func isNonLoopbackHTTPURL(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil || !strings.EqualFold(u.Scheme, "http") {
+		return false
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" || strings.EqualFold(host, "localhost") {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return false
+	}
+	return true
+}
+
+func warnIfPlaintextNonLoopbackHubEndpoint(hubEndpoint string, warnf func(string, ...any)) {
+	if warnf != nil && isNonLoopbackHTTPURL(hubEndpoint) {
+		warnf("WARNING: standalone MCP %s %q uses plaintext http:// to a non-loopback host; caller credentials will be sent unencrypted unless protected by a service mesh or mTLS", config.MCPHubEndpointKey, hubEndpoint)
+	}
 }
 
 // checkBrokerPort checks that the runtime broker's port is free.
@@ -2074,6 +2494,7 @@ func initStore(ctx context.Context, cfg *config.GlobalConfig) (store.Store, *ent
 	// unless server.database.allow_shadowed_schema is set. Only hub startup
 	// enables this check.
 	s.EnableSchemaShadowGuard(cfg.Database.AllowShadowedSchema)
+	s.SetRelayRole(cfg.Database.RelayRole)
 
 	// On SQLite, snapshot the database when the migration (after
 	// PreMigrate) is about to apply declared ON DELETE actions to orphaned
@@ -2430,24 +2851,6 @@ func (e operatorHubEndpoint) sourceLabel() string {
 // server.hub.public_url (GlobalConfig hub.endpoint).
 const hubEndpointEnvVar = "SCION_SERVER_HUB_ENDPOINT"
 
-// hubEndpointPin returns the operator setting that pins the hub's public
-// endpoint, or "" when none is set. Any of --base-url,
-// SCION_SERVER_HUB_ENDPOINT and SCION_SERVER_BASE_URL pins it: the hub then
-// uses its operator endpoint and ignores a server.hub.public_url saved in
-// the settings database (ptone/scion#3905). With several set, it names the
-// one resolveHubEndpointFrom takes the endpoint from (ptone/scion#5362).
-func hubEndpointPin() string {
-	switch {
-	case webBaseURL != "":
-		return "--base-url"
-	case os.Getenv(hubEndpointEnvVar) != "":
-		return hubEndpointEnvVar
-	case os.Getenv("SCION_SERVER_BASE_URL") != "":
-		return "SCION_SERVER_BASE_URL"
-	}
-	return ""
-}
-
 // resolveHubEndpoints reads the server.hub.public_url saved in the settings
 // database (hub processes only) and resolves the hub's endpoints from it and
 // the operator endpoint (hub.ResolveHubEndpoints), logging the result.
@@ -2455,7 +2858,6 @@ func resolveHubEndpoints(ctx context.Context, s store.Store, operator operatorHu
 	base := hub.HubEndpoints{
 		Operator:       operator.URL,
 		OperatorSource: operator.sourceLabel(),
-		Pin:            hubEndpointPin(),
 	}
 	if !enableHub {
 		base.Public, base.PublicSource = base.Operator, base.OperatorSource
@@ -2558,13 +2960,17 @@ func (m serverEndpointMode) hubListenPort(cfg *config.GlobalConfig) int {
 // fallbacks. cfg.Hub.Endpoint holds SCION_SERVER_HUB_ENDPOINT when it is set
 // (applied over the file value when the config loads), so the environment
 // check reads the variable and takes the value from cfg. A server that runs
-// only the Runtime Broker takes cfg.Hub.Endpoint, then legacyEndpoint.
+// only the Runtime Broker takes SCION_SERVER_HUB_ENDPOINT, then
+// cfg.Hub.Endpoint, then legacyEndpoint.
 func resolveHubEndpointFrom(cfg *config.GlobalConfig, m serverEndpointMode, legacyEndpoint string, logf func(string, ...any)) (string, hubEndpointSource) {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
 
 	if !m.hubEnabled {
+		if ep := os.Getenv(hubEndpointEnvVar); ep != "" {
+			return ep, hubEndpointSourceConfig
+		}
 		if cfg.Hub.Endpoint != "" {
 			return cfg.Hub.Endpoint, hubEndpointSourceConfig
 		}
@@ -2584,10 +2990,6 @@ func resolveHubEndpointFrom(cfg *config.GlobalConfig, m serverEndpointMode, lega
 			logf("Hub endpoint resolved from --base-url flag: %s", hubEndpoint)
 		}
 		return hubEndpoint, hubEndpointSourceBaseURLFlag
-	}
-
-	if os.Getenv(hubEndpointEnvVar) != "" && cfg.Hub.Endpoint != "" {
-		return cfg.Hub.Endpoint, hubEndpointSourceConfig
 	}
 
 	if baseURL := os.Getenv("SCION_SERVER_BASE_URL"); baseURL != "" {
@@ -2662,11 +3064,16 @@ func iapAudienceToCloudRunURL(audience string) string {
 	return fmt.Sprintf("https://%s-%s.%s.run.app", service, projectNumber, region)
 }
 
-// parseAdminEmails parses admin emails from the flag or config.
+// parseAdminEmails parses admin emails from config or the --admin-emails seed
+// flag (settings.yaml > --admin-emails, matching D4a seed precedence on file
+// tier; on DB tier, OperationalSettings and ReconcileStartupAdminBindings are
+// authoritative).
 func parseAdminEmails(cfg *config.GlobalConfig) []string {
-	adminEmailList := splitCommaList(adminEmails)
-	if len(adminEmailList) == 0 && len(cfg.Hub.AdminEmails) > 0 {
+	var adminEmailList []string
+	if cfg != nil && len(cfg.Hub.AdminEmails) > 0 {
 		adminEmailList = cfg.Hub.AdminEmails
+	} else {
+		adminEmailList = splitCommaList(adminEmails)
 	}
 	// D11-fix: normalize (TrimSpace + ToLower, drop empties) so matchers
 	// compare against the same normalization the user store applies.
@@ -2699,15 +3106,11 @@ func warnNonConformingHubName(name string) bool {
 	return true
 }
 
-// resolveHubNameFromEnv resolves the hub display name from environment variables,
-// falling back to os.Hostname(). This is used during early logging init before
-// the full config is loaded. SCION_SERVER_HUB_HUBNAME (the standard koanf-derived
-// name) takes precedence; SCION_HUB_NAME is accepted as a shorter fallback for
-// simple setups.
+// resolveHubNameFromEnv resolves the hub name (a lowercase DNS label matching
+// config.HubNamePattern, used in log labels, telemetry and secret labels) for
+// early logging init before the full config is loaded, using SCION_HUB_NAME
+// (Layer-0 log label) and falling back to os.Hostname().
 func resolveHubNameFromEnv() string {
-	if v := os.Getenv("SCION_SERVER_HUB_HUBNAME"); v != "" {
-		return v
-	}
 	return config.ResolveHubNameOrDefault(os.Getenv("SCION_HUB_NAME"))
 }
 
@@ -2885,6 +3288,24 @@ func newJWTProxyAuthenticator(jwtCfg *config.JWTAuthConfig) (*hub.JWTProxyAuthen
 		}
 	}
 
+	identityHeaders := make([]string, 0, len(jwtCfg.IdentityHeaders))
+	for i, raw := range jwtCfg.IdentityHeaders {
+		h := strings.TrimSpace(raw)
+		if h == "" || !httpguts.ValidHeaderFieldName(h) {
+			return nil, fmt.Errorf("auth.proxy.jwt.identity_headers[%d] %q is not a valid HTTP header name", i, raw)
+		}
+		identityHeaders = append(identityHeaders, h)
+	}
+
+	auth := &hub.JWTProxyAuthenticator{
+		Header:          jwtCfg.Header,
+		IdentityHeaders: identityHeaders,
+		Algorithm:       jwtCfg.Algorithm,
+		Issuer:          jwtCfg.Issuer,
+		Audience:        jwtCfg.Audience,
+		Claims:          claims,
+	}
+
 	// Exactly one key source must be configured.
 	switch {
 	case jwtCfg.PublicKeyFile != "" && jwtCfg.JWKSURL == "" && jwtCfg.JWKSFile == "":
@@ -2892,39 +3313,40 @@ func newJWTProxyAuthenticator(jwtCfg *config.JWTAuthConfig) (*hub.JWTProxyAuthen
 		if err != nil {
 			return nil, fmt.Errorf("auth.proxy.jwt.publicKeyFile: %w", err)
 		}
-		return &hub.JWTProxyAuthenticator{
-			Header:    jwtCfg.Header,
-			Algorithm: jwtCfg.Algorithm,
-			Issuer:    jwtCfg.Issuer,
-			Audience:  jwtCfg.Audience,
-			Claims:    claims,
-			KeySource: keySource,
-		}, nil
+		auth.KeySource = keySource
+		return auth, nil
 	case jwtCfg.JWKSURL != "" && jwtCfg.PublicKeyFile == "" && jwtCfg.JWKSFile == "":
-		return &hub.JWTProxyAuthenticator{
-			Header:    jwtCfg.Header,
-			Algorithm: jwtCfg.Algorithm,
-			Issuer:    jwtCfg.Issuer,
-			Audience:  jwtCfg.Audience,
-			Claims:    claims,
-			KeySource: hub.NewJWKSURLKeySource(jwtCfg.JWKSURL),
-		}, nil
+		auth.KeySource = hub.NewJWKSURLKeySource(jwtCfg.JWKSURL)
+		return auth, nil
 	case jwtCfg.JWKSFile != "" && jwtCfg.PublicKeyFile == "" && jwtCfg.JWKSURL == "":
 		keySource, err := hub.NewJWKSFileKeySource(jwtCfg.JWKSFile)
 		if err != nil {
 			return nil, fmt.Errorf("auth.proxy.jwt.jwksFile: %w", err)
 		}
-		return &hub.JWTProxyAuthenticator{
-			Header:    jwtCfg.Header,
-			Algorithm: jwtCfg.Algorithm,
-			Issuer:    jwtCfg.Issuer,
-			Audience:  jwtCfg.Audience,
-			Claims:    claims,
-			KeySource: keySource,
-		}, nil
+		auth.KeySource = keySource
+		return auth, nil
 	default:
 		return nil, fmt.Errorf("auth.proxy.jwt: exactly one key source must be configured (publicKeyFile, jwksURL, or jwksFile)")
 	}
+}
+
+// hubInitFirewallSetting returns the hub's normalized egress firewall policy
+// from GlobalConfig, or an empty policy when unset. Startup preflight
+// (runServerStart) and hub.New both reject invalid entries fatally.
+func hubInitFirewallSetting(cfg *config.GlobalConfig) firewallpolicy.Policy {
+	if cfg == nil || cfg.Hub.InitFirewall == nil {
+		return firewallpolicy.Policy{}
+	}
+	pol, err := cfg.Hub.InitFirewall.Normalize()
+	if err != nil {
+		// Preserve the unvalidated values so hub.New also rejects them if
+		// buildHubServerConfig is called without runServerStart preflight.
+		return firewallpolicy.Policy{
+			AllowDomains: append([]string(nil), cfg.Hub.InitFirewall.AllowDomains...),
+			AllowSSH:     cfg.Hub.InitFirewall.AllowSSH,
+		}
+	}
+	return pol
 }
 
 // initHubServer creates and configures the Hub server.
@@ -2936,58 +3358,76 @@ func newJWTProxyAuthenticator(jwtCfg *config.JWTAuthConfig) (*hub.JWTProxyAuthen
 // silently ignored.
 func buildHubServerConfig(cfg *config.GlobalConfig, hubEndpoint, devAuthToken string, adminEmailList []string, adminMode bool, maintenanceMessage string, secretBackend secret.SecretBackend) hub.ServerConfig {
 	return hub.ServerConfig{
-		StartupServerSettings:        config.ConvertGlobalToV1ServerConfig(cfg),
-		HubID:                        cfg.Hub.ResolveHubID(),
-		HubIDPinned:                  hubIDPinned(cfg),
-		HubName:                      cfg.Hub.ResolveHubName(),
-		DisableLegacyStorageFallback: cfg.Hub.DisableLegacyStorageFallback,
-		Port:                         cfg.Hub.Port,
-		Host:                         cfg.Hub.Host,
-		ReadTimeout:                  cfg.Hub.ReadTimeout,
-		WriteTimeout:                 cfg.Hub.WriteTimeout,
-		CORSEnabled:                  cfg.Hub.CORSEnabled,
-		CORSAllowedOrigins:           cfg.Hub.CORSAllowedOrigins,
-		CORSAllowedMethods:           cfg.Hub.CORSAllowedMethods,
-		CORSAllowedHeaders:           cfg.Hub.CORSAllowedHeaders,
-		CORSMaxAge:                   cfg.Hub.CORSMaxAge,
-		AuthMode:                     cfg.Auth.Mode,
-		DevAuthToken:                 devAuthToken,
-		Debug:                        enableDebug,
-		AuthorizedDomains:            cfg.Auth.AuthorizedDomains,
-		AdminEmails:                  adminEmailList,
-		UserAccessMode:               cfg.Auth.UserAccessMode,
-		DefaultUserRole:              cfg.Auth.DefaultUserRole,
-		HubEndpoint:                  hubEndpoint,
-		AgentEndpoint:                cfg.Hub.AgentEndpoint,
-		SlowRequestThreshold:         cfg.SlowRequestThreshold,
-		StalledThreshold:             cfg.Hub.StalledThreshold,
-		MissingAgentGrace:            cfg.Hub.MissingAgentGrace,
-		SoftDeleteRetention:          cfg.Hub.SoftDeleteRetention,
-		SoftDeleteRetainFiles:        cfg.Hub.SoftDeleteRetainFiles,
-		ChatSearchTimeout:            chatSearchTimeout(cfg),
-		ChatSearchMaxConcurrent:      cfg.Hub.Chat.Search.MaxConcurrent,
-		DatabaseMaxOpenConns:         cfg.Database.MaxOpenConns,
-		PerfTrace:                    cfg.Hub.PerfTrace,
-		CSPReportRawSamples:          cfg.Hub.CSPReportRawSamples,
-		MembershipSweepReportOnly:    cfg.Hub.MembershipSweepReportOnly,
-		LaunchTimeout:                cfg.Hub.LaunchTimeout,
-		LaunchKeepaliveSeconds:       cfg.Hub.LaunchKeepaliveSeconds,
-		ConduitTCPAllowedPorts:       append([]int(nil), cfg.Hub.Conduit.TCPAllowedPorts...),
-		ConduitPolicy:                conduitPolicySetting(cfg),
-		TransportTrustedProxies:      append([]string(nil), cfg.TrustedProxies...),
-		TransportTrustedProxiesSet:   cfg.TrustedProxiesSet,
-		ConduitGrantKeyActivation:    conduitGrantKeyActivationSetting(cfg),
-		ConduitAuthzRecheckInterval:  conduitAuthzRecheckIntervalSetting(cfg),
-		ConduitUserStreamAuthzMax:    conduitUserStreamAuthzMaxSetting(cfg),
-		ConduitProxySessionMaxAge:    conduitProxySessionMaxAgeSetting(cfg),
-		ConduitTargetStreamDeadlines: cfg.Hub.Conduit.TargetStreamDeadlinesValue(),
-		AgentRunScope:                agentRunScopeSetting(cfg),
-		AdminMode:                    adminMode,
-		MaintenanceMessage:           maintenanceMessage,
-		SchedulerIntervalSeconds:     cfg.Scheduler.IntervalSeconds,
-		SchedulerMaxConcurrency:      cfg.Scheduler.MaxConcurrency, // *int: nil = use default, *0 = unlimited
-		Workstation:                  !hostedMode,
-		ConfigPath:                   serverConfigPath,
+		StartupServerSettings:         config.ConvertGlobalToV1ServerConfig(cfg),
+		HubID:                         cfg.Hub.ResolveHubID(),
+		HubIDPinned:                   hubIDPinned(cfg),
+		HubName:                       cfg.Hub.ResolveHubName(),
+		DisableLegacyStorageFallback:  cfg.Hub.DisableLegacyStorageFallback,
+		Port:                          cfg.Hub.Port,
+		Host:                          cfg.Hub.Host,
+		ReadTimeout:                   cfg.Hub.ReadTimeout,
+		WriteTimeout:                  cfg.Hub.WriteTimeout,
+		CORSEnabled:                   cfg.Hub.CORSEnabled,
+		CORSAllowedOrigins:            cfg.Hub.CORSAllowedOrigins,
+		CORSAllowedMethods:            cfg.Hub.CORSAllowedMethods,
+		CORSAllowedHeaders:            cfg.Hub.CORSAllowedHeaders,
+		CORSMaxAge:                    cfg.Hub.CORSMaxAge,
+		AuthMode:                      cfg.Auth.Mode,
+		DevAuthToken:                  devAuthToken,
+		Debug:                         enableDebug,
+		AuthorizedDomains:             cfg.Auth.AuthorizedDomains,
+		AdminEmails:                   adminEmailList,
+		UserAccessMode:                cfg.Auth.UserAccessMode,
+		DefaultUserRole:               cfg.Auth.DefaultUserRole,
+		HubEndpoint:                   hubEndpoint,
+		AgentEndpoint:                 cfg.Hub.AgentEndpoint,
+		InternalURL:                   cfg.Hub.InternalURL,
+		PublicIngress:                 cfg.Hub.PublicIngress,
+		AllowedImportSources:          cfg.Hub.AllowedImportSources,
+		ImportFetchMaxConcurrent:      cfg.Hub.ImportFetchMaxConcurrent,
+		SlowRequestThreshold:          cfg.SlowRequestThreshold,
+		StalledThreshold:              cfg.Hub.StalledThreshold,
+		AutoSuspendIdle:               cfg.Hub.AutoSuspendIdle,
+		IdleSuspendAfter:              cfg.Hub.IdleSuspendAfter,
+		BackgroundLivenessCapLocal:    cfg.Hub.BackgroundLivenessCapLocal,
+		BackgroundLivenessCapReserved: cfg.Hub.BackgroundLivenessCapReserved,
+		MissingAgentGrace:             cfg.Hub.MissingAgentGrace,
+		MessageReadyHold:              cfg.Hub.MessageReadyHold,
+		SoftDeleteRetention:           cfg.Hub.SoftDeleteRetention,
+		SoftDeleteRetainFiles:         cfg.Hub.SoftDeleteRetainFiles,
+		AuditRetentionDays:            cfg.Hub.AuditRetentionDays,
+		ChatSearchTimeout:             chatSearchTimeout(cfg),
+		ChatSearchMaxConcurrent:       cfg.Hub.Chat.Search.MaxConcurrent,
+		Uploads:                       cfg.Hub.Uploads,
+		ProjectBundles:                cfg.Hub.ProjectBundles,
+		DatabaseMaxOpenConns:          cfg.Database.MaxOpenConns,
+		PerfTrace:                     cfg.Hub.PerfTrace,
+		CSPReportRawSamples:           cfg.Hub.CSPReportRawSamples,
+		MembershipSweepReportOnly:     cfg.Hub.MembershipSweepReportOnly,
+		ScheduleMinInterval:           scheduleMinIntervalSetting(cfg),
+		ScheduleMaxActivePerProject:   scheduleMaxActivePerProjectSetting(cfg),
+		DefaultMessageMode:            cfg.Hub.DefaultMessageMode,
+		LaunchTimeout:                 cfg.Hub.LaunchTimeout,
+		LaunchKeepaliveSeconds:        cfg.Hub.LaunchKeepaliveSeconds,
+		ConduitTCPAllowedPorts:        append([]int(nil), cfg.Hub.Conduit.TCPAllowedPorts...),
+		ConduitPolicy:                 conduitPolicySetting(cfg),
+		TrustedProxies:                append([]string(nil), cfg.TrustedProxies...),
+		TransportTrustedProxies:       append([]string(nil), cfg.TrustedProxies...),
+		TransportTrustedProxiesSet:    cfg.TrustedProxiesSet,
+		ConduitGrantKeyActivation:     conduitGrantKeyActivationSetting(cfg),
+		ConduitAuthzRecheckInterval:   conduitAuthzRecheckIntervalSetting(cfg),
+		ConduitUserStreamAuthzMax:     conduitUserStreamAuthzMaxSetting(cfg),
+		ConduitProxySessionMaxAge:     conduitProxySessionMaxAgeSetting(cfg),
+		ConduitTargetStreamDeadlines:  cfg.Hub.Conduit.TargetStreamDeadlinesValue(),
+		AgentRunScope:                 agentRunScopeSetting(cfg),
+		InitFirewall:                  hubInitFirewallSetting(cfg),
+		AdminMode:                     adminMode,
+		MaintenanceMessage:            maintenanceMessage,
+		SchedulerIntervalSeconds:      cfg.Scheduler.IntervalSeconds,
+		SchedulerMaxConcurrency:       cfg.Scheduler.MaxConcurrency, // *int: nil = use default, *0 = unlimited
+		MoveBundle:                    cfg.Reincarnate.MoveBundle,
+		Workstation:                   !hostedMode,
+		ConfigPath:                    serverConfigPath,
 		StartClaim: hub.StartClaimSettings{
 			LeaseTTL:              cfg.Hub.StartClaimLeaseTTL,
 			MaxDuration:           cfg.Hub.StartMaxDuration,
@@ -3001,15 +3441,28 @@ func buildHubServerConfig(cfg *config.GlobalConfig, hubEndpoint, devAuthToken st
 		},
 		TelemetryDefault: cfg.TelemetryEnabled,
 		TelemetryConfig:  config.ConvertV1TelemetryToAPI(cfg.TelemetryConfig),
+		Branding:         cfg.Hub.Branding.Clone(),
 		BrokerAuthConfig: hub.DefaultBrokerAuthConfig(),
 		GitHubAppConfig: hub.GitHubAppServerConfig{
-			AppID:           cfg.GitHubApp.AppID,
-			PrivateKeyPath:  cfg.GitHubApp.PrivateKeyPath,
-			PrivateKey:      cfg.GitHubApp.PrivateKey,
-			WebhookSecret:   cfg.GitHubApp.WebhookSecret,
-			APIBaseURL:      cfg.GitHubApp.APIBaseURL,
-			WebhooksEnabled: cfg.GitHubApp.WebhooksEnabled,
-			InstallationURL: cfg.GitHubApp.InstallationURL,
+			AppID:                 cfg.GitHubApp.AppID,
+			PrivateKeyPath:        cfg.GitHubApp.PrivateKeyPath,
+			PrivateKey:            cfg.GitHubApp.PrivateKey,
+			WebhookSecret:         cfg.GitHubApp.WebhookSecret,
+			APIBaseURL:            cfg.GitHubApp.APIBaseURL,
+			WebhooksEnabled:       cfg.GitHubApp.WebhooksEnabled,
+			InstallationURL:       cfg.GitHubApp.InstallationURL,
+			AppSlug:               cfg.GitHubApp.AppSlug,
+			CommandMentionAliases: append([]string(nil), cfg.GitHubApp.CommandMentionAliases...),
+		},
+		JiraConfig: hub.JiraServerConfig{
+			SiteURL:                    cfg.Jira.SiteURL,
+			CloudID:                    cfg.Jira.CloudID,
+			WebhooksEnabled:            cfg.Jira.WebhooksEnabled,
+			MCPEnabled:                 cfg.Jira.MCPEnabled,
+			MCPURL:                     cfg.Jira.MCPURL,
+			APIBaseURL:                 cfg.Jira.APIBaseURL,
+			AuthURL:                    cfg.Jira.AuthURL,
+			AllowNonAtlassianEndpoints: cfg.Jira.AllowNonAtlassianEndpoints,
 		},
 		OAuthConfig: hub.OAuthConfig{
 			Web: hub.OAuthClientConfig{
@@ -3176,6 +3629,22 @@ func wireHubCoreMetrics(hubSrv *hub.Server, mp metric.MeterProvider) dbmetrics.R
 	if err := hubSrv.RegisterConversionPlanMetrics(mp); err != nil {
 		log.Printf("WARNING: hub conversion plan metrics disabled: %v", err)
 	}
+	if err := hubSrv.RegisterTriggerInstallationRoleFallbackMetrics(mp); err != nil {
+		log.Printf("WARNING: hub trigger installation role fallback metrics disabled: %v", err)
+	}
+	if err := hubSrv.RegisterRuntimeOrphanMetrics(mp); err != nil {
+		log.Printf("WARNING: hub runtime orphan metrics disabled: %v", err)
+	}
+	if err := hubSrv.RegisterNeverSuspendMetrics(mp); err != nil {
+		log.Printf("WARNING: hub never-suspend metrics disabled: %v", err)
+	}
+	if err := hubSrv.RegisterUsageOTelMetrics(
+		mp,
+		hub.WithUsageOTelActiveSink(true),
+		hub.WithUsageOTelCardinality(hub.UsageOTelCardinalityFromEnv()),
+	); err != nil {
+		log.Printf("WARNING: hub usage OTel re-emission metrics disabled: %v", err)
+	}
 
 	if drainRec, err := hub.NewOTelConduitIngressDrainMetrics(mp); err != nil {
 		log.Printf("WARNING: hub conduit ingress drain metrics disabled: %v", err)
@@ -3187,6 +3656,18 @@ func wireHubCoreMetrics(hubSrv *hub.Server, mp metric.MeterProvider) dbmetrics.R
 		log.Printf("WARNING: hub chat search metrics disabled: %v", err)
 	} else {
 		hubSrv.SetChatSearchMetrics(searchRec)
+	}
+
+	if evalRec, err := hub.NewOTelSystemOneEvaluateMetrics(mp); err != nil {
+		log.Printf("WARNING: hub system one evaluate metrics disabled: %v", err)
+	} else {
+		hubSrv.SetSystemOneEvaluateMetrics(evalRec)
+	}
+
+	if batchRec, err := hub.NewOTelSystemOneBatchMetrics(mp); err != nil {
+		log.Printf("WARNING: hub system one batch metrics disabled: %v", err)
+	} else {
+		hubSrv.SetSystemOneBatchMetrics(batchRec)
 	}
 
 	if refreshRec, err := hub.NewOTelConduitAgentRefreshMetrics(mp); err != nil {
@@ -3217,6 +3698,12 @@ func wireHubCoreMetrics(hubSrv *hub.Server, mp metric.MeterProvider) dbmetrics.R
 		log.Printf("WARNING: hub quota capacity metrics disabled: %v", err)
 	} else {
 		hubSrv.SetQuotaCapacityMetrics(capacityRec)
+	}
+
+	if budgetRec, err := hub.NewOTelTokenBudgetMetrics(mp); err != nil {
+		log.Printf("WARNING: hub token budget metrics disabled: %v", err)
+	} else {
+		hubSrv.SetTokenBudgetMetrics(budgetRec)
 	}
 
 	if portProxyRec, err := hub.NewOTelPortProxyMetrics(mp); err != nil {
@@ -3254,10 +3741,22 @@ func wireHubCoreMetrics(hubSrv *hub.Server, mp metric.MeterProvider) dbmetrics.R
 		hubSrv.SetUATIntrinsicMetrics(uatIntrinsicRec)
 	}
 
+	if trajRepairRec, err := hub.NewOTelTrajectoryManifestRepairMetrics(mp); err != nil {
+		log.Printf("WARNING: hub trajectory manifest repair metrics disabled: %v", err)
+	} else {
+		hubSrv.SetTrajectoryManifestRepairMetrics(trajRepairRec)
+	}
+
 	if ownerChainRec, err := hub.NewOTelOwnerMaterialChainMetrics(mp); err != nil {
 		log.Printf("WARNING: hub owner material chain metrics disabled: %v", err)
 	} else {
 		hubSrv.SetOwnerMaterialChainMetrics(ownerChainRec)
+	}
+
+	if triggerRec, err := hub.NewOTelTriggerMetrics(mp, hubSrv.TriggerSnapshotMetrics()); err != nil {
+		log.Printf("WARNING: hub trigger metrics disabled: %v", err)
+	} else {
+		hubSrv.SetTriggerMetrics(triggerRec)
 	}
 
 	// Decision logging (remaining-audit P1): the audit writer's
@@ -3298,6 +3797,18 @@ func wireCloudLoggingHealth(hubSrv *hub.Server, cs *logging.CloudWriteStats) {
 	hubSrv.SetCloudLoggingHealth(func() string { return cs.HealthStatus(time.Now()) })
 }
 
+func logProxyTrustedProxiesHints(cfg *config.GlobalConfig) {
+	if cfg == nil {
+		return
+	}
+	if cfg.Auth.Mode == "proxy" && !cfg.TrustedProxiesSet && len(cfg.TrustedProxies) == 0 {
+		slog.Info("auth.mode is proxy and server.trusted_proxies is not set: rate limits and audit records use the proxy's address; list the proxy's addresses in server.trusted_proxies.")
+	}
+	if cfg.Auth.Proxy != nil && cfg.Auth.Proxy.RequireTrustedProxyIP {
+		slog.Warn("server.auth.proxy.require_trusted_proxy_ip is deprecated and has no effect; remove it from settings.")
+	}
+}
+
 func initHubServer(ctx context.Context, cfg *config.GlobalConfig, s store.Store, entClient *ent.Client, endpoints hub.HubEndpoints, devAuthToken string, adminEmailList []string, adminMode bool, maintenanceMessage string, requestLogger, messageLogger, artifactLogger *slog.Logger, globalDir string, pluginMgr *scionplugin.Manager, secretBackend secret.SecretBackend) (*hub.Server, error) {
 	// A serving hub always has a store: the auth middleware's per-request
 	// user-row checks (account status, session generation) read it, and
@@ -3306,6 +3817,9 @@ func initHubServer(ctx context.Context, cfg *config.GlobalConfig, s store.Store,
 		return nil, errors.New("hub server initialization failed: no store configured")
 	}
 	hubCfg := buildHubServerConfig(cfg, endpoints.Operator, devAuthToken, adminEmailList, adminMode, maintenanceMessage, secretBackend)
+	if _, ok := s.(store.HubSettingStore); ok {
+		hubCfg.DeferAdminReconciliation = true
+	}
 	hubCfg.HubEndpoints = &endpoints
 	hubCfg.MaintenanceConfig.Installer = detectUpdateInstaller(ctx, hubCfg.MaintenanceConfig)
 	hubCfg.HubIDSource = resolveHubIDSource(hubCfg.HubIDPinned, hubCfg.HubID)
@@ -3356,12 +3870,12 @@ func initHubServer(ctx context.Context, cfg *config.GlobalConfig, s store.Store,
 			hubCfg.ProxyAuth = jwtAuth
 			log.Printf("Proxy auth configured: provider=jwt, algorithm=%s", cfg.Auth.Proxy.JWT.Algorithm)
 		case "header":
-			// TODO: HeaderProxyAuthenticator (refactor of extractProxyUser)
-			log.Printf("Proxy auth configured: provider=header (legacy IP-trust mode)")
+			return nil, fmt.Errorf(`auth.proxy.provider "header" is not supported; use "iap" or "jwt"`)
 		default:
 			return nil, fmt.Errorf("unsupported auth.proxy.provider: %q", cfg.Auth.Proxy.Provider)
 		}
 	}
+	logProxyTrustedProxiesHints(cfg)
 
 	// Proxy driver principals (auth.proxy.driverPrincipals, test identities
 	// phase WS2): exact emails, proxy auth mode only. A non-empty list on a
@@ -3402,11 +3916,22 @@ func initHubServer(ctx context.Context, cfg *config.GlobalConfig, s store.Store,
 	if err != nil {
 		return nil, err
 	}
+	// Dev auth on a hosted server needs a test hub (validateHostedDevAuthTestHub
+	// decided it before the dev token was created); checked again here
+	// against the full gate of the requested level.
+	if hostedMode && cfg.Auth.Enabled && !testMode.EnableTestIdentities {
+		return nil, hostedDevAuthRefusal()
+	}
 	hubCfg.EnableTestIdentities = testMode.EnableTestIdentities
 	hubCfg.TestAdminGate = testMode.TestAdminGate
 	hubCfg.TestMode = testMode.TestMode
 	hubCfg.TestAdminWebSessions = testMode.TestAdminWebSessions
 	hubCfg.OfflineAdminDelegations = testMode.OfflineAdminDelegations
+	hubCfg.TestDecisionDismissMinAge = testMode.DecisionDismissMinAge
+	if testMode.DecisionDismissMinAge > 0 {
+		slog.Warn("Decision dismiss minimum age override is ENABLED (--test-decision-dismiss-min-age). Test hubs only; MUST NOT be enabled in production!",
+			"decision_dismiss_min_age", testMode.DecisionDismissMinAge.String())
+	}
 	if testMode.EnableTestIdentities {
 		slog.Warn("Test identity issuance is ENABLED (--test-mode). Holders of test_identity.issue can create short-lived synthetic users on this hub. Use on test hubs only; MUST NOT be enabled in production!",
 			"test_mode", string(testMode.TestMode.Level), "preconditions", testMode.TestMode.Preconditions)
@@ -3428,13 +3953,14 @@ func initHubServer(ctx context.Context, cfg *config.GlobalConfig, s store.Store,
 	// sessions unavailable; it never stops startup.
 	hubCfg.TestIdentityWebSessionKey = loadTestIdentityWebSessionKey(ctx, entClient, hubCfg.HubID, hubCfg.EnableTestIdentities)
 
-	hubSrv, err := hub.New(hubCfg, s)
+	hubSrv, err := hubNewFn(hubCfg, s)
 	if err != nil {
 		return nil, fmt.Errorf("hub server initialization failed: %w", err)
 	}
 	hubSrv.SetRequestLogger(requestLogger)
 	hubSrv.SetPluginManager(pluginMgr)
 	hubSrv.SetIntegrationHA(cfg.Database.Driver, entClient, cfg.Database.URL)
+	hubSrv.SetPluginDBMaxOpenConns(cfg.Database.PluginMaxOpenConns)
 	if messageLogger != nil {
 		hubSrv.SetMessageLogger(messageLogger)
 	}
@@ -3554,6 +4080,65 @@ func initHubServer(ctx context.Context, cfg *config.GlobalConfig, s store.Store,
 		}
 	}
 
+	log.Printf("Database: %s (%s)", cfg.Database.Driver, config.RedactDatabaseURL(cfg.Database.Driver, cfg.Database.URL))
+
+	// Warn once (outside the settings retry loop below) about SCION_SERVER_*
+	// and SCION_SEED_* names that no loader maps to a setting, so a
+	// misspelled override is not silently ignored (ptone/scion#1081). Names
+	// only, never values.
+	config.WarnUnmatchedSettingsEnv(slog.Default(), os.Environ(), opsettings.IsLayer1Key)
+
+	// --- Settings-DB Phase 3: OperationalSettings wiring (§3.9) ---
+	// Driver-agnostic: initOperationalSettings handles both postgres (advisory
+	// locking) and SQLite (single-writer) via the existing AdvisoryLocker branch.
+	//
+	// Runs before resource bootstrap and storage sync so startup resource
+	// hashing (e.g. hub.content_hash_v2) honors stored experiment overrides,
+	// and fail-closed startup checks abort before mutating storage or spawning
+	// background sync goroutines.
+	//
+	// Fail-closed: if settings cannot be loaded the hub must not serve ordinary
+	// traffic, because a DB-persisted admin_mode=true would be invisible to this
+	// process. Retry with exponential backoff to tolerate transient DB issues,
+	// then fail the hub startup if all attempts are exhausted.
+	// NOTE: this call and its error-return chain (up to runServerStart) is what makes
+	// settings init fail-closed. Do NOT revert to the old log-and-continue
+	// pattern — that would let the server accept traffic without authoritative
+	// settings, silently bypassing a DB-persisted admin_mode=true.
+	// See TestInitOperationalSettings_FailClosed for the regression test.
+	if err := initOperationalSettingsWithRetry(ctx, cfg, hubSrv, s, globalDir); err != nil {
+		return nil, fmt.Errorf("operational settings init failed after retries (driver=%s): %w",
+			cfg.Database.Driver, err)
+	}
+	// One-time audited startup backfill for pre-existing installation-token
+	// dispatch_agent triggers with empty agentRole and legacy explicit roles
+	// with empty agentRoleSource (ptone/scion#9837 §4.1, R1, N1).
+	runTriggerInstallationRoleBackfill(ctx, s, hubSrv)
+	// One-time marker-tracked boot migration adopting legacy TZ env values and
+	// stripping leaked/secret/non-allowlisted env keys from agent AppliedConfig
+	// and terminal reincarnation snapshots (ptone/scion#11174). Runs here
+	// because secret-name matching requires an initialized SecretBackend.
+	runAppliedConfigEnvCleanup(ctx, s, hubSrv)
+	// Non-fatal startup check for stored operator pricing aliases that conflict
+	// with newly bundled pricing snapshots (ptone/scion#10975).
+	hubSrv.CheckPricingConfigStartup(ctx)
+	// Test admin tier G8, second half: no federation in the stored
+	// operational settings either.
+	if err := hubSrv.VerifyTestAdminFederationOff(); err != nil {
+		return nil, err
+	}
+	// A hub that starts without the offline hub-admin delegation setting
+	// ends every offline hub-admin delegation and revokes the identities
+	// they issued. Nothing listens yet; a failure refuses startup.
+	if err := hubSrv.EndOfflineAdminDelegationsWhenOff(ctx); err != nil {
+		return nil, err
+	}
+	// A keyring file needs the server.secret_rotation experiment, read
+	// from the operational settings just loaded; nothing listens yet.
+	if err := verifyKeyringExperiment(hubSrv); err != nil {
+		return nil, err
+	}
+
 	if hostedMode {
 		// Hosted mode: bootstrap bundled resources directly into the Hub from
 		// the binary's embedded catalog. This removes the dependency on local
@@ -3587,48 +4172,6 @@ func initHubServer(ctx context.Context, cfg *config.GlobalConfig, s store.Store,
 	// the local DB reflects reality before any dispatch is attempted.
 	go hubSrv.SyncAllHarnessConfigsFromStorage(ctx)
 	go hubSrv.SyncAllTemplatesFromStorage(ctx)
-
-	log.Printf("Database: %s (%s)", cfg.Database.Driver, config.RedactDatabaseURL(cfg.Database.Driver, cfg.Database.URL))
-
-	// Warn once (outside the settings retry loop below) about SCION_SERVER_*
-	// and SCION_SEED_* names that no loader maps to a setting, so a
-	// misspelled override is not silently ignored (ptone/scion#1081). Names
-	// only, never values.
-	config.WarnUnmatchedSettingsEnv(slog.Default(), os.Environ(), opsettings.IsLayer1Key)
-
-	// --- Settings-DB Phase 3: OperationalSettings wiring (§3.9) ---
-	// Driver-agnostic: initOperationalSettings handles both postgres (advisory
-	// locking) and SQLite (single-writer) via the existing AdvisoryLocker branch.
-	//
-	// Fail-closed: if settings cannot be loaded the hub must not serve ordinary
-	// traffic, because a DB-persisted admin_mode=true would be invisible to this
-	// process. Retry with exponential backoff to tolerate transient DB issues,
-	// then fail the hub startup if all attempts are exhausted.
-	// NOTE: this call and its error-return chain (up to runServerStart) is what makes
-	// settings init fail-closed. Do NOT revert to the old log-and-continue
-	// pattern — that would let the server accept traffic without authoritative
-	// settings, silently bypassing a DB-persisted admin_mode=true.
-	// See TestInitOperationalSettings_FailClosed for the regression test.
-	if err := initOperationalSettingsWithRetry(ctx, cfg, hubSrv, s, globalDir); err != nil {
-		return nil, fmt.Errorf("operational settings init failed after retries (driver=%s): %w",
-			cfg.Database.Driver, err)
-	}
-	// Test admin tier G8, second half: no federation in the stored
-	// operational settings either.
-	if err := hubSrv.VerifyTestAdminFederationOff(); err != nil {
-		return nil, err
-	}
-	// A hub that starts without the offline hub-admin delegation setting
-	// ends every offline hub-admin delegation and revokes the identities
-	// they issued. Nothing listens yet; a failure refuses startup.
-	if err := hubSrv.EndOfflineAdminDelegationsWhenOff(ctx); err != nil {
-		return nil, err
-	}
-	// A keyring file needs the server.secret_rotation experiment, read
-	// from the operational settings just loaded; nothing listens yet.
-	if err := verifyKeyringExperiment(hubSrv); err != nil {
-		return nil, err
-	}
 
 	// ptone/scion#1316 fault 3: confirm the hub's own agent_defaults resolve
 	// to registered resources now that bundled resources are seeded and
@@ -3701,15 +4244,41 @@ func initOperationalSettings(ctx context.Context, cfg *config.GlobalConfig, hubS
 
 	// Build koanf instances.
 	envKoanf := config.LoadEnvKoanf()
-	// Seed material never carries the removed key, so the every-boot sync
-	// cannot write it back into a seeded profiles row.
-	bootstrapKoanf := config.LoadServerBootstrapKoanf(serverConfigPath, tzScan.ProfileTimezones)
+	// Seed material never carries SCION_SERVER_* or the removed profile
+	// timezone key, so the every-boot sync only seeds from defaults,
+	// SCION_SEED_*, --admin-emails (D4a), and settings.yaml.
+	bootstrapKoanf := config.LoadServerSeedBootstrapKoanfWithAdminEmails(serverConfigPath, tzScan.ProfileTimezones, splitCommaList(adminEmails))
 
-	// Log deprecation warnings for SCION_SERVER_* env vars that overlap
-	// Layer-1 settings (these should use SCION_SEED_* instead).
-	opsettings.LogDeprecatedServerEnv(envKoanf, slog.Default())
+	// Resolve startup experiment override seeds (server.hub.experiments +
+	// SCION_SEED_SERVER_HUB_EXPERIMENTS) before syncing hub_settings. Unknown
+	// registered names warn and skip; malformed syntax or invalid booleans
+	// fail startup.
+	seededExperiments, err := resolveStartupExperimentSeeds(cfg, os.Getenv(config.SeedExperimentsEnvVar), experiments.Default(), slog.Default())
+	if err != nil {
+		return fmt.Errorf("resolving startup experiment seeds: %w", err)
+	}
 
 	// --- Every-boot re-sync under advisory lock ---
+	// Seed configured startup experiment overrides (and in external relay mode,
+	// hub.conduit=true) before writing the _meta bootstrap sentinel so a
+	// concurrently starting --role relay never observes _meta present while
+	// experiments is still absent.
+	var beforeMeta func(context.Context) error
+	if len(seededExperiments) > 0 || (cfg != nil && cfg.Hub.Conduit.ExternalRelay()) {
+		beforeMeta = func(ctx context.Context) error {
+			if len(seededExperiments) > 0 {
+				if err := seedStartupExperiments(ctx, settingStore, seededExperiments); err != nil {
+					return fmt.Errorf("seeding startup experiments: %w", err)
+				}
+			}
+			if cfg != nil && cfg.Hub.Conduit.ExternalRelay() {
+				if err := seedExternalRelayConduitExperiment(ctx, settingStore); err != nil {
+					return fmt.Errorf("bootstrapping hub.conduit for external relay mode: %w", err)
+				}
+			}
+			return nil
+		}
+	}
 	locker, hasLocker := s.(store.AdvisoryLocker)
 	if hasLocker {
 		acquired, release, err := locker.TryAdvisoryLock(ctx, store.LockHubSettingsSeed)
@@ -3717,7 +4286,7 @@ func initOperationalSettings(ctx context.Context, cfg *config.GlobalConfig, hubS
 			return fmt.Errorf("acquiring hub_settings_seed advisory lock: %w", err)
 		}
 		if acquired {
-			syncErr := syncHubSettings(ctx, settingStore, bootstrapKoanf)
+			syncErr := syncHubSettingsBeforeMeta(ctx, settingStore, bootstrapKoanf, beforeMeta)
 			if rerr := release(); rerr != nil {
 				slog.Error("Failed to release hub_settings_seed advisory lock", "error", rerr)
 			}
@@ -3728,19 +4297,38 @@ func initOperationalSettings(ctx context.Context, cfg *config.GlobalConfig, hubS
 			log.Println("Hub settings seed lock held by another replica; skipping sync")
 		}
 	} else {
-		if err := syncHubSettings(ctx, settingStore, bootstrapKoanf); err != nil {
+		if err := syncHubSettingsBeforeMeta(ctx, settingStore, bootstrapKoanf, beforeMeta); err != nil {
 			return fmt.Errorf("syncing hub settings: %w", err)
+		}
+	}
+
+	// Run startup experiment seeding (and external-relay hub.conduit bootstrap)
+	// with CAS outside the advisory-lock skip path as well, so a second
+	// replica never refreshes OperationalSettings ahead of the seed write.
+	if len(seededExperiments) > 0 {
+		if err := seedStartupExperiments(ctx, settingStore, seededExperiments); err != nil {
+			return fmt.Errorf("seeding startup experiments: %w", err)
+		}
+	}
+	// In external relay mode, bootstrap hub.conduit=true in the DB-only
+	// experiments section when no explicit override has been recorded yet.
+	// Without this, a fresh database deadlocks: startConduit refuses to start
+	// the Hub before any HTTP listener binds while hub.conduit is false, and
+	// --role relay refuses to start with ErrExperimentOff.
+	if cfg != nil && cfg.Hub.Conduit.ExternalRelay() {
+		if err := seedExternalRelayConduitExperiment(ctx, settingStore); err != nil {
+			return fmt.Errorf("bootstrapping hub.conduit for external relay mode: %w", err)
 		}
 	}
 
 	// --- Create OperationalSettings, Refresh, and apply ---
 	ops := hub.NewOperationalSettings(settingStore, bootstrapKoanf, envKoanf)
-	// The admin view shows a public URL from the layers startup's endpoint
-	// resolution reads, not a seed value (ptone/scion#4826).
-	ops.SetUnseededBootstrap(config.LoadUnseededBootstrapKoanfWithConfigPath(serverConfigPath))
+	// The admin view shows a public URL from the file/default layers,
+	// not a seed value (ptone/scion#4826).
+	ops.SetUnseededBootstrap(config.LoadFileBootstrapKoanf(serverConfigPath))
 	// It attributes a superseded key that only the coded defaults set to
 	// them, not to settings.yaml (ptone/scion#4983).
-	ops.SetAboveSeedBootstrap(config.LoadAboveSeedBootstrapKoanfWithConfigPath(serverConfigPath))
+	ops.SetAboveSeedBootstrap(config.LoadFileOnlyKoanf(serverConfigPath))
 
 	changed, err := ops.Refresh(ctx)
 	if err != nil {
@@ -3755,8 +4343,9 @@ func initOperationalSettings(ctx context.Context, cfg *config.GlobalConfig, hubS
 	// dispatcher is wired. Non-fatal: a failure leaves the values in place
 	// (nothing reads them) and the next start retries.
 	if err := hub.RetireProfileTimezones(ctx, ops, hub.ProfileTimezoneRetireInput{
-		DBTier: hubSrv.IsPostgres(),
-		File:   tzScan,
+		DBTier:      hubSrv.IsPostgres(),
+		File:        tzScan,
+		SettingsDir: globalDir,
 	}, slog.Default()); err != nil {
 		slog.Error("Retiring runtime-profile timezones failed; will retry at the next start", "error", err)
 	}
@@ -3766,6 +4355,11 @@ func initOperationalSettings(ctx context.Context, cfg *config.GlobalConfig, hubS
 	hub.ApplyMaintenanceFromSnapshot(hubSrv, snap)
 
 	hubSrv.SetOperationalSettings(ops)
+
+	// Reconcile super-admin bindings and latch demotionSafe now that the
+	// effective operational settings (including DB rows and SCION_SEED_*
+	// values) have been applied, before any HTTP listener binds.
+	hubSrv.ReconcileStartupAdminBindings(ctx)
 
 	// One-time image_registry warnings (ptone/scion#3916): a maintenance
 	// registry that no longer applies to agent images, and settings-file
@@ -3777,17 +4371,70 @@ func initOperationalSettings(ctx context.Context, cfg *config.GlobalConfig, hubS
 	// set while hub.image_tag_setting is off (it then also suppresses the
 	// version default).
 	hubSrv.LogImageTag()
+	// Log the effective authorized_domains source and value once at startup.
+	hubSrv.LogAuthorizedDomains(snap)
 	// A saved authorized_domains that differs from the deployment value
 	// (before ptone/scion#6000 a saved list was not enforced).
 	hubSrv.WarnAuthorizedDomainsDrift(snap)
 	// A stored content URL that is not in effect (ptone/scion#7107).
 	hubSrv.WarnContentURLNotInEffect()
+	// A configured public_ingress.url while hub.public_ingress is off (ptone/scion#11037).
+	hubSrv.WarnPublicIngressNotInEffect()
+	// A stored broker_policy.admin_managed_only=true while its experiment is
+	// off (ptone/scion#7829).
+	hubSrv.WarnBrokerPolicyExperimentMismatch()
+	// Stored access constraints remain enforced while hub.access_constraints is
+	// off (ptone/scion#9080).
+	hubSrv.WarnStoredAccessConstraintsExperimentOff(ctx)
 
-	if envKeys := ops.EnvOverriddenKeys(); len(envKeys) > 0 {
-		slog.Warn("Layer-1 settings overridden by SCION_SERVER_* env vars on this node — these values diverge from the shared DB",
-			"keys", envKeys)
+	return nil
+}
+
+// hubEnabledForRole reports whether this server process runs the Hub.
+// Only serverRoleHub ("hub") with hubEnabled==true runs the Hub; broker-only
+// processes and serverRoleRelay ("relay") do not.
+func hubEnabledForRole(role string, hubEnabled bool) bool {
+	return role == serverRoleHub && hubEnabled
+}
+
+// checkLayer1ServerEnv enforces the Layer-1 SCION_SERVER_* startup contract:
+//   - On hub-enabled processes (hubEnabledForRole), any Layer-1 SCION_SERVER_*
+//     variable fails startup with FormatLayer1EnvError.
+//   - On broker-only and --role relay processes, startup proceeds with one WARN
+//     naming the ignored variables (excluding SCION_SERVER_HUB_ENDPOINT on
+//     broker-only processes, where it remains accepted as the Hub URL).
+func checkLayer1ServerEnv(logger *slog.Logger, environ []string, role string, hubEnabled bool) error {
+	violations := config.Layer1ServerEnv(environ, opsettings.IsLayer1Key, opsettings.IsSeedableKey)
+	if len(violations) == 0 {
+		return nil
 	}
-
+	if hubEnabledForRole(role, hubEnabled) {
+		return config.FormatLayer1EnvError(violations)
+	}
+	if role != serverRoleRelay {
+		filtered := violations[:0]
+		for _, v := range violations {
+			if strings.EqualFold(v.Name, hubEndpointEnvVar) {
+				continue
+			}
+			filtered = append(filtered, v)
+		}
+		violations = filtered
+	}
+	if len(violations) == 0 {
+		return nil
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	names := make([]string, len(violations))
+	for i, v := range violations {
+		names[i] = v.Name
+	}
+	logger.Warn("Ignoring Layer-1 SCION_SERVER_* variables on non-hub process",
+		"role", role,
+		"env_vars", names,
+	)
 	return nil
 }
 
@@ -3817,6 +4464,10 @@ func startSettingsPropagation(ctx context.Context, hubSrv *hub.Server, eventPub 
 //
 // Also runs BackfillOrigin for pre-origin rows and writes the _meta sentinel.
 func syncHubSettings(ctx context.Context, s store.HubSettingStore, bootstrapKoanf *koanf.Koanf) error {
+	return syncHubSettingsBeforeMeta(ctx, s, bootstrapKoanf, nil)
+}
+
+func syncHubSettingsBeforeMeta(ctx context.Context, s store.HubSettingStore, bootstrapKoanf *koanf.Koanf, beforeMeta func(context.Context) error) error {
 	// Backfill origin for rows created before the origin column existed.
 	if err := s.BackfillOrigin(ctx); err != nil {
 		return fmt.Errorf("backfilling origin: %w", err)
@@ -3886,6 +4537,12 @@ func syncHubSettings(ctx context.Context, s store.HubSettingStore, bootstrapKoan
 		log.Printf("  Re-synced section: %s (content changed)", sec.Name)
 	}
 
+	if beforeMeta != nil {
+		if err := beforeMeta(ctx); err != nil {
+			return err
+		}
+	}
+
 	// Write/update _meta sentinel.
 	metaDoc, _ := json.Marshal(map[string]interface{}{
 		"synced_at":    time.Now().UTC().Format(time.RFC3339),
@@ -3897,6 +4554,222 @@ func syncHubSettings(ctx context.Context, s store.HubSettingStore, bootstrapKoan
 
 	log.Println("Hub settings sync complete")
 	return nil
+}
+
+// resolveStartupExperimentSeeds parses, validates, and merges startup
+// experiment override seeds from settings.yaml (server.hub.experiments) and
+// SCION_SEED_SERVER_HUB_EXPERIMENTS (comma-separated name=bool).
+//
+// Precedence: env > settings.yaml. Unknown experiment names (valid pattern, not
+// registered in reg) are logged as warnings and skipped so rolling upgrades and
+// graduated flags do not break hub startup. Malformed syntax, invalid name
+// patterns, or invalid booleans return an error and fail startup.
+func resolveStartupExperimentSeeds(cfg *config.GlobalConfig, envRaw string, reg *experiments.Registry, logger *slog.Logger) (map[string]bool, error) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	var yamlRaw map[string]bool
+	if cfg != nil {
+		yamlRaw = cfg.Hub.Experiments
+	}
+	validYAML, unknownYAML, err := experiments.ValidateSeedOverrides(reg, yamlRaw)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", config.HubExperimentsKey, err)
+	}
+	for _, name := range unknownYAML {
+		logger.Warn("Ignoring unknown experiment in settings seed",
+			"setting", config.HubExperimentsKey,
+			"experiment", name)
+	}
+
+	envParsed, err := experiments.ParseSeedOverrides(envRaw)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", config.SeedExperimentsEnvVar, err)
+	}
+	validEnv, unknownEnv, err := experiments.ValidateSeedOverrides(reg, envParsed)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", config.SeedExperimentsEnvVar, err)
+	}
+	for _, name := range unknownEnv {
+		logger.Warn("Ignoring unknown experiment in environment seed",
+			"env_var", config.SeedExperimentsEnvVar,
+			"experiment", name)
+	}
+
+	return experiments.MergeSeedOverrides(validYAML, validEnv), nil
+}
+
+// seedStartupExperiments writes configured startup experiment overrides into
+// the DB-only "experiments" hub_settings row using compare-and-swap:
+//   - If the row is absent, creates it with origin "seeded" and updated_by "seed".
+//   - If the row exists with origin "seeded", adds only keys absent from the
+//     stored overrides map (preserving already-seeded entries).
+//   - If the row exists with origin "managed" (admin-edited via API/UI) or is
+//     malformed, leaves it untouched so seeding never fights admin changes or
+//     bypasses fail-closed handling.
+func seedStartupExperiments(ctx context.Context, s store.HubSettingStore, overrides map[string]bool) error {
+	if len(overrides) == 0 {
+		return nil
+	}
+	const (
+		sectionName    = "experiments"
+		maxCASAttempts = 5
+	)
+	for attempt := 0; attempt < maxCASAttempts; attempt++ {
+		existing, err := s.GetHubSetting(ctx, sectionName)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("reading %q setting: %w", sectionName, err)
+		}
+		if existing == nil {
+			doc, err := json.Marshal(opsettings.ExperimentsSettings{
+				Overrides: overrides,
+			})
+			if err != nil {
+				return fmt.Errorf("marshaling %q seed: %w", sectionName, err)
+			}
+			if errs := opsettings.Validate(sectionName, doc); len(errs) > 0 {
+				return fmt.Errorf("validating %q seed: %v", sectionName, errs)
+			}
+			if _, err := s.UpsertHubSetting(ctx, sectionName, doc, "seed", 0, opsettings.OriginSeeded); err != nil {
+				if errors.Is(err, store.ErrRevisionConflict) {
+					continue
+				}
+				return fmt.Errorf("seeding %q: %w", sectionName, err)
+			}
+			names := make([]string, 0, len(overrides))
+			for k := range overrides {
+				names = append(names, k)
+			}
+			sort.Strings(names)
+			log.Printf("  Seeded experiments: %s", strings.Join(names, ", "))
+			return nil
+		}
+
+		parsed, malformed := opsettings.ParseExperimentsDoc(existing.Value)
+		if malformed {
+			return nil
+		}
+		// Never modify an admin-managed row (including pre-origin rows last
+		// written by a non-seed actor).
+		if existing.Origin == opsettings.OriginManaged || (existing.Origin == "" && existing.UpdatedBy != "" && existing.UpdatedBy != "seed") {
+			return nil
+		}
+
+		merged := make(map[string]bool, len(parsed.Overrides)+len(overrides))
+		for k, v := range parsed.Overrides {
+			merged[k] = v
+		}
+		var added []string
+		for k, v := range overrides {
+			if _, present := merged[k]; !present {
+				merged[k] = v
+				added = append(added, k)
+			}
+		}
+		if len(added) == 0 {
+			return nil
+		}
+		sort.Strings(added)
+
+		doc, err := json.Marshal(opsettings.ExperimentsSettings{Overrides: merged})
+		if err != nil {
+			return fmt.Errorf("marshaling merged %q seed: %w", sectionName, err)
+		}
+		if errs := opsettings.Validate(sectionName, doc); len(errs) > 0 {
+			return fmt.Errorf("validating merged %q seed: %v", sectionName, errs)
+		}
+		if _, err := s.UpsertHubSetting(ctx, sectionName, doc, "seed", existing.Revision, opsettings.OriginSeeded); err != nil {
+			if errors.Is(err, store.ErrRevisionConflict) {
+				continue
+			}
+			return fmt.Errorf("updating %q seed: %w", sectionName, err)
+		}
+		log.Printf("  Seeded additional experiments: %s", strings.Join(added, ", "))
+		return nil
+	}
+	return fmt.Errorf("seeding %q: %w", sectionName, store.ErrRevisionConflict)
+}
+
+// seedExternalRelayConduitExperiment ensures the "hub.conduit" experiment is
+// enabled in hub_settings when server.hub.conduit.relay_mode is "external" and
+// no explicit "hub.conduit" override (true or false) has been recorded yet.
+//
+// Why: "experiments" is DB-only (KoanfPaths nil) and although "hub.conduit"
+// compiles to default-on, hosted HA deployments override it to default-off via
+// SetConduitDeploymentDefault (ptone/scion#9491). On a fresh database in
+// external relay mode, both Hub (errConduitExternalNeedsExperiment) and
+// --role relay (ErrExperimentOff) refuse to start before binding an HTTP
+// listener if hub.conduit is off. Seeding hub.conduit=true only when absent
+// breaks the fresh-DB deadlock while preserving explicit admin overrides
+// ("hub.conduit": false) and leaving malformed documents untouched
+// (fail-closed).
+func seedExternalRelayConduitExperiment(ctx context.Context, s store.HubSettingStore) error {
+	const (
+		sectionName    = "experiments"
+		conduitExpName = "hub.conduit"
+		maxCASAttempts = 5
+	)
+	for attempt := 0; attempt < maxCASAttempts; attempt++ {
+		existing, err := s.GetHubSetting(ctx, sectionName)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("reading %q setting: %w", sectionName, err)
+		}
+		if existing == nil {
+			doc, err := json.Marshal(opsettings.ExperimentsSettings{
+				Overrides: map[string]bool{conduitExpName: true},
+			})
+			if err != nil {
+				return fmt.Errorf("marshaling %q seed: %w", sectionName, err)
+			}
+			if _, err := s.UpsertHubSetting(ctx, sectionName, doc, "seed", 0, opsettings.OriginSeeded); err != nil {
+				if errors.Is(err, store.ErrRevisionConflict) {
+					continue
+				}
+				return fmt.Errorf("seeding %q: %w", sectionName, err)
+			}
+			log.Println("  Seeded hub.conduit=true in experiments (server.hub.conduit.relay_mode is external)")
+			return nil
+		}
+
+		parsed, malformed := opsettings.ParseExperimentsDoc(existing.Value)
+		if malformed {
+			return nil
+		}
+		if _, explicit := parsed.Overrides[conduitExpName]; explicit {
+			return nil
+		}
+
+		merged := make(map[string]bool, len(parsed.Overrides)+1)
+		for k, v := range parsed.Overrides {
+			merged[k] = v
+		}
+		merged[conduitExpName] = true
+		doc, err := json.Marshal(opsettings.ExperimentsSettings{Overrides: merged})
+		if err != nil {
+			return fmt.Errorf("marshaling merged %q setting: %w", sectionName, err)
+		}
+		if errs := opsettings.Validate(sectionName, doc); len(errs) > 0 {
+			return nil
+		}
+
+		origin := existing.Origin
+		if origin == "" {
+			origin = opsettings.OriginSeeded
+		}
+		updatedBy := "seed"
+		if existing.UpdatedBy != "" && origin == opsettings.OriginManaged {
+			updatedBy = existing.UpdatedBy
+		}
+		if _, err := s.UpsertHubSetting(ctx, sectionName, doc, updatedBy, existing.Revision, origin); err != nil {
+			if errors.Is(err, store.ErrRevisionConflict) {
+				continue
+			}
+			return fmt.Errorf("updating %q: %w", sectionName, err)
+		}
+		log.Println("  Enabled hub.conduit=true in experiments (server.hub.conduit.relay_mode is external)")
+		return nil
+	}
+	return fmt.Errorf("seeding %q: %w", sectionName, store.ErrRevisionConflict)
 }
 
 // jsonEqual compares two JSON documents semantically, ignoring whitespace
@@ -3986,7 +4859,7 @@ func newEventPublisher(ctx context.Context, cfg *config.GlobalConfig, dbRec dbme
 		if dbRec == nil {
 			dbRec = dbmetrics.NewDisabled()
 		}
-		pub, err := hub.NewPostgresEventPublisher(ctx, cfg.Database.URL, dbRec, logging.Subsystem("hub.events"))
+		pub, err := startPostgresEventPublisher(ctx, cfg.Database.URL, dbRec, logging.Subsystem("hub.events"), hub.WithEventPoolMaxConns(cfg.Database.EventPoolMaxConns))
 		if err != nil {
 			if hostedHAGuardsRequired(cfg) {
 				return nil, fmt.Errorf("failed to start required Postgres event publisher: %w", err)
@@ -4005,9 +4878,11 @@ func newEventPublisher(ctx context.Context, cfg *config.GlobalConfig, dbRec dbme
 // a no-op bus (single-process SQLite always owns all brokers locally).
 //
 // If the Postgres bus cannot start, the hub normally falls back to the
-// no-op bus. In hosted HA with hub.conduit on that is a startup error
-// instead (C8): cross-replica conduit routing and dispatch depend on the
-// listener, so a replica without it must not serve.
+// no-op bus. In hosted HA with hub.conduit explicitly overridden on, that is
+// a startup error instead (C8): cross-replica conduit routing and dispatch
+// depend on the listener, so a replica without it must not serve. When
+// hub.conduit is not an explicit override, startup falls back to the no-op
+// bus and configureConduitDeploymentDefault sets the deployment default off.
 func newCommandBus(ctx context.Context, cfg *config.GlobalConfig, hubSrv *hub.Server) (hub.CommandBus, error) {
 	if !strings.EqualFold(cfg.Database.Driver, "postgres") {
 		return hub.NoopCommandBus{}, nil
@@ -4019,9 +4894,10 @@ func newCommandBus(ctx context.Context, cfg *config.GlobalConfig, hubSrv *hub.Se
 		}
 		return mgr.IsConnected(brokerID)
 	}
-	bus, err := startPostgresCommandBus(ctx, cfg.Database.URL, ownsLocally, hubSrv.ReconcileBroker, logging.Subsystem("hub.commandbus"))
+	bus, err := startPostgresCommandBus(ctx, cfg.Database.URL, ownsLocally, hubSrv.EnqueueReconcileBroker, logging.Subsystem("hub.commandbus"), hub.WithCommandBusMaxConns(cfg.Database.CommandBusMaxConns))
 	if err != nil {
-		if hubSrv.ConduitEnabled() && hostedHAGuardsRequired(cfg) {
+		overrideVal, explicit, _ := hubSrv.ConduitOverrideState()
+		if explicit && overrideVal && hostedHAGuardsRequired(cfg) {
 			return nil, fmt.Errorf("postgres command bus startup failed (hosted HA with hub.conduit on): %w", err)
 		}
 		log.Printf("WARNING: failed to start Postgres command bus (%v); falling back to no-op. Cross-replica dispatch signals will not work.", err)
@@ -4031,9 +4907,59 @@ func newCommandBus(ctx context.Context, cfg *config.GlobalConfig, hubSrv *hub.Se
 	return bus, nil
 }
 
+// startPostgresEventPublisher starts the Postgres event publisher (a test seam).
+var startPostgresEventPublisher = func(ctx context.Context, dsn string, metrics dbmetrics.Recorder, logger *slog.Logger, opts ...hub.PostgresEventPublisherOption) (hub.EventPublisher, error) {
+	return hub.NewPostgresEventPublisher(ctx, dsn, metrics, logger, opts...)
+}
+
+// injectPluginDatabaseCreds adds Postgres database wiring keys to hubCreds for
+// hub-managed broker plugins. It is a no-op for SQLite.
+func injectPluginDatabaseCreds(hubCreds map[string]string, db config.DatabaseConfig) {
+	if db.Driver != "" && db.Driver != "sqlite" {
+		hubCreds["database_driver"] = db.Driver
+		hubCreds["database_url"] = db.URL
+		if db.PluginMaxOpenConns > 0 {
+			hubCreds["database_max_open_conns"] = strconv.Itoa(db.PluginMaxOpenConns)
+		}
+	}
+}
+
 // startPostgresCommandBus starts the Postgres command bus (a test seam).
-var startPostgresCommandBus = func(ctx context.Context, dsn string, ownsLocally func(string) bool, reconcile func(context.Context, string), logger *slog.Logger) (hub.CommandBus, error) {
-	return hub.NewPostgresCommandBus(ctx, dsn, ownsLocally, reconcile, logger)
+var startPostgresCommandBus = func(ctx context.Context, dsn string, ownsLocally func(string) bool, reconcile func(context.Context, string), logger *slog.Logger, opts ...hub.PostgresCommandBusOption) (hub.CommandBus, error) {
+	return hub.NewPostgresCommandBus(ctx, dsn, ownsLocally, reconcile, logger, opts...)
+}
+
+// hubNewFn constructs the hub.Server inside initHubServer (a test seam so
+// startup-ordering tests can arm guards on ServerConfig before hub.New runs).
+var hubNewFn = hub.New
+
+// startHubCommandBusAndConduit runs the hub's command-bus, deployment-default,
+// shutdown-mark, and Conduit startup sequence in the required order:
+// newCommandBus → SetCommandBus → configureConduitDeploymentDefault →
+// startConduit. Extracted from runServerStart so tests can drive the exact
+// production sequence with the early-resolution guard armed.
+func startHubCommandBusAndConduit(ctx context.Context, shutdownSeq *serverShutdownSequence, cfg *config.GlobalConfig, hubSrv *hub.Server, hubEndpoint string, frontShutdownHooks hub.ShutdownHooks, wg *sync.WaitGroup, errCh chan<- error) error {
+	// Wire command bus for cross-node dispatch (B2-4).
+	cmdBus, err := newCommandBus(ctx, cfg, hubSrv)
+	if err != nil {
+		return err
+	}
+	hubSrv.SetCommandBus(cmdBus)
+
+	// Decide the hub.conduit deployment default once, after newCommandBus
+	// and before startConduit (ptone/scion#9491).
+	_, cmdBusNoop := cmdBus.(hub.NoopCommandBus)
+	configureConduitDeploymentDefault(cfg, hubSrv, hubEndpoint, !cmdBusNoop)
+
+	// Conduit relay (hub.conduit): after operational settings are
+	// loaded (initHubServer) and before the background services start,
+	// which register the registry singleton only when a relay runs.
+	// Mark the hub shutting down first when the shutdown begins
+	// (/readyz 503, new work refused, streams ended).
+	shutdownSeq.addStep(shutdownPhaseMark, hubSrv.BeginShutdown)
+	hubSrv.SetShutdownHooks(frontShutdownHooks)
+
+	return startConduit(ctx, shutdownSeq, cfg, hubSrv, hubEndpoint, wg, errCh)
 }
 
 // initWebServer creates and configures the Web server. The provided context is
@@ -4085,6 +5011,8 @@ func initWebServer(ctx context.Context, cfg *config.GlobalConfig, hubSrv *hub.Se
 				return nil, err
 			}
 			webProxyAuth = jwtAuth
+		case "header":
+			return nil, fmt.Errorf(`auth.proxy.provider "header" is not supported; use "iap" or "jwt"`)
 		default:
 			return nil, fmt.Errorf("unsupported auth.proxy.provider: %q", cfg.Auth.Proxy.Provider)
 		}
@@ -4135,6 +5063,7 @@ func initWebServer(ctx context.Context, cfg *config.GlobalConfig, hubSrv *hub.Se
 		// jittered per stream by the web server.
 		SSEMaxConnectionAge:  sseMaxConnectionAgeSetting(cfg),
 		SSEHeartbeatInterval: sseHeartbeatIntervalSetting(cfg),
+		SSEMaxStreamsPerUser: sseMaxStreamsPerUserSetting(cfg),
 
 		ProxyDriverPrincipals:    webProxyDrivers,
 		ProxyDriverTokenAudience: cfg.Auth.Proxy.ProxyDriverTokenAudience(),
@@ -4162,6 +5091,7 @@ func initWebServer(ctx context.Context, cfg *config.GlobalConfig, hubSrv *hub.Se
 		wireWebEventStreamMetrics(webSrv, hubSrv)
 		webSrv.SetAccessSettingsProvider(hubSrv)
 		webSrv.SetProfilingSettingsProvider(hubSrv)
+		webSrv.SetBrandingSettingsProvider(hubSrv)
 		webSrv.SetOAuthService(hubSrv.GetOAuthService())
 		webSrv.SetStore(hubSrv.GetStore())
 		webSrv.SetUserTokenService(hubSrv.GetUserTokenService())
@@ -4169,6 +5099,7 @@ func initWebServer(ctx context.Context, cfg *config.GlobalConfig, hubSrv *hub.Se
 		webSrv.SetDemotionSafe(hubSrv.GetDemotionSafe())
 		webSrv.SetAuthzService(hubSrv.GetAuthzService())
 		webSrv.SetTestIdentityWebSessions(hubSrv)
+		webSrv.SetViewAsMemberHub(hubSrv)
 		webSrv.MountHubAPI(hubSrv.Handler(), hubSrv.CleanupBackgroundResources)
 
 		localHubSrv := hubSrv
@@ -4285,7 +5216,7 @@ func logHomeStorageStartup(gs *config.VersionedSettings, logf func(format string
 	if gs == nil || gs.Server == nil {
 		return
 	}
-	if err := gs.Server.EffectiveHomeStorage().Validate(); err != nil {
+	if err := gs.Server.ValidateEffectiveHomeStorage(); err != nil {
 		logf("Warning: %v", err)
 		return
 	}
@@ -4329,6 +5260,17 @@ func sharedDirStorageStartupLogWanted(brokerEnabled, hubEnabled bool) bool {
 // startup window.
 func colocatedBrokerRegisters(cfg *config.GlobalConfig, s store.Store) bool {
 	return enableHub && cfg.RuntimeBroker.Enabled && !simulateRemoteBroker && s != nil
+}
+
+// rawSQLDB returns the underlying *sql.DB exposed by s, or nil if the store
+// does not provide one. Shared by the early hubSrv.ExpectArtifactStore() mark
+// and step 14's artifact-store initialization so both use the exact same
+// condition (ptone/scion#5712).
+func rawSQLDB(s store.Store) *sql.DB {
+	if dbProvider, ok := s.(interface{ DB() *sql.DB }); ok {
+		return dbProvider.DB()
+	}
+	return nil
 }
 
 // refuseErrorRuntimeAtStartup returns a non-nil error when rt — the broker's
@@ -4480,6 +5422,16 @@ func startRuntimeBroker(ctx context.Context, cmd *cobra.Command, cfg *config.Glo
 		}
 	}
 
+	// In co-located mode on any DB-backed Hub, install the global settings
+	// overlay before broker registration so both registration and dispatch
+	// see the Hub's stored runtimes, profiles, harness_configs and
+	// image_registry (see installColocatedSettingsOverlay).
+	// Ordering invariant: the broker's default runtime (rt, from
+	// resolveBrokerDefaultRuntime) is resolved above, before the overlay
+	// exists, so it comes from the settings file and startup never sees an
+	// overlay-only active_profile error.
+	overlayInstalled := installColocatedSettingsOverlay(cfg, hubSrv)
+
 	// Co-located registration and credential generation
 	var inMemoryCreds *brokercredentials.BrokerCredentials
 	var colocatedBrokerRegistered bool
@@ -4490,7 +5442,8 @@ func startRuntimeBroker(ctx context.Context, cmd *cobra.Command, cfg *config.Glo
 		}
 		warnColocatedBrokerEndpointTransport(rhEndpoint)
 
-		effectiveID, regErr := registerGlobalProjectAndBrokerPresence(ctx, s, hubSrv.BrokerPresent, brokerID, brokerName, rhEndpoint, rt, serverAutoProvide, brokerSettings, loadBrokerRegistrationWorkspaceStorage(), loadBrokerProfileTypeSettings())
+		regSettings, regProfileVS := loadColocatedBrokerRegistrationSettings(brokerSettings)
+		effectiveID, regErr := registerGlobalProjectAndBrokerPresence(ctx, s, hubSrv.BrokerPresent, brokerID, brokerName, rhEndpoint, rt, serverAutoProvide, regSettings, loadBrokerRegistrationWorkspaceStorage(), regProfileVS)
 		if regErr != nil {
 			// ERROR, not a warning: the co-located broker is how this process
 			// runs agents. Losing it silently left the Hub reporting healthy
@@ -4529,9 +5482,13 @@ func startRuntimeBroker(ctx context.Context, cmd *cobra.Command, cfg *config.Glo
 			hubSrv.SetLocalImageChecker(rt)
 		}
 
-		// Generate or retrieve credentials for co-located mode (idempotent).
-		// Uses GenerateAndStoreSecret which returns the existing secret if one
-		// is already stored, so multiple Cloud Run instances share the same key.
+		// Generate or retrieve credentials for legacy single-broker co-located
+		// mode (idempotent — ptone/scion#7625, ptone/scion#7626).
+		// Intentionally retains GenerateAndStoreSecret rather than
+		// ReplaceBrokerSecret: legacy co-located deployments (including Cloud Run
+		// statelessEmbeddedBroker and multi-replica HA Hubs sharing one database)
+		// run multiple server instances under one shared brokerID and must sign
+		// with the same stored HMAC key until Phase 6 retires legacy hosting.
 		if authSvc := hubSrv.GetBrokerAuthService(); authSvc != nil {
 			secretKeyB64, secretErr := authSvc.GenerateAndStoreSecret(ctx, brokerID)
 			if secretErr != nil {
@@ -4627,6 +5584,15 @@ func startRuntimeBroker(ctx context.Context, cmd *cobra.Command, cfg *config.Glo
 		return err
 	}
 
+	brokerInitFirewall, err := cfg.RuntimeBroker.InitFirewall.Normalize()
+	if err != nil {
+		return fmt.Errorf("invalid server.broker.init_firewall: %w", err)
+	}
+	conduitDeliverRuntimes, err := config.ResolveConduitDeliverRuntimes(cfg.RuntimeBroker.ConduitDeliverRuntimes)
+	if err != nil {
+		return fmt.Errorf("invalid server.broker.conduit_deliver_runtimes: %w", err)
+	}
+
 	// Create Runtime Broker server configuration
 	rhCfg := runtimebroker.ServerConfig{
 		Port:                          cfg.RuntimeBroker.Port,
@@ -4642,6 +5608,8 @@ func startRuntimeBroker(ctx context.Context, cmd *cobra.Command, cfg *config.Glo
 		CORSAllowedHeaders:            cfg.RuntimeBroker.CORSAllowedHeaders,
 		CORSMaxAge:                    cfg.RuntimeBroker.CORSMaxAge,
 		AllowContainerScriptHarnesses: cfg.RuntimeBroker.AllowContainerScriptHarnesses,
+		InitFirewall:                  brokerInitFirewall,
+		ConduitDeliverRuntimes:        conduitDeliverRuntimes,
 		StateDir:                      rhStateDir,
 		NFSConfig:                     brokerNFS,
 		StorageOverridesCheck:         brokerStorageOverridesCheck,
@@ -4658,6 +5626,7 @@ func startRuntimeBroker(ctx context.Context, cmd *cobra.Command, cfg *config.Glo
 		WorkstationMode:      !hostedMode,
 		TemplateCacheDir:     templateCacheDir,
 		TemplateCacheMaxSize: templateCacheMax,
+		AppCacheMaxSize:      cfg.RuntimeBroker.AppCacheMaxBytes,
 
 		ControlChannelEnabled: hubEndpointForRH != "" && !statelessCloudRunBroker,
 		HeartbeatEnabled:      hubEndpointForRH != "" && !statelessCloudRunBroker,
@@ -4676,17 +5645,10 @@ func startRuntimeBroker(ctx context.Context, cmd *cobra.Command, cfg *config.Glo
 		rhCfg.ColocatedHubID = hubSrv.HubID()
 	}
 
-	// In co-located mode on any DB-backed Hub, install the global settings
-	// overlay so the broker sees the Hub's stored runtimes, profiles,
-	// harness_configs and image_registry (see installColocatedSettingsOverlay).
-	// Ordering invariant: the broker's default runtime (rt, from
-	// resolveBrokerDefaultRuntime) is resolved above, before the overlay
-	// exists, so it comes from the settings file and startup never sees an
-	// overlay-only active_profile error.
-	if installColocatedSettingsOverlay(cfg, hubSrv) {
-		// Built-in profile retention (ptone/scion#5113): enabled only for the
-		// legacy co-located broker, whose ID is known here (registered above).
-		// A failed registration leaves it disabled: the overlay is unchanged.
+	// Built-in profile retention (ptone/scion#5113): enabled only for the
+	// legacy co-located broker, whose ID is known here (registered above).
+	// A failed registration leaves it disabled: the overlay is unchanged.
+	if overlayInstalled {
 		enableColocatedProfileReferences(ctx, hubSrv)
 	}
 	// Kubernetes placement defaults: sibling runtime entries must agree.
@@ -4706,6 +5668,19 @@ func startRuntimeBroker(ctx context.Context, cmd *cobra.Command, cfg *config.Glo
 	// Wire runtime reload so reloadSettings can swap the broker's container
 	// engine without a full server restart (fixes onboarding wizard flow).
 	if hubSrv != nil && colocatedBrokerRegistered {
+		hubSrv.AddSharedDirInUseChecker(func(checkCtx context.Context, projectID, name, sourcePath string) ([]hub.SharedDirAffectedAgent, error) {
+			bound, err := rhSrv.CheckSharedDirInUse(checkCtx, projectID, name, sourcePath)
+			out := make([]hub.SharedDirAffectedAgent, len(bound))
+			for i, a := range bound {
+				out[i] = hub.SharedDirAffectedAgent{
+					ID:          a.ID,
+					Name:        a.Name,
+					ContainerID: a.ContainerID,
+					Runtime:     a.Runtime,
+				}
+			}
+			return out, err
+		})
 		hubSrv.SetRuntimeReloadFunc(func() bool {
 			newRT, rec := runtime.GetRuntimeWithRecord(serverRuntimeProjectPath, "")
 			if newRT.Name() == rhSrv.RuntimeName() {
@@ -4824,10 +5799,10 @@ func isObserverBroker(pluginMgr *scionplugin.Manager, name string) bool {
 }
 
 // initPluginManager creates and loads a plugin manager from versioned settings.
-// The secretBackend parameter (may be nil) enables one-shot migration of inline
+// The secretBackend parameter (may be nil) enables one-shot migration of plugin
 // secrets to the backend before ResolvePluginConfig strips them.
 // The dataStore parameter (may be nil) is used to acquire an advisory lock
-// around the inline secrets migration to prevent races across replicas.
+// around the plugin secrets migration to prevent races across replicas.
 func initPluginManager(ctx context.Context, secretBackend secret.SecretBackend, dataStore store.Store) *scionplugin.Manager {
 	logger := logging.Subsystem("plugin")
 	mgr := scionplugin.NewManager(logger)
@@ -4854,11 +5829,11 @@ func initPluginManager(ctx context.Context, secretBackend secret.SecretBackend, 
 		Broker: make(map[string]scionplugin.PluginEntry),
 	}
 	// Migrate plugin secrets under advisory lock to prevent concurrent replicas
-	// from racing the one-shot migration (audit finding C6). The lock key stays
-	// LockInlineSecretsMigration: it is a persisted name, and renaming it would
-	// stop replicas on different versions from excluding each other.
+	// from racing the one-shot migration (audit finding C6). The numeric value of
+	// LockPluginSecretsMigration (0x5C100011) is a persisted advisory-lock key and
+	// must not change, or replicas on different versions will not exclude each other.
 	if secretBackend != nil {
-		runWithAdvisoryLock(ctx, dataStore, store.LockInlineSecretsMigration, "plugin secrets migration", func() {
+		runWithAdvisoryLock(ctx, dataStore, store.LockPluginSecretsMigration, "plugin secrets migration", func() {
 			for name, entry := range vs.Server.Plugins.Broker {
 				secretmigration.MigratePluginSecrets(ctx, secretBackend, name, entry.Config, entry.ConfigFile)
 			}
@@ -4893,6 +5868,7 @@ func initPluginManager(ctx context.Context, secretBackend secret.SecretBackend, 
 			TLSSkipVerify: entry.TLSSkipVerify,
 			AuthType:      entry.AuthType,
 			AuthAudience:  entry.AuthAudience,
+			Surface:       entry.Surface,
 		}
 	}
 
@@ -5116,6 +6092,7 @@ func resolveMaintenanceConfig(cfg *config.GlobalConfig) hub.MaintenanceConfig {
 			}
 			if m.UpdatePolicy != "" {
 				mc.UpdatePolicy = m.UpdatePolicy
+				mc.UpdatePolicyExplicit = true
 			}
 			if m.CheckIntervalHours > 0 {
 				mc.CheckIntervalHours = m.CheckIntervalHours
@@ -5208,10 +6185,13 @@ func detectUpdateInstaller(ctx context.Context, mc hub.MaintenanceConfig) mainte
 }
 
 // requireImageRegistryForBroker checks that an image registry is available from
-// at least one source before starting the runtime broker. The broker needs a
-// registry to pull agent container images; without one, image pulls fail with
-// opaque 404 errors at dispatch time. This check fails fast at startup with an
-// actionable error instead.
+// at least one source before starting the runtime broker, when the broker's
+// runtime relies on registry rewriting (AgentManager.Start -> RewriteImageRegistry).
+// Without one, image pulls fail with opaque 404 errors at dispatch time; this
+// check fails fast at startup with an actionable error instead. Runtimes that
+// do not rely on registry rewriting (substrate, which requires digest-pinned
+// images, and cloudrun-sandbox, which runs the launcher's omni-image) skip the
+// requirement.
 //
 // Sources checked: the node env (SCION_IMAGE_REGISTRY) and image_registry in
 // the settings file. SCION_MAINTENANCE_IMAGE_REGISTRY applies to maintenance
@@ -5347,4 +6327,79 @@ func warnColocatedBrokerEndpointTransport(endpoint string) {
 			"and delivers to this broker only over its control channel. Leave server.broker.host unset (or 0.0.0.0) to keep the HTTP fallback",
 			"endpoint", endpoint, "reason", err)
 	}
+}
+
+// pluginBrokerUUIDNamespace is the fixed UUIDv5 namespace shared with the α
+// migration and pkg/hub/handlers_integrations.go for deterministic plugin
+// broker IDs.
+var pluginBrokerUUIDNamespace = uuid.MustParse("5c104390-a1d0-5e9a-9b1e-5c104390a1d0")
+
+const pluginBrokerLabelKey = "scion.io/plugin"
+
+// provisionInProcessPluginBrokerSecret confirms or creates the Runtime Broker
+// row for a Hub-managed subprocess message-broker plugin (DeploymentModePlugin)
+// and retrieves or generates its shared HMAC secret via GenerateAndStoreSecret
+// (ptone/scion#7625).
+//
+// Why GenerateAndStoreSecret is intentionally retained here (matching the
+// other two audited GenerateAndStoreSecret callers — legacy co-located
+// startRuntimeBroker and mid-session/self-managed getPluginHubCredsChecked):
+//   - The caller gate (!IsSelfManaged && GetDeploymentMode != DeploymentModeHA)
+//     selects DeploymentModePlugin (the default subprocess mode), which runs on
+//     multi-replica Postgres Hubs as well as single-node SQLite Hubs. Each Hub
+//     replica spawns its own plugin subprocess sharing the same deterministic
+//     UUIDv5 brokerID, so calling ReplaceBrokerSecret on replica startup would
+//     revoke the HMAC key actively held by peer replicas' plugin children.
+//   - Pre-registered non-plugin row adoption at the deterministic UUIDv5 is
+//     prevented by verifying existing.Labels["scion.io/plugin"] == pluginName
+//     before RegisterInProcessPluginBroker or GenerateAndStoreSecret runs
+//     (remote POST /api/v1/brokers strips scion.io/plugin), and row creation
+//     clears any orphaned credentials via CreateRuntimeBrokerClearingCredentials.
+func provisionInProcessPluginBrokerSecret(ctx context.Context, s store.Store, hubSrv *hub.Server, pluginName string) (string, string, error) {
+	authSvc := hubSrv.GetBrokerAuthService()
+	if authSvc == nil {
+		return "", "", errors.New("broker authentication service is not available")
+	}
+	brokerID := uuid.NewSHA1(pluginBrokerUUIDNamespace, []byte("plugin-broker-"+pluginName)).String()
+	existing, err := s.GetRuntimeBroker(ctx, brokerID)
+	switch {
+	case err == nil:
+		if existing.Labels[pluginBrokerLabelKey] != pluginName {
+			return "", "", fmt.Errorf("runtime broker %s does not carry %s=%q", brokerID, pluginBrokerLabelKey, pluginName)
+		}
+	case errors.Is(err, store.ErrNotFound):
+		now := time.Now()
+		pluginBroker := &store.RuntimeBroker{
+			ID:              brokerID,
+			Name:            "plugin-" + pluginName,
+			Slug:            api.Slugify("plugin-" + pluginName),
+			Version:         "0.1.0",
+			Status:          store.BrokerStatusOnline,
+			ConnectionState: "embedded",
+			Labels:          map[string]string{pluginBrokerLabelKey: pluginName},
+			Created:         now,
+			Updated:         now,
+		}
+		if createErr := s.CreateRuntimeBrokerClearingCredentials(ctx, pluginBroker); createErr != nil {
+			if !errors.Is(createErr, store.ErrAlreadyExists) {
+				return "", "", fmt.Errorf("register broker entity: %w", createErr)
+			}
+			reread, rerr := s.GetRuntimeBroker(ctx, brokerID)
+			if rerr != nil || reread.Labels[pluginBrokerLabelKey] != pluginName {
+				return "", "", fmt.Errorf("runtime broker %s does not carry %s=%q", brokerID, pluginBrokerLabelKey, pluginName)
+			}
+		}
+	default:
+		return "", "", fmt.Errorf("look up broker entity: %w", err)
+	}
+
+	secretKey, err := authSvc.GenerateAndStoreSecret(ctx, brokerID)
+	if err != nil {
+		return "", "", err
+	}
+	// The hub provisions this record in-process: the test admin tier admits it
+	// by this id, never by a stored attribute, only after the plugin-labelled
+	// row and secret are confirmed.
+	hubSrv.RegisterInProcessPluginBroker(brokerID)
+	return brokerID, secretKey, nil
 }

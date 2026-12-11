@@ -92,18 +92,20 @@ func TestHubScopeImageRegistry_Layers(t *testing.T) {
 	assert.Equal(t, config.ResolvedImageRegistry{Value: "node.example", Source: config.ImageRegistrySourceNodeEnv}, srv.hubScopeImageRegistry())
 }
 
-// SCION_SERVER_IMAGEREGISTRY is part of the bootstrap merge, so it is the
+// SCION_SEED_IMAGEREGISTRY is part of the seed bootstrap merge, so it is the
 // file tier: it applies with no managed row, and a managed row beats it.
+// SCION_SERVER_IMAGEREGISTRY is ignored.
 func TestHubScopeImageRegistry_ServerEnvIsFileTier(t *testing.T) {
 	tempSettingsHome(t)
-	t.Setenv("SCION_SERVER_IMAGEREGISTRY", "server-env.example")
+	t.Setenv("SCION_SERVER_IMAGEREGISTRY", "ignored-server-env.example")
+	t.Setenv("SCION_SEED_IMAGEREGISTRY", "seed-env.example")
 	fake := newFakeHubSettingStore()
-	ops := NewOperationalSettings(fake, config.LoadBootstrapKoanf(), emptyKoanf())
+	ops := NewOperationalSettings(fake, config.LoadServerSeedBootstrapKoanf("", nil), emptyKoanf())
 	srv := &Server{dbDriver: "postgres", maintenance: NewMaintenanceState(false, "")}
 	srv.SetOperationalSettings(ops)
 
-	assert.Equal(t, config.ResolvedImageRegistry{Value: "server-env.example", Source: config.ImageRegistrySourceFile}, srv.hubScopeImageRegistry())
-	assert.Equal(t, "server-env.example", getServerConfigDB(t, srv, ops).ImageRegistry, "GET shows the file tier")
+	assert.Equal(t, config.ResolvedImageRegistry{Value: "seed-env.example", Source: config.ImageRegistrySourceFile}, srv.hubScopeImageRegistry())
+	assert.Equal(t, "seed-env.example", getServerConfigDB(t, srv, ops).ImageRegistry, "GET shows the file tier")
 
 	_, err := ops.Update(context.Background(), "endpoints", json.RawMessage(`{"image_registry":"db.example"}`), "admin", -1, "managed")
 	require.NoError(t, err)
@@ -699,4 +701,36 @@ func TestDispatchImageRegistry_ColocatedEmptyProfileNotRewritten(t *testing.T) {
 	r, ok := srv.dispatchImageRegistryResolved("colocated", "k8s")
 	assert.True(t, ok, "a saved profile is still rewritten by the hub")
 	assert.Equal(t, "file.example", r.Value)
+}
+
+// TestPutSystemRegistry_UpdatesLiveOverlayWithoutRestart verifies that a
+// co-located workstation broker started without an image_registry immediately
+// receives the registry saved via PUT /api/v1/system/registry through the
+// global settings overlay, without requiring a server restart.
+func TestPutSystemRegistry_UpdatesLiveOverlayWithoutRestart(t *testing.T) {
+	tempSettingsHome(t)
+	prev := config.GetGlobalSettingsOverlay()
+	t.Cleanup(func() { config.SetGlobalSettingsOverlay(prev) })
+	overlay := config.NewSettingsOverlay()
+	config.SetGlobalSettingsOverlay(overlay)
+
+	srv, _, ops := newTestDBServer(t)
+	ops.server = srv
+	srv.SetEmbeddedBrokerID("colocated-broker-1")
+	feedImageRegistryOverlay(ops)
+
+	// Before saving, the co-located overlay sees no image_registry.
+	vsBefore, _, err := config.LoadGlobalSettingsWithOverlay()
+	require.NoError(t, err)
+	assert.Equal(t, config.ResolvedImageRegistry{Source: config.ImageRegistrySourceDefault},
+		config.ResolveImageRegistryLayers(vsBefore.ImageRegistryLayers("", "")))
+
+	// Saving via PUT /api/v1/system/registry updates the live overlay immediately.
+	rr := putSystemRegistry(t, srv, "ghcr.io/homebrew-scion")
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+	vsAfter, _, err := config.LoadGlobalSettingsWithOverlay()
+	require.NoError(t, err)
+	assert.Equal(t, config.ResolvedImageRegistry{Value: "ghcr.io/homebrew-scion", Source: config.ImageRegistrySourceHubDB},
+		config.ResolveImageRegistryLayers(vsAfter.ImageRegistryLayers("", "")))
 }

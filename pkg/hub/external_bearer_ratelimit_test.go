@@ -26,10 +26,10 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// The external-bearer rate limiter's stale entries must be cleaned up, or
-// after maxEntries distinct client IPs it
-// permanently refuses every new one. Its cleanup goroutine is started
-// in server.go's Start (StartBackgroundServices), alongside geExchangeRateLimiter's.
+// The external-bearer rate limiter's stale entries are cleaned up by the
+// background goroutine started in server.go's Start (StartBackgroundServices),
+// alongside geExchangeRateLimiter's; when full it evicts only refilled/stale
+// entries and routes remaining new callers through a bounded overflow bucket.
 // ---------------------------------------------------------------------------
 
 func newTestBearerRequest(remoteAddr string) *http.Request {
@@ -39,9 +39,8 @@ func newTestBearerRequest(remoteAddr string) *http.Request {
 }
 
 // TestExternalBearerRateLimiter_CleanupAdmitsNewIPAfterMaxAge proves that
-// a full limiter, advanced past maxAge, admits a new IP —
-// this is exactly what StartCleanup's background goroutine does on every
-// tick.
+// a full limiter admits a new IP without growing past maxEntries, and that
+// Cleanup evicts aged-out entries once past maxAge.
 func TestExternalBearerRateLimiter_CleanupAdmitsNewIPAfterMaxAge(t *testing.T) {
 	limiter := newExternalBearerRateLimiter(nil)
 	limiter.buckets.maxEntries = 2 // small, so filling it is cheap
@@ -55,18 +54,23 @@ func TestExternalBearerRateLimiter_CleanupAdmitsNewIPAfterMaxAge(t *testing.T) {
 		t.Fatal("second IP should be allowed")
 	}
 	// The limiter is now full (maxEntries=2): a third, never-seen IP is
-	// refused outright, reproducing the full-limiter scenario at a testable
-	// scale.
-	if allowed, _ := limiter.Allow(newTestBearerRequest("198.51.100.3:1")); allowed {
-		t.Fatal("third IP should be refused: the limiter is at capacity")
+	// admitted via the shared overflow bucket without growing past maxEntries.
+	if allowed, _ := limiter.Allow(newTestBearerRequest("198.51.100.3:1")); !allowed {
+		t.Fatal("third IP should be admitted via overflow when limiter is at capacity")
+	}
+	if got := limiter.buckets.Len(); got != 2 {
+		t.Fatalf("bucket count = %d, want 2 (bounded at maxEntries)", got)
 	}
 
 	// Advance past maxAge and run Cleanup directly — this is exactly what
 	// the background goroutine started by StartCleanup does periodically.
 	limiter.buckets.Cleanup(now.Add(limiter.buckets.maxAge + time.Second))
 
-	if allowed, _ := limiter.Allow(newTestBearerRequest("198.51.100.3:1")); !allowed {
-		t.Error("the third IP should now be admitted: Cleanup must evict the stale entries and free capacity")
+	if got := limiter.buckets.Len(); got != 0 {
+		t.Errorf("bucket count after Cleanup = %d, want 0", got)
+	}
+	if allowed, _ := limiter.Allow(newTestBearerRequest("198.51.100.4:1")); !allowed {
+		t.Error("a new IP should be admitted after Cleanup")
 	}
 }
 
@@ -74,7 +78,7 @@ func TestExternalBearerRateLimiter_CleanupAdmitsNewIPAfterMaxAge(t *testing.T) {
 // StartBackgroundServices
 // (called from Server.Start) actually invokes externalBearerRateLimiter.StartCleanup,
 // not just that the field is non-nil. It shrinks the limiter's cleanup
-// interval and capacity so the background goroutine's first tick is
+// interval and maxAge so the background goroutine's eviction is
 // observable within the test's lifetime, instead of waiting on the
 // production 5-minute interval.
 func TestServer_ExternalBearerRateLimiter_CleanupRunsInBackground(t *testing.T) {
@@ -99,8 +103,8 @@ func TestServer_ExternalBearerRateLimiter_CleanupRunsInBackground(t *testing.T) 
 	if allowed, _ := srv.externalBearerRateLimiter.Allow(newTestBearerRequest("198.51.100.9:1")); !allowed {
 		t.Fatal("first IP should be allowed")
 	}
-	if allowed, _ := srv.externalBearerRateLimiter.Allow(newTestBearerRequest("198.51.100.10:1")); allowed {
-		t.Fatal("second IP should be refused: the limiter is at capacity (maxEntries=1)")
+	if got := srv.externalBearerRateLimiter.buckets.Len(); got != 1 {
+		t.Fatalf("bucket count = %d, want 1", got)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -109,12 +113,12 @@ func TestServer_ExternalBearerRateLimiter_CleanupRunsInBackground(t *testing.T) 
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if allowed, _ := srv.externalBearerRateLimiter.Allow(newTestBearerRequest("198.51.100.10:1")); allowed {
+		if srv.externalBearerRateLimiter.buckets.Len() == 0 {
 			return // success: the background cleanup ran and evicted the aged-out entry
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatal("the second IP was still refused after 2s of waiting for background cleanup; " +
+	t.Fatal("stale bucket was not evicted after 2s of waiting for background cleanup; " +
 		"StartBackgroundServices does not appear to run externalBearerRateLimiter.StartCleanup")
 }
 
@@ -162,7 +166,7 @@ func TestExternalBearerRateLimiter_DefaultBurstExhaustion(t *testing.T) {
 
 // ---------------------------------------------------------------------------
 // The limiter's X-Forwarded-For spoof resistance depends on its own wiring:
-// it reuses geExchangeClientIP, and server.go passes the same
+// it reuses trustedClientIP, and server.go passes the same
 // cfg.TrustedProxies the middleware itself uses. If the constructor were
 // changed to trust every proxy
 // (parseTrustedProxies([]string{"0.0.0.0/0", "::/0"})), any untrusted peer
@@ -205,5 +209,46 @@ func TestExternalBearerRateLimiter_HonoursXForwardedForOnlyFromTrustedProxy(t *t
 				t.Fatalf("client %s: request %d (of %d burst) via the trusted proxy should be allowed", client, i+1, externalBearerBurst)
 			}
 		}
+	}
+}
+
+func TestExternalBearerRateLimiter_MultiLineXFFAndIgnoresXRealIP(t *testing.T) {
+	limiter := newExternalBearerRateLimiter([]string{"10.0.0.0/8"})
+
+	// Multiple X-Forwarded-For header lines are joined in order and read right
+	// to left: varying the earlier line must not grant a fresh bucket for the
+	// same rightmost untrusted hop.
+	for i := 0; i < externalBearerBurst; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+		req.RemoteAddr = "10.0.0.1:1"
+		req.Header.Add("X-Forwarded-For", fmt.Sprintf("198.51.100.%d", i))
+		req.Header.Add("X-Forwarded-For", "203.0.113.40, 10.0.0.2")
+		if allowed, _ := limiter.Allow(req); !allowed {
+			t.Fatalf("request %d (of %d burst) should be allowed", i+1, externalBearerBurst)
+		}
+	}
+	over := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	over.RemoteAddr = "10.0.0.1:1"
+	over.Header.Add("X-Forwarded-For", "198.51.100.250")
+	over.Header.Add("X-Forwarded-For", "203.0.113.40")
+	if allowed, _ := limiter.Allow(over); allowed {
+		t.Error("request beyond burst for the rightmost untrusted hop must be refused")
+	}
+
+	// X-Real-IP alone is ignored even from a trusted peer: requests share the
+	// peer bucket.
+	for i := 0; i < externalBearerBurst; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+		req.RemoteAddr = "10.0.0.9:1"
+		req.Header.Set("X-Real-IP", fmt.Sprintf("198.51.100.%d", i))
+		if allowed, _ := limiter.Allow(req); !allowed {
+			t.Fatalf("X-Real-IP request %d (of %d burst) should be allowed", i+1, externalBearerBurst)
+		}
+	}
+	overRealIP := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
+	overRealIP.RemoteAddr = "10.0.0.9:1"
+	overRealIP.Header.Set("X-Real-IP", "198.51.100.250")
+	if allowed, _ := limiter.Allow(overRealIP); allowed {
+		t.Error("request beyond burst with only X-Real-IP must share the peer bucket and be refused")
 	}
 }

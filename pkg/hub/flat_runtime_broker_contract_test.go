@@ -349,6 +349,7 @@ func TestFlatCreate_ExperimentOffExistingPinnedAgentLifecycleWorks(t *testing.T)
 	require.NoError(t, err)
 	got.Phase = string(state.PhaseStopped)
 	require.NoError(t, f.s.UpdateAgent(context.Background(), got))
+	require.NoError(t, f.s.UpdateAgentStatus(context.Background(), got.ID, store.AgentStatusUpdate{Phase: string(state.PhaseStopped)}))
 	f.client.startCalled = false
 	rec = f.create(t, map[string]interface{}{"name": "resume-me", "task": "t", "resume": true, "expectedRuntimeTargetId": f.flat.RuntimeTarget.ID})
 	require.Truef(t, rec.Code == http.StatusOK || rec.Code == http.StatusCreated, "matching target accepted with the experiment off: %d %s", rec.Code, rec.Body.String())
@@ -874,7 +875,6 @@ func TestFlatStart_RefusalIsTerminalForIntent(t *testing.T) {
 		owner := &Server{store: f.s, instanceID: "hub-owner-" + t.Name(), agentLifecycleLog: slog.Default(), events: events}
 		owner.SetDispatcher(ownerDisp)
 		owner.execDispatch = owner.executeDispatch
-		owner.deliverMsg = owner.deliverMessage
 
 		requester := NewHTTPAgentDispatcherWithClient(f.s, &deferredTestClient{localBroker: "some-other-broker"}, false, slog.Default())
 		requester.SetCrossNodeDeps(events, ownerSignalBus{owner: owner})
@@ -933,7 +933,7 @@ func TestFlatReincarnate_StalePinRefusedBeforeStop(t *testing.T) {
 func TestFlatReincarnate_ReprovisionSendsExpectedTarget(t *testing.T) {
 	f := newFlatHubFixture(t, flatHubOpts{experimentOn: true, linkFlat: true})
 	a := f.pinnedAgent(t, "reprovision", string(state.PhaseStopped))
-	require.NoError(t, f.srv.GetDispatcher().DispatchAgentReprovision(context.Background(), a))
+	require.NoError(t, f.srv.GetDispatcher().DispatchAgentReprovision(context.Background(), a, ReprovisionOptions{}))
 	require.True(t, f.client.createCalled)
 	assert.Equal(t, f.flat.RuntimeTarget.ID, jsonField(t, f.client.lastCreateReq, "expectedRuntimeTargetId"))
 }
@@ -1093,7 +1093,7 @@ func fireScheduledCreate(t *testing.T, srv *Server, s store.Store, projectID, ag
 	require.NoError(t, err)
 	// The event carries the recorded authorization revision a session
 	// create by the dev user writes (a fire refuses an event without one).
-	return srv.dispatchAgentEventHandler()(ctx, withSessionRevision(store.ScheduledEvent{
+	return fireScheduledActionForTest(ctx, srv, "dispatch_agent", withSessionRevision(store.ScheduledEvent{
 		ID: tid("sched-" + agentName + "-" + t.Name()), ProjectID: projectID, EventType: "dispatch_agent",
 		Payload: string(payload), CreatedBy: DevUserID,
 	}, DevUserID))
@@ -1228,7 +1228,6 @@ func TestAdminPatch_RenameCollidingWithFlatRowRejected(t *testing.T) {
 
 func TestHeartbeat_DropsProfilesForFlatRow(t *testing.T) {
 	f := newFlatHubFixture(t, flatHubOpts{experimentOn: true, linkFlat: true})
-	grantDevUserRuntimeBrokerAccess(t, f.s)
 	logs := captureFlatSlog(t)
 	rec := doRequest(t, f.srv, http.MethodPost, "/api/v1/runtime-brokers/"+f.flat.ID+"/heartbeat", map[string]interface{}{
 		"status":         "online",

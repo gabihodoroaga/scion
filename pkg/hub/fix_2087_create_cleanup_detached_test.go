@@ -134,15 +134,10 @@ func TestCreateAgent_CanceledRequest_FailureCleanupStillRuns(t *testing.T) {
 		gatherEnv bool
 		createErr error
 		envReqs   *RemoteEnvRequirementsResponse
-		// wantRevoked: only the missing-env path revokes in the cleanup. On
-		// a dispatch error the real dispatcher has already revoked (this mock
-		// does not), so the cleanup must leave the credential alone rather
-		// than revoke a second time.
-		wantRevoked bool
 	}{
 		{name: "dispatch failure", createErr: fmt.Errorf("simulated broker dispatch failure")},
 		{name: "gather-env dispatch failure", gatherEnv: true, createErr: fmt.Errorf("simulated broker dispatch failure")},
-		{name: "missing env vars", envReqs: &RemoteEnvRequirementsResponse{Needs: []string{"SOME_REQUIRED_KEY"}}, wantRevoked: true},
+		{name: "missing env vars", envReqs: &RemoteEnvRequirementsResponse{Needs: []string{"SOME_REQUIRED_KEY"}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -179,14 +174,14 @@ func TestCreateAgent_CanceledRequest_FailureCleanupStillRuns(t *testing.T) {
 
 			assertNoReservations(t, s, agentID)
 
+			// Every hard-delete rollback revokes any remaining active
+			// credential in the row-delete transaction (agentHardDeleteWork),
+			// even when the dispatcher left one unrevoked and the request
+			// context was already canceled.
 			cred := getTestAgentCredential(t, s, disp.credJTI)
-			if tc.wantRevoked {
-				require.NotNil(t, cred.RevokedAt, "the missing-env cleanup must revoke the credential despite the canceled request")
-				require.NotNil(t, cred.RevokeReason)
-				assert.Equal(t, agentCredentialRevokeReasonCreateFailed, *cred.RevokeReason)
-			} else {
-				assert.Nil(t, cred.RevokedAt, "the cleanup must not revoke on a dispatch error: the dispatcher already did")
-			}
+			require.NotNil(t, cred.RevokedAt, "cleanup must revoke the credential despite the canceled request")
+			require.NotNil(t, cred.RevokeReason)
+			assert.Equal(t, agentCredentialRevokeReasonCreateFailed, *cred.RevokeReason)
 		})
 	}
 }
@@ -246,7 +241,8 @@ func TestCreateAgent_CanceledRequest_ManagedFailureCleanupStillRuns(t *testing.T
 
 	require.NotEmpty(t, backend.agentID, "backend must have observed the create-time agent row")
 	require.False(t, backend.ctxNotCanceled, "the backend must see the request ctx canceled")
-	assertReservationsHeldBeforeCleanup(t, backend.heldBeforeCleanup)
+	assert.False(t, backend.heldBeforeCleanup.broker, "hub-direct managed agents bypass Runtime Brokers and hold no per-broker reservation")
+	require.True(t, backend.heldBeforeCleanup.project, "precondition: the per-project reservation must be held before cleanup")
 
 	_, err := s.GetAgent(context.Background(), backend.agentID)
 	assert.ErrorIs(t, err, store.ErrNotFound, "cleanup must delete the agent row despite the canceled request")
@@ -336,6 +332,16 @@ func TestHandleExistingAgent_EnvGatherRecreate_CanceledAfterRowDelete_ReleasesQu
 	}
 	srv, s, project := setupCreateAgentServer(t, disp)
 	setAgentQuotaLimits(t, s)
+	// Seed a live pre-launch_commit_quota_v1 replica so the GatherEnv 202
+	// create holds create-time reservations for this recreate-cleanup test
+	// (ptone/scion#2028).
+	require.NoError(t, s.UpsertHubInstance(context.Background(), store.HubInstance{
+		ID:      "pre-pr1-replica",
+		Label:   "hub-pre-pr1",
+		Version: "v-old",
+		Status:  HealthStatusHealthy,
+		Stats:   []byte(`{"features":[]}`),
+	}))
 
 	body := CreateAgentRequest{
 		Name:      "env-gather-recreate",

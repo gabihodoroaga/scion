@@ -122,6 +122,8 @@ func (f canDelegateParityFixture) grants() map[GrantType]GrantDescriptor {
 			Type:      GrantTypeAgentDelegation,
 			AgentRole: string(AgentRoleNone),
 			ProjectID: f.projectID,
+			ScopeType: store.RoleScopeProject,
+			ScopeID:   f.projectID,
 		},
 		GrantTypeCustomRole: {
 			Type:                  GrantTypeCustomRole,
@@ -132,6 +134,8 @@ func (f canDelegateParityFixture) grants() map[GrantType]GrantDescriptor {
 		GrantTypeProjectMembership: {
 			Type:      GrantTypeProjectMembership,
 			ProjectID: f.projectID,
+			ScopeType: store.RoleScopeProject,
+			ScopeID:   f.projectID,
 		},
 	}
 }
@@ -267,7 +271,7 @@ func TestCanDelegate_ParityForOtherIdentityTypes(t *testing.T) {
 	t.Run("Completeness", func(t *testing.T) {
 		var want []string
 		for name := range identityInventoryExpectation {
-			if name != "hubDeliveryIdentity" {
+			if name != "HubDeliveryIdentity" {
 				want = append(want, name)
 			}
 		}
@@ -379,16 +383,12 @@ func TestCanDelegate_HubDeliveryActorDenied(t *testing.T) {
 	}))
 
 	agentID := tid("candelegate-hd-agent")
-	actor := &hubDeliveryIdentity{
-		agentID:      agentID,
-		projectID:    f.projectID,
-		ancestry:     []string{f.userID},
-		originUserID: f.userID,
-		boundAgentID: agentID,
-		evidence: &storedAgentIdentity{agent: &store.Agent{
-			ID: agentID, ProjectID: f.projectID, Ancestry: []string{f.userID},
-		}},
-	}
+	actor := newTestHubDeliveryIdentity(t, &store.Agent{
+		ID:        agentID,
+		ProjectID: f.projectID,
+		Ancestry:  []string{f.userID},
+		OwnerID:   f.userID,
+	})
 
 	type deniedCase struct {
 		name  string

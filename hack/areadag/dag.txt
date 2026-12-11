@@ -9,20 +9,74 @@
 #              pkg/hub.
 # testsupport  non-test code imported only by _test.go files, anywhere in the
 #              module.
+# testonly     standalone test-only package (no non-test imports or
+#              declarations); unimportable by any package; its _test.go files
+#              may import pkg/hub.
 #
-# Leaves are always allowed, so a line lists areas only. A package move adds
-# its new package here in the same PR (its zz_alias_*.go file in pkg/hub must
-# import only declared packages). Undeclared pkg/hub subpackages are not
-# checked, but a declared package may not import one.
+# Leaves are always allowed, so a line lists areas only. Every pkg/hub
+# subpackage must be declared here (enforced by Rule 8 in hack/areadag). A
+# package move adds its new package here in the same PR (its zz_alias_*.go file
+# in pkg/hub must import only declared packages).
 
-leaf        apierr
+leaf        apierr                  # imports internal/principal
+leaf        auditevent
+leaf        auth
+leaf        authctx
+leaf        authzop                 # tests import permissions
+leaf        brokersettings
+leaf        capacityplan
+leaf        eventfeed
+leaf        eventstreams
+leaf        githubapp               # imports trigger/github, trigger/source
+leaf        hostguard
+leaf        hubfire                 # imports internal/principal
+leaf        imagecheck
+leaf        internal/agentrole      # A3-p0a; imports internal/principal
+leaf        internal/authzkernel
+leaf        internal/firepayload    # imports hubfire
+leaf        internal/gcpclient
+leaf        internal/googleid       # imports internal/upstreamtext
+leaf        internal/hubdeps        # imports internal/principal
 leaf        internal/keymaterial
+leaf        internal/portview
 leaf        internal/principal      # imports permissions
+leaf        internal/schedcron
+leaf        internal/upstreamtext   # imports internal/principal
+leaf        jiraapp
 leaf        permissions             # imported by internal/principal
 leaf        rebuildpreflight        # imported by maintenance
+leaf        scim
+leaf        trajectoryrepair
+leaf        trigger/chat            # imports trigger/source
+leaf        trigger/github          # imports trigger/source
+leaf        trigger/jira            # imports trigger/source
+leaf        trigger/source          # imports hubfire
 leaf        unitdrift               # imported by maintenance
 
+area        analyticsexport
+area        appbinding projecttransfer
+area        authz/accessconstraint
+area        gcp internal/authz
+area        internal/authorize internal/authz
+area        internal/authz authz/accessconstraint
 area        maintenance
 area        oidckeys
+area        pricing
+area        projecttransfer
+area        scheduler
+area        scimserver
+area        trigger                 # imports apierr, hubfire, trigger/source
+area        triggerhandlers internal/authz trigger
+area        webchat
+area        workspacemigrate
 
+testsupport internal/authz/authztest internal/authz
+testsupport internal/hubstorefakes
+testsupport internal/hubtest
 testsupport internal/hubtestutil
+testsupport trigger/source/sourcetest
+
+testonly    attache2e
+testonly    proxye2e
+testonly    tzcontract
+testonly    uploadha

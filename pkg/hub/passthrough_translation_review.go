@@ -261,14 +261,14 @@ func (s *Server) reviewTranslatedAgent(ctx context.Context, a *store.Agent) tran
 		en.Outcome, en.Reason = translationReviewFail, "the principal is not a user"
 		return en
 	}
-	if user.Status != store.UserStatusActive {
+	if !userAccountActive(user) {
 		// Possibly temporary (for example suspended): left for an operator.
 		en.Outcome, en.Reason = translationReviewError, "the principal's account is "+user.Status
 		return en
 	}
 
 	principalCtx := contextWithIdentity(ctx, NewAuthenticatedUser(user.ID, user.Email, user.DisplayName, user.Role, ""))
-	if d := s.evaluatePassthroughIdentity(principalCtx, nil, broker, SurfacePassthroughTranslationReview); d != nil {
+	if d := s.evaluatePassthroughIdentity(principalCtx, nil, broker, a.ProjectID, SurfacePassthroughTranslationReview); d != nil {
 		en.Reason = d.msg
 		if d.retryable {
 			en.Outcome = translationReviewError

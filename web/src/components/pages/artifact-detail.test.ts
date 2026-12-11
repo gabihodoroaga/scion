@@ -189,7 +189,13 @@ async function mount(
   flag: boolean,
   path = `/projects/p-1/artifacts/${ID}`
 ): Promise<ScionPageArtifactDetail> {
-  window.__SCION_FEATURES__ = { 'hub.artifacts': flag };
+  window.__SCION_FEATURES__ = {
+    'hub.artifacts': flag,
+    'hub.artifacts_open_review_check': false,
+    'hub.artifacts_review_drafts': false,
+    'web.artifact_review_editor': false,
+    'web.artifact_manage_access': false,
+  };
   const el = document.createElement('scion-page-artifact-detail') as ScionPageArtifactDetail;
   el.pageData = { path } as ScionPageArtifactDetail['pageData'];
   document.body.appendChild(el);
@@ -401,24 +407,30 @@ describe('artifact page', () => {
   });
 
   it("links back to the artifact's own project, not the one in the URL", async () => {
-    // The back link is the shared scion-back-link in the header's back slot.
-    const backHref = (page: Element): string | null => {
-      const link = page.shadowRoot!.querySelector(
-        'scion-detail-header > scion-back-link[slot="back"]'
-      );
-      expect(link?.textContent?.trim()).toBe('Project');
-      return link!.getAttribute('href');
+    const projectCrumb = (page: Element) => {
+      const bc = page.shadowRoot!.querySelector<
+        HTMLElement & { crumbs: readonly { label: string; href?: string }[] }
+      >('scion-detail-header > scion-breadcrumb[slot="back"]');
+      return bc?.crumbs.map((c) => [c.label, c.href]) ?? [];
     };
     mockFetch(artifact('design.md', 'text/markdown'));
     const el = await mount(true); // URL project is p-1; scopeRef is p-1 too
-    expect(backHref(el)).toBe('/projects/p-1');
+    expect(projectCrumb(el)).toEqual([
+      ['Projects', '/projects'],
+      ['p-1', '/projects/p-1'],
+      ['Design', undefined],
+    ]);
     document.body.innerHTML = '';
 
     const meta = artifact('design.md', 'text/markdown');
     meta.artifact.scopeRef = 'home-project';
     mockFetch(meta);
     const el2 = await mount(true);
-    expect(backHref(el2)).toBe('/projects/home-project');
+    expect(projectCrumb(el2)).toEqual([
+      ['Projects', '/projects'],
+      ['home-project', '/projects/home-project'],
+      ['Design', undefined],
+    ]);
   });
 
   it('links back to the artifacts list when the home project was deleted (ptone/scion#4588)', async () => {
@@ -428,11 +440,13 @@ describe('artifact page', () => {
       { crossProjectSharing: true }
     );
     const el = await mount(true);
-    const link = el.shadowRoot!.querySelector(
-      'scion-detail-header > scion-back-link[slot="back"]'
-    )!;
-    expect(link.textContent!.trim()).toBe('Artifacts');
-    expect(link.getAttribute('href')).toBe('/artifacts');
+    const bc = el.shadowRoot!.querySelector<
+      HTMLElement & { crumbs: readonly { label: string; href?: string }[] }
+    >('scion-detail-header > scion-breadcrumb[slot="back"]')!;
+    expect(bc.crumbs.map((c) => [c.label, c.href])).toEqual([
+      ['Artifacts', '/artifacts'],
+      ['Design', undefined],
+    ]);
     const dialog = el.shadowRoot!.querySelector('scion-artifact-move-dialog') as HTMLElement & {
       homeDeleted: boolean;
     };
@@ -1079,7 +1093,9 @@ describe('artifact page', () => {
     const dl = el.shadowRoot!.querySelector(
       'sl-tab-panel[name="history"] sl-icon-button[name="download"]'
     )!;
-    expect(dl.getAttribute('href')).toBe(`/api/v1/artifacts/${ID}/versions/1/files/design.md`);
+    expect(dl.getAttribute('href')).toBe(
+      `/api/v1/artifacts/${ID}/versions/1/files/design.md?download=1`
+    );
     expect(dl.getAttribute('download')).toBe('design.md');
   });
 
@@ -1116,11 +1132,125 @@ describe('artifact page', () => {
     expect(el.shadowRoot!.querySelector('.meta')!.textContent).toContain(
       'Owner: metrics-agent (agent)'
     );
+    const ownerLink = el.shadowRoot!.querySelector('.meta a.owner-agent-link');
+    expect(ownerLink).not.toBeNull();
+    expect(ownerLink!.getAttribute('href')).toBe('/agents/agent-1');
+    expect(ownerLink!.getAttribute('aria-label')).toBe('metrics-agent (agent)');
+    expect(ownerLink!.textContent!.trim()).toBe('metrics-agent');
+    const robotIcon = ownerLink!.querySelector('sl-icon[name="robot"]');
+    expect(robotIcon).not.toBeNull();
+    expect(robotIcon!.getAttribute('aria-hidden')).toBe('true');
     expect(el.shadowRoot!.querySelector('.untrusted-bar')!.textContent).toContain(
       'Content published by metrics-agent (agent)'
     );
     const history = el.shadowRoot!.querySelector('sl-tab-panel[name="history"] tbody tr')!;
     expect(history.textContent).toContain('Jane Doe');
+  });
+
+  it('renders agent owner with robot icon and agent detail link, and degrades gracefully for deleted, missing, and user owners (ptone/scion#10981)', async () => {
+    // 1. Live agent owner with URI-encodable ref
+    const agentMeta = artifact('notes.md', 'text/markdown');
+    agentMeta.artifact.ownerKind = 'agent';
+    agentMeta.artifact.ownerRef = 'agent/special id';
+    mockFetch(agentMeta);
+    const inner = globalThis.fetch as unknown as (
+      i: RequestInfo | URL,
+      n?: RequestInit
+    ) => Promise<Response>;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = requestUrl(input);
+        if (url === `/api/v1/agents/${encodeURIComponent('agent/special id')}`) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ name: 'release-bot' }), { status: 200 })
+          );
+        }
+        if (url === '/api/v1/users/u-42') {
+          return Promise.resolve(
+            new Response(JSON.stringify({ displayName: 'Alex Rivera' }), { status: 200 })
+          );
+        }
+        return inner(input, init);
+      })
+    );
+    let el = await mount(true);
+    const ownerMeta = el.shadowRoot!.querySelector('.meta .owner-meta')!;
+    const link = ownerMeta.querySelector('a.owner-agent-link')!;
+    expect(link).not.toBeNull();
+    expect(link.getAttribute('href')).toBe('/agents/agent%2Fspecial%20id');
+    expect(link.getAttribute('aria-label')).toBe('release-bot (agent)');
+    expect(link.textContent!.trim()).toBe('release-bot');
+    const icon = link.querySelector('sl-icon');
+    expect(icon?.getAttribute('name')).toBe('robot');
+    expect(icon?.getAttribute('aria-hidden')).toBe('true');
+    expect(ownerMeta.textContent).toContain('Owner: release-bot (agent)');
+    el.remove();
+
+    // 2. Deleted agent owner: keeps struck-through non-link display and owner-deleted badge
+    resetPrincipalNames();
+    const deletedMeta = artifact('notes.md', 'text/markdown');
+    deletedMeta.artifact.ownerKind = 'agent';
+    deletedMeta.artifact.ownerRef = '9d0e1f2a-3b4c-4d5e-8f6a-7b8c9d0e1f2a';
+    deletedMeta.artifact.ownerDeleted = true;
+    mockFetch(deletedMeta);
+    el = await mount(true);
+    const deletedOwnerMeta = el.shadowRoot!.querySelector('.meta .owner-meta')!;
+    expect(deletedOwnerMeta.querySelector('a.owner-agent-link')).toBeNull();
+    expect(deletedOwnerMeta.querySelector('sl-icon[name="robot"]')).toBeNull();
+    expect(deletedOwnerMeta.querySelector('.owner-gone')?.textContent).toBe('9d0e1f2a…');
+    expect(deletedOwnerMeta.textContent).toContain('Owner: 9d0e1f2a… (agent)');
+    expect(el.shadowRoot!.querySelector('sl-badge.owner-deleted')).not.toBeNull();
+    el.remove();
+
+    // 3. Missing/whitespace agent ref: returns Unknown early without querying names or emitting a link
+    resetPrincipalNames();
+    for (const emptyRef of ['', '   ']) {
+      const missingMeta = artifact('notes.md', 'text/markdown');
+      missingMeta.artifact.ownerKind = 'agent';
+      missingMeta.artifact.ownerRef = emptyRef;
+      mockFetch(missingMeta);
+      el = await mount(true);
+      const priv = el as unknown as { names: Map<string, string> };
+      const spyNames = new Map<string, string>([[`agent:${emptyRef}`, 'should-not-match']]);
+      const getSpy = vi.spyOn(spyNames, 'get');
+      priv.names = spyNames;
+      await el.updateComplete;
+      const missingOwnerMeta = el.shadowRoot!.querySelector('.meta .owner-meta')!;
+      expect(missingOwnerMeta.querySelector('a')).toBeNull();
+      expect(missingOwnerMeta.querySelector('sl-icon[name="robot"]')).not.toBeNull();
+      expect(missingOwnerMeta.textContent).toContain('Owner: Unknown (agent)');
+      expect(missingOwnerMeta.textContent).not.toContain('should-not-match');
+      expect(getSpy).not.toHaveBeenCalledWith(`agent:${emptyRef}`);
+      el.remove();
+    }
+
+    // 4. Human user owner: renders as before (no robot icon, no agent link)
+    resetPrincipalNames();
+    const userMeta = artifact('notes.md', 'text/markdown');
+    userMeta.artifact.ownerKind = 'user';
+    userMeta.artifact.ownerRef = 'u-42';
+    mockFetch(userMeta);
+    const userInner = globalThis.fetch as unknown as (
+      i: RequestInfo | URL,
+      n?: RequestInit
+    ) => Promise<Response>;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        if (requestUrl(input) === '/api/v1/users/u-42') {
+          return Promise.resolve(
+            new Response(JSON.stringify({ displayName: 'Alex Rivera' }), { status: 200 })
+          );
+        }
+        return userInner(input, init);
+      })
+    );
+    el = await mount(true);
+    const userOwnerMeta = el.shadowRoot!.querySelector('.meta .owner-meta')!;
+    expect(userOwnerMeta.querySelector('a')).toBeNull();
+    expect(userOwnerMeta.querySelector('sl-icon[name="robot"]')).toBeNull();
+    expect(userOwnerMeta.textContent).toContain('Owner: Alex Rivera');
   });
 
   it('forgets the HTML view timer when the page reloads', async () => {
@@ -1342,7 +1472,7 @@ describe('artifact page', () => {
     });
     const el = await mount(true);
     const badge = el.shadowRoot!.querySelector('scion-detail-header > sl-badge');
-    expect(badge?.textContent).toContain('Review pending');
+    expect(badge?.textContent).toContain('Review on latest');
     const banner = el.shadowRoot!.querySelector('sl-alert.review-banner');
     expect(banner?.textContent).toContain('1 comment and 1 suggestion on v1');
     expect(banner?.textContent).toContain('was notified');
@@ -1460,7 +1590,7 @@ describe('artifact page', () => {
       true
     );
     expect(el.shadowRoot!.querySelector('scion-detail-header > sl-badge')?.textContent).toContain(
-      'Review pending'
+      'Review on latest'
     );
   });
 
@@ -1749,7 +1879,7 @@ describe('artifact page', () => {
     expect(el.shadowRoot!.querySelector('.review-editor')).toBeNull();
   });
 
-  it('shows Review pending while the current version is a review, also on an older version', async () => {
+  it('shows Review on latest while the current version is a review, also on an older version', async () => {
     const meta = reviewMeta();
     const old = {
       ...meta,
@@ -1763,7 +1893,7 @@ describe('artifact page', () => {
     });
     const el = await mount(true, `/projects/p-1/artifacts/${ID}/v/1`);
     expect(el.shadowRoot!.querySelector('scion-detail-header > sl-badge')?.textContent).toContain(
-      'Review pending'
+      'Review on latest'
     );
   });
 
@@ -1774,7 +1904,7 @@ describe('artifact page', () => {
     mockFetch(meta, MARKED);
     const el = await mount(true);
     const banner = el.shadowRoot!.querySelector('sl-alert.review-banner')!;
-    expect(banner.textContent).toContain('Review pending');
+    expect(banner.textContent).toContain('Review on latest');
     expect(banner.textContent).not.toContain('was notified');
   });
 
@@ -2115,7 +2245,7 @@ describe('artifact page', () => {
 });
 
 /**
- * ptone/scion#6851 (Refresh, and the Review pending badge following a newer
+ * ptone/scion#6851 (Refresh, and the Review on latest badge following a newer
  * version), ptone/scion#6847 (back and after a delete, return to where the
  * page was opened from) and ptone/scion#6852 (version kind, author, date
  * and state in the version menu and the header).
@@ -2148,7 +2278,13 @@ describe('artifact page: refresh, origin and version labels', () => {
 
   /** Mounts the page as user u-1, so a version by u-1 shows as "You". */
   async function mountAs(path = `/projects/p-1/artifacts/${ID}`): Promise<ScionPageArtifactDetail> {
-    window.__SCION_FEATURES__ = { 'hub.artifacts': true };
+    window.__SCION_FEATURES__ = {
+      'hub.artifacts': true,
+      'hub.artifacts_open_review_check': false,
+      'hub.artifacts_review_drafts': false,
+      'web.artifact_review_editor': false,
+      'web.artifact_manage_access': false,
+    };
     const el = document.createElement('scion-page-artifact-detail') as ScionPageArtifactDetail;
     el.pageData = { path, user: { id: 'u-1' } } as ScionPageArtifactDetail['pageData'];
     document.body.appendChild(el);
@@ -2197,7 +2333,7 @@ describe('artifact page: refresh, origin and version labels', () => {
 
   function reviewBadge(el: ScionPageArtifactDetail): Element | undefined {
     return Array.from(el.shadowRoot!.querySelectorAll('scion-detail-header > sl-badge')).find(
-      (b) => text(b) === 'Review pending'
+      (b) => text(b) === 'Review on latest'
     );
   }
 
@@ -2308,11 +2444,13 @@ describe('artifact page: refresh, origin and version labels', () => {
       write: () => new Response(null, { status: 204 }),
     });
     const el = await mountAs(`/projects/p-1/artifacts/${ID}?from=artifacts`);
-    const back = el.shadowRoot!.querySelector(
-      'scion-detail-header > scion-back-link[slot="back"]'
-    )!;
-    expect(text(back)).toBe('Artifacts');
-    expect(back.getAttribute('href')).toBe('/artifacts');
+    const bc = el.shadowRoot!.querySelector<
+      HTMLElement & { crumbs: readonly { label: string; href?: string }[] }
+    >('scion-detail-header > scion-breadcrumb[slot="back"]')!;
+    expect(bc.crumbs.map((c) => [c.label, c.href])).toEqual([
+      ['Artifacts', '/artifacts'],
+      ['Design', undefined],
+    ]);
 
     const nav = onNav();
     try {
@@ -2342,11 +2480,14 @@ describe('artifact page: refresh, origin and version labels', () => {
       write: () => new Response(null, { status: 204 }),
     });
     const el = await mountAs();
-    const back = el.shadowRoot!.querySelector(
-      'scion-detail-header > scion-back-link[slot="back"]'
-    )!;
-    expect(text(back)).toBe('Project');
-    expect(back.getAttribute('href')).toBe('/projects/p-1');
+    const bc = el.shadowRoot!.querySelector<
+      HTMLElement & { crumbs: readonly { label: string; href?: string }[] }
+    >('scion-detail-header > scion-breadcrumb[slot="back"]')!;
+    expect(bc.crumbs.map((c) => [c.label, c.href])).toEqual([
+      ['Projects', '/projects'],
+      ['p-1', '/projects/p-1'],
+      ['Design', undefined],
+    ]);
     const nav = onNav();
     try {
       headerButton(el, 'Delete…').click();
@@ -2543,5 +2684,194 @@ describe('artifact page: refresh, origin and version labels', () => {
     expect(text(el.shadowRoot!.querySelector('.meta .version-info'))).toBe(
       `Version: v1 · current · Publish · ${formatInstant(v.createdAt)}`
     );
+  });
+});
+
+describe('Files tab shared file viewer (ptone/scion#8957)', () => {
+  beforeAll(async () => {
+    const hd = (
+      window as unknown as { happyDOM?: { settings: { disableIframePageLoading: boolean } } }
+    ).happyDOM;
+    if (hd) hd.settings.disableIframePageLoading = true;
+    await import('./artifact-detail.js');
+  }, 30_000);
+
+  afterEach(() => {
+    document.body.innerHTML = '';
+    vi.unstubAllGlobals();
+    delete window.__SCION_FEATURES__;
+    resetPrincipalNames();
+  });
+
+  type PreviewEl = HTMLElement & {
+    target: {
+      kind: string;
+      id?: string;
+      seq?: number;
+      name?: string;
+      filePath?: string;
+    } | null;
+    updateComplete: Promise<boolean>;
+  };
+
+  function fileRows(el: ScionPageArtifactDetail): HTMLElement[] {
+    return Array.from(el.shadowRoot!.querySelectorAll('sl-tab-panel[name="files"] tbody tr'));
+  }
+
+  /**
+   * Waits for the lazily imported `<scion-chat-file-preview>` chunk to register,
+   * upgrade, receive `.target`, and render the expected content element.
+   */
+  async function waitForPreviewReady(
+    el: ScionPageArtifactDetail,
+    preview: PreviewEl,
+    selector: string
+  ): Promise<Element> {
+    await customElements.whenDefined('scion-chat-file-preview');
+    return vi.waitFor(
+      async () => {
+        await el.updateComplete;
+        await preview.updateComplete;
+        const found = preview.shadowRoot?.querySelector(selector);
+        if (!found) {
+          throw new Error(`Expected ${selector} inside <scion-chat-file-preview>`);
+        }
+        return found;
+      },
+      { timeout: 4000, interval: 10 }
+    );
+  }
+
+  it('opens the shared file viewer when clicking the eye icon, keeping raw and download actions available', async () => {
+    const meta = artifact('docs/readme.md', 'text/markdown');
+    meta.version!.seq = 2;
+    meta.artifact.currentSeq = 2;
+    meta.version!.files = [
+      { path: 'docs/readme.md', size: 10, sha256: 'a', mediaType: 'text/markdown' },
+      { path: 'src/app.js', size: 20, sha256: 'b', mediaType: 'text/javascript' },
+      { path: 'extra/page.html', size: 30, sha256: 'c', mediaType: 'text/html' },
+      { path: 'report.pdf', size: 40, sha256: 'd', mediaType: 'application/pdf' },
+    ];
+    mockFetch(meta, '# Hello');
+    const el = await mount(true);
+
+    const rows = fileRows(el);
+    expect(rows).toHaveLength(4);
+
+    // 1. Markdown file: eye icon opens the shared viewer (no raw href/target),
+    //    while Open raw and Download remain available.
+    const mdEye = rows[0].querySelector('sl-icon-button[name="eye"]')!;
+    expect(mdEye.hasAttribute('disabled')).toBe(false);
+    expect(mdEye.hasAttribute('href')).toBe(false);
+    expect(mdEye.hasAttribute('target')).toBe(false);
+    const mdRaw = rows[0].querySelector('sl-icon-button[name="box-arrow-up-right"]')!;
+    expect(mdRaw.getAttribute('href')).toBe(
+      `/api/v1/artifacts/${ID}/versions/2/files/docs/readme.md`
+    );
+    expect(mdRaw.getAttribute('target')).toBe('_blank');
+    expect(mdRaw.getAttribute('rel')).toBe('noopener noreferrer');
+    const mdDownload = rows[0].querySelector('sl-icon-button[name="download"]')!;
+    expect(mdDownload.getAttribute('href')).toBe(
+      `/api/v1/artifacts/${ID}/versions/2/files/docs/readme.md?download=1`
+    );
+    expect(mdDownload.getAttribute('download')).toBe('readme.md');
+
+    // 2. JS code file: eye icon is enabled (code viewer), no Open raw (not inlineSafe),
+    //    Download stays available.
+    const jsEye = rows[1].querySelector('sl-icon-button[name="eye"]')!;
+    expect(jsEye.hasAttribute('disabled')).toBe(false);
+    expect(jsEye.hasAttribute('href')).toBe(false);
+    expect(rows[1].querySelector('sl-icon-button[name="box-arrow-up-right"]')).toBeNull();
+    expect(rows[1].querySelector('sl-icon-button[name="download"]')).not.toBeNull();
+
+    // 3. Non-entry HTML file and PDF: eye icon is disabled, Download stays available.
+    expect(rows[2].querySelector('sl-icon-button[name="eye"]')!.hasAttribute('disabled')).toBe(
+      true
+    );
+    expect(rows[2].querySelector('sl-icon-button[name="download"]')).not.toBeNull();
+    expect(rows[3].querySelector('sl-icon-button[name="eye"]')!.hasAttribute('disabled')).toBe(
+      true
+    );
+    expect(rows[3].querySelector('sl-icon-button[name="download"]')).not.toBeNull();
+
+    // Clicking the eye icon on src/app.js opens <scion-chat-file-preview> for that file and version.
+    const preview = el.shadowRoot!.querySelector('scion-chat-file-preview') as PreviewEl;
+    expect(preview).not.toBeNull();
+    expect(preview.target).toBeNull();
+
+    (jsEye as HTMLElement).click();
+    const editor = await waitForPreviewReady(el, preview, 'scion-code-editor');
+
+    expect(preview.target).toEqual({
+      kind: 'artifact',
+      id: ID,
+      seq: 2,
+      name: 'app.js',
+      filePath: 'src/app.js',
+    });
+    const dialog = preview.shadowRoot!.querySelector('sl-dialog.file-preview-dialog');
+    expect(dialog).not.toBeNull();
+    expect(dialog!.getAttribute('label')).toBe('app.js');
+    expect(editor).not.toBeNull();
+
+    // Closing the preview clears the target.
+    preview.dispatchEvent(
+      new CustomEvent('chat-file-preview-close', { bubbles: true, composed: true })
+    );
+    await el.updateComplete;
+    expect(preview.target).toBeNull();
+  });
+
+  it('enables the eye icon for an HTML entry file and opens it through the minted view', async () => {
+    const meta = artifact('index.html', 'text/html');
+    const urls = mockFetch(meta);
+    const el = await mount(true);
+
+    const rows = fileRows(el);
+    expect(rows).toHaveLength(1);
+    const htmlEye = rows[0].querySelector('sl-icon-button[name="eye"]')!;
+    expect(htmlEye.hasAttribute('disabled')).toBe(false);
+    expect(htmlEye.hasAttribute('href')).toBe(false);
+
+    (htmlEye as HTMLElement).click();
+    const preview = el.shadowRoot!.querySelector('scion-chat-file-preview') as PreviewEl;
+    const frame = await waitForPreviewReady(el, preview, 'iframe');
+
+    expect(frame).not.toBeNull();
+    expect(frame!.getAttribute('sandbox')).toBe('allow-scripts');
+    expect(frame!.getAttribute('src')).toBe(VIEW_URL);
+    expect(urls.filter((u) => u === `POST /api/v1/artifacts/${ID}/versions/1/view`).length).toBe(2);
+  });
+
+  it('forces attachment download (?download=1 + download attribute) for single-file markdown and other types (ptone/scion#8958)', async () => {
+    for (const [path, mediaType, expectedName] of [
+      ['docs/design.md', 'text/markdown', 'design.md'],
+      ['img/shot.png', 'image/png', 'shot.png'],
+      ['dir/report.pdf', 'application/pdf', 'report.pdf'],
+    ] as const) {
+      mockFetch(artifact(path, mediaType), '# Hello');
+      const el = await mount(true);
+
+      const headerDownload = Array.from(
+        el.shadowRoot!.querySelectorAll('.header-actions sl-button')
+      ).find((b) => b.textContent!.includes('Download'))!;
+      expect(headerDownload).toBeDefined();
+      expect(headerDownload.getAttribute('href')).toBe(
+        `/api/v1/artifacts/${ID}/versions/1/files/${path}?download=1`
+      );
+      expect(headerDownload.getAttribute('download')).toBe(expectedName);
+      expect(headerDownload.hasAttribute('target')).toBe(false);
+
+      const historyDownload = el.shadowRoot!.querySelector(
+        'sl-tab-panel[name="history"] sl-icon-button[name="download"]'
+      )!;
+      expect(historyDownload.getAttribute('href')).toBe(
+        `/api/v1/artifacts/${ID}/versions/1/files/${path}?download=1`
+      );
+      expect(historyDownload.getAttribute('download')).toBe(expectedName);
+
+      document.body.innerHTML = '';
+      vi.unstubAllGlobals();
+    }
   });
 });

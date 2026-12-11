@@ -19,7 +19,6 @@ package hub
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -98,9 +97,7 @@ type gcsFixture struct {
 }
 
 // newGCSFixture builds a fixture with the feature enabled: a fake token
-// generator is set (s.gcpTokenGenerator != nil) and the web.gcs_links
-// experiment is overridden on, via setGCSLinksExperiment, since the
-// production registry default is off (ptone/scion#2545).
+// generator is set (s.gcpTokenGenerator != nil).
 func newGCSFixture(t *testing.T) *gcsFixture {
 	t.Helper()
 	srv, s := attachmentTestServer(t)
@@ -117,7 +114,6 @@ func gcsFixtureFor(t *testing.T, srv *Server, s store.Store) *gcsFixture {
 	srv.SetGCPTokenGenerator(gen)
 	srv.gcsLinkSourceFactory = newFakeGCSSourceFactory(gen, source)
 	srv.SetAuditLogger(audit)
-	setGCSLinksExperiment(t, srv, true)
 	return &gcsFixture{srv: srv, store: s, gen: gen, source: source, audit: audit}
 }
 
@@ -498,25 +494,6 @@ type fakeGCSSource struct {
 	openStreamFailErr error
 }
 
-// setGCSLinksExperiment overrides the web.gcs_links experiment to enabled on
-// srv, via an admin-override document on a fresh OperationalSettings backed
-// by a fake store — the same mechanism an admin toggling it from Admin ->
-// Server Config -> Experiments would produce. srv.experiments is left nil,
-// so every other registered experiment (and every field of this one besides
-// its resolved value) still comes from the real production registry;
-// nothing here can mask a registry-definition bug the way a parallel test
-// registry would.
-func setGCSLinksExperiment(t *testing.T, srv *Server, enabled bool) {
-	t.Helper()
-	fakeStore := newFakeHubSettingStore()
-	fakeStore.seed("experiments", json.RawMessage(fmt.Sprintf(`{"overrides":{%q:%t}}`, gcsLinksExperiment, enabled)))
-	ops := NewOperationalSettings(fakeStore, emptyKoanf(), emptyKoanf())
-	if _, err := ops.Refresh(context.Background()); err != nil {
-		t.Fatalf("Refresh: %v", err)
-	}
-	srv.SetOperationalSettings(ops)
-}
-
 func (f *fakeGCSSource) putObject(bucket, object string, attrs *storage.ObjectAttrs, body []byte) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -590,4 +567,44 @@ func (f *failingAfterReader) Read(p []byte) (int, error) {
 		return n, f.err
 	}
 	return n, err
+}
+
+// gcsSAScenario is one agent-sent message in a project topic, read by a
+// project member, with the agent assigned the service account built by makeSA.
+// Retained in pkg/hub for staying hub tests (gcs_events_token_test.go).
+type gcsSAScenario struct {
+	viewer *store.User
+	msg    *store.Message
+	sa     *store.GCPServiceAccount
+}
+
+func gcsSAAdmissionScenario(t *testing.T, f *gcsFixture, seed string, makeSA func(project *store.Project) *store.GCPServiceAccount) gcsSAScenario {
+	t.Helper()
+	project := gcsTestProject(t, f, seed+"-project")
+	sa := makeSA(project)
+	agent := gcsTestAgent(t, f.store, project, seed+"-agent", gcsAssignedIdentity(sa))
+	conv := gcsTestTopic(t, f.store, project, seed+"-topic")
+	msg := gcsTestMessage(t, f.store, gcsMessageSpec{
+		seed: seed + "-msg", projectID: project.ID, sender: "agent:" + agent.Slug, senderID: agent.ID,
+		body: "see gs://bkt/o.txt", agentID: agent.ID, conversationID: conv.ID,
+	})
+	viewer := gcsTestUser(t, f.store, seed+"-viewer")
+	addProjectMemberWithRole(t, f.store, project, viewer.ID, store.GroupMemberRoleMember)
+	f.source.putObject("bkt", "o.txt", &storage.ObjectAttrs{Size: 2, Generation: 1}, []byte("hi"))
+	return gcsSAScenario{viewer: viewer, msg: msg, sa: sa}
+}
+
+func gcsHappyPathFixture(t *testing.T, f *gcsFixture, seed, uri string) (viewer *store.User, msg *store.Message) {
+	t.Helper()
+	project := gcsTestProject(t, f, seed+"-project")
+	sa := gcsTestSA(t, f.store, project, seed+"-sa-a", "sa-a-"+seed+"@test.iam.gserviceaccount.com")
+	agent := gcsTestAgent(t, f.store, project, seed+"-agent", gcsAssignedIdentity(sa))
+	conv := gcsTestTopic(t, f.store, project, seed+"-topic")
+	msg = gcsTestMessage(t, f.store, gcsMessageSpec{
+		seed: seed + "-msg", projectID: project.ID, sender: "agent:" + agent.Slug, senderID: agent.ID,
+		body: "see " + uri, agentID: agent.ID, conversationID: conv.ID,
+	})
+	viewer = gcsTestUser(t, f.store, seed+"-viewer")
+	addProjectMemberWithRole(t, f.store, project, viewer.ID, store.GroupMemberRoleMember)
+	return viewer, msg
 }

@@ -55,9 +55,13 @@ type AgentIdentity interface {
 	TokenID() string      // JWT ID (jti) of the current token
 }
 
+// DevUserID is the well-known UUID for the development pseudo-user.
+// Deterministic so that references in the database remain stable across restarts.
+const DevUserID = "be67fbc9-c869-5d43-b15d-c28ca3e8d355"
+
 // AgentTokenScope represents the authorized scopes for an agent. The scope
-// values, and the token logic that mints and checks them, live in
-// agenttoken.go.
+// values live in scopes.go; the token logic that mints and checks them lives
+// in pkg/hub/agenttoken.go.
 type AgentTokenScope string
 
 // FederatedIdentity is implemented by all identity types that originate from
@@ -86,6 +90,10 @@ type AuthenticatedUser struct {
 	// one was captured.
 	sessionGen    int64
 	sessionGenSet bool
+
+	// viewAsMember marks a web session that has hub-level admin grants
+	// dropped (ptone/scion#8648). When true, Role() reports "member".
+	viewAsMember bool
 }
 
 // NewAuthenticatedUser creates a new AuthenticatedUser.
@@ -111,11 +119,41 @@ func (u *AuthenticatedUser) Email() string { return u.email }
 // DisplayName returns the user display name.
 func (u *AuthenticatedUser) DisplayName() string { return u.displayName }
 
-// Role returns the user role.
-func (u *AuthenticatedUser) Role() string { return u.role }
+// Role returns the effective user role. While view-as-member is active, it
+// returns "viewer" when the stored role is "viewer" (never escalating the role
+// string) and "member" otherwise.
+func (u *AuthenticatedUser) Role() string {
+	if u.viewAsMember {
+		if u.role == "viewer" {
+			return "viewer"
+		}
+		return "member"
+	}
+	return u.role
+}
 
 // ClientType returns the client type (web, cli, api).
 func (u *AuthenticatedUser) ClientType() string { return u.clientType }
+
+// WithViewAsMember returns a copy of u operating in "view as member" mode,
+// where Role() reports "member".
+func (u *AuthenticatedUser) WithViewAsMember() *AuthenticatedUser {
+	c := *u
+	c.viewAsMember = true
+	return &c
+}
+
+// WithoutViewAsMember returns a copy of u with view-as-member cleared so
+// Role() reports the real (stored) role. Only RealByDesign gates (such as
+// maintenance admission, ptone/scion#8648 D4) may call this.
+func (u *AuthenticatedUser) WithoutViewAsMember() *AuthenticatedUser {
+	c := *u
+	c.viewAsMember = false
+	return &c
+}
+
+// ViewAsMember reports whether u is operating in "view as member" mode.
+func (u *AuthenticatedUser) ViewAsMember() bool { return u.viewAsMember }
 
 // WithCapturedSessionGeneration returns a copy of u carrying gen, the session
 // generation captured when a hub user token authenticated u.
@@ -534,4 +572,7 @@ const (
 	// AuthTypeAgentDelegation marks a request authenticated with an agent
 	// delegated credential (.design/agent-delegation.md §12.1).
 	AuthTypeAgentDelegation = "agent-delegation"
+	// AuthTypeSCIM marks a request authenticated with a SCIM 2.0 provisioning
+	// bearer token (GoogleCloudPlatform/scion#6159).
+	AuthTypeSCIM = "scim"
 )

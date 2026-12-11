@@ -1,4 +1,5 @@
 import type { User } from '../shared/types.js';
+import { BRANDING_UPDATED_EVENT, getBrandName, isCustomBranding } from './branding.js';
 import {
   TerminalSessionRegistry,
   AGENT_UNAVAILABLE_REASONS,
@@ -18,12 +19,17 @@ import type { TerminalAgentMetadata } from './terminal-metadata.js';
 import type { ScionHeader } from '../components/shared/header.js';
 import type { ScionTerminalPane } from '../components/terminal/terminal-pane.js';
 import {
-  TERMINAL_SESSION_COUNT_EVENT,
   TERMINAL_DRAG_MIME,
+  TERMINAL_DROPDOWN_SELECT_EVENT,
   TERMINAL_PALETTE_NEW_AGENT_EVENT,
   TERMINAL_PANE_DIALOG_OPEN_EVENT,
-  type TerminalSessionCountDetail,
+  TERMINAL_PANE_MENU_EVENT,
+  publishTerminalWorkspaceSnapshot,
+  type TerminalDropdownSelectDetail,
   type TerminalPaletteNewAgentDetail,
+  type TerminalSessionDot,
+  type TerminalSessionDotColour,
+  type TerminalSessionSummary,
 } from './terminal-workspace-events.js';
 import { enterAppFrame, exitAppFrame } from '../components/shared/app-frame.js';
 import type { PaletteCandidate } from './palette-types.js';
@@ -35,17 +41,25 @@ import {
 import '../components/shared/header.js';
 import { isMacPlatform } from '../utils/platform.js';
 import { TOUCH_PRIMARY_QUERY } from '../utils/input-modality.js';
+import { deepActiveElement } from '../components/shared/deep-active-element.js';
 import { showConfirm } from '../components/shared/confirm-dialog.js';
 import '../components/terminal/terminal-pane.js';
 import { render as litRender } from 'lit';
 import { keyed } from 'lit/directives/keyed.js';
 import { renderTestHubBanner } from '../components/shared/test-hub-banner.js';
+import { renderViewAsMemberBanner } from '../components/shared/view-as-member-banner.js';
 import {
   TEST_INFRA_STATUS_EVENT,
   getTestInfraStatus,
   loadTestInfraStatus,
 } from './test-infra-status.js';
 import { noteShownEntry } from './navigation.js';
+
+function createSlIcon(name: string): HTMLElement {
+  const icon = document.createElement('sl-icon');
+  icon.setAttribute('name', name);
+  return icon;
+}
 
 interface RailEntry {
   session: TerminalSession;
@@ -115,13 +129,10 @@ export function isInactiveEntry(entry: RailEntryStatus): boolean {
 }
 
 /** The colour of a rail row's status dot. */
-export type ConnectionDotColour = 'green' | 'amber' | 'red' | 'grey' | 'neutral';
+export type ConnectionDotColour = TerminalSessionDotColour;
 
 /** A status dot's colour and its short meaning, shown as tooltip and spoken text. */
-export interface ConnectionDot {
-  colour: ConnectionDotColour;
-  meaning: string;
-}
+export type ConnectionDot = TerminalSessionDot;
 
 /**
  * The status dot for a rail row. The rail styles the dot from the colour
@@ -216,13 +227,63 @@ const SLOT_PLACEMENTS: Record<TerminalLayout, ReadonlyArray<[string, string]>> =
 };
 
 /** Document-lived presentation. Pane nodes never move through disposable shells. */
+export type TerminalRailSort = 'added' | 'alpha' | 'activity';
+
+/** localStorage key for persisted terminal rail sort preference. */
+export const TERMINAL_RAIL_SORT_STORAGE_KEY = 'scion-terminal-rail-sort';
+
+function loadRailSort(): TerminalRailSort {
+  try {
+    const saved = localStorage.getItem(TERMINAL_RAIL_SORT_STORAGE_KEY);
+    if (saved === 'alpha' || saved === 'activity') return saved;
+  } catch {
+    /* storage unavailable */
+  }
+  return 'added';
+}
+
+function saveRailSort(mode: TerminalRailSort): void {
+  try {
+    if (mode === 'added') {
+      localStorage.removeItem(TERMINAL_RAIL_SORT_STORAGE_KEY);
+    } else {
+      localStorage.setItem(TERMINAL_RAIL_SORT_STORAGE_KEY, mode);
+    }
+  } catch {
+    /* storage unavailable */
+  }
+}
+
+function isOutputOnlyStateChange(prev: TerminalSessionState, next: TerminalSessionState): boolean {
+  if (prev.lastOutputAt === next.lastOutputAt) return false;
+  for (const key of Object.keys(next) as Array<keyof TerminalSessionState>) {
+    if (key !== 'lastOutputAt' && prev[key] !== next[key]) return false;
+  }
+  for (const key of Object.keys(prev) as Array<keyof TerminalSessionState>) {
+    if (key !== 'lastOutputAt' && prev[key] !== next[key]) return false;
+  }
+  return true;
+}
+
 export class TerminalWorkspaceRoot {
   readonly element = document.createElement('div');
   private readonly header: ScionHeader = document.createElement('scion-header');
   /** Holds the test-hub banner, above the header (shared/test-hub-banner.ts). */
   private readonly testHubBannerHost = document.createElement('div');
+  /** Holds the view-as-member banner, below the test-hub banner and above the header. */
+  private readonly viewAsMemberBannerHost = document.createElement('div');
   private readonly shell = document.createElement('div');
   private readonly rail = document.createElement('aside');
+  /**
+   * Phone drawer (see applyPhoneChrome): on a narrow viewport with a
+   * terminal shown, the rail and the app header slide in over the terminal
+   * from the pane's menu button; the scrim behind them closes them.
+   */
+  private readonly drawerScrim = document.createElement('div');
+  private drawerOpen = false;
+  private drawerMode = false;
+  /** The right-side area (layout bar and panes); inert behind an open drawer. */
+  private paneArea: HTMLElement | null = null;
   private readonly railList = document.createElement('div');
   private readonly railFooter = document.createElement('div');
   private readonly count = document.createElement('span');
@@ -337,8 +398,8 @@ export class TerminalWorkspaceRoot {
   private readonly handleTouchQueryChange = (): void => this.syncJumpButtonHints();
   /** Monotonic counter for stable chronological rail ordering. */
   private entryCounter = 0;
-  /** Current rail sort mode. */
-  private railSort: 'added' | 'alpha' | 'activity' = 'added';
+  /** Current rail sort mode, restored from localStorage. */
+  private railSort: TerminalRailSort = loadRailSort();
 
   /**
    * Guard flag to prevent infinite loops when URL sync triggers a layout
@@ -367,6 +428,14 @@ export class TerminalWorkspaceRoot {
    */
   private _frameEntered = false;
 
+  private readonly handleBrandingUpdated = (): void => {
+    this.header.pageTitle = this.terminalViewerTitle();
+  };
+
+  private terminalViewerTitle(): string {
+    return isCustomBranding() ? `${getBrandName()} Terminal Viewer` : '🌱 Scion Terminal Viewer';
+  }
+
   constructor(user: User | null = null) {
     this.user = user;
     this.element.id = 'terminal-workspace';
@@ -380,8 +449,9 @@ export class TerminalWorkspaceRoot {
     this.installStyles();
     this.header.user = user;
     this.header.currentPath = this.currentPath;
-    this.header.pageTitle = '🌱 Scion Terminal Viewer';
+    this.header.pageTitle = this.terminalViewerTitle();
     this.header.showMobileMenu = false;
+    window.addEventListener(BRANDING_UPDATED_EVENT, this.handleBrandingUpdated);
 
     this.shell.className = 'terminal-workspace-shell';
     this.rail.className = 'terminal-rail';
@@ -443,17 +513,42 @@ export class TerminalWorkspaceRoot {
     document.addEventListener('focusin', this.handleGlobalFocusIn);
     this.element.addEventListener(TERMINAL_PANE_DIALOG_OPEN_EVENT, this.handlePaneDialogOpen);
 
-    this.shell.append(this.rail, this.createPaneArea());
+    this.drawerScrim.className = 'terminal-drawer-scrim';
+    this.drawerScrim.addEventListener('click', () => this.setDrawerOpen(false));
+    this.element.addEventListener(TERMINAL_PANE_MENU_EVENT, () =>
+      this.setDrawerOpen(!this.drawerOpen)
+    );
+    this.element.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || !this.drawerOpen || this.paletteHost.isOpen) return;
+      // An Escape that closes a menu or dialog inside the drawer (the
+      // header's dropdowns) closes only that.
+      const inOpenPopup = e
+        .composedPath()
+        .some(
+          (node) =>
+            node instanceof HTMLElement &&
+            (node.localName === 'sl-dropdown' || node.localName === 'sl-dialog') &&
+            node.hasAttribute('open')
+        );
+      if (inOpenPopup) return;
+      e.preventDefault();
+      this.setDrawerOpen(false);
+    });
+    this.shell.append(this.rail, this.createPaneArea(), this.drawerScrim);
     this.testHubBannerHost.className = 'terminal-test-hub-banner';
+    this.viewAsMemberBannerHost.className = 'terminal-view-as-member-banner';
     this.element.append(
       this.testHubBannerHost,
+      this.viewAsMemberBannerHost,
       this.header,
       this.shell,
       this.ariaLive,
       this.placeMenu
     );
     window.addEventListener(TEST_INFRA_STATUS_EVENT, this.handleTestInfraStatus);
+    window.addEventListener(TERMINAL_DROPDOWN_SELECT_EVENT, this.handleDropdownSelect);
     this.renderTestHubBanner();
+    this.renderViewAsMemberBanner();
     if (!getTestInfraStatus()) void loadTestInfraStatus();
 
     // Subscribe to layout state (lives as long as the workspace root).
@@ -475,6 +570,7 @@ export class TerminalWorkspaceRoot {
     const area = document.createElement('div');
     area.className = 'terminal-pane-area';
     area.append(this.layoutBar, this.paneHost);
+    this.paneArea = area;
     return area;
   }
 
@@ -619,6 +715,7 @@ export class TerminalWorkspaceRoot {
       const value = detail?.item?.getAttribute('value');
       if (value === 'added' || value === 'alpha' || value === 'activity') {
         this.railSort = value;
+        saveRailSort(value);
         // Update checked state on all menu items
         for (const mi of menu.querySelectorAll('sl-menu-item')) {
           if (mi.getAttribute('value') === value) {
@@ -638,6 +735,7 @@ export class TerminalWorkspaceRoot {
   setUser(user: User | null): void {
     this.user = user;
     this.header.user = user;
+    this.renderViewAsMemberBanner();
     for (const pane of this.panes.values()) {
       pane.userId = user?.id ?? '';
     }
@@ -661,12 +759,26 @@ export class TerminalWorkspaceRoot {
    */
   private renderTestHubBanner(): void {
     if (this.testHubBannerHost.parentNode !== this.element) {
-      this.element.insertBefore(this.testHubBannerHost, this.header);
+      const anchor =
+        this.viewAsMemberBannerHost.parentNode === this.element
+          ? this.viewAsMemberBannerHost
+          : this.header.parentNode === this.element
+            ? this.header
+            : this.shell;
+      this.element.insertBefore(this.testHubBannerHost, anchor);
     }
     litRender(
       keyed(this.currentPath, renderTestHubBanner(getTestInfraStatus())),
       this.testHubBannerHost
     );
+  }
+
+  private renderViewAsMemberBanner(): void {
+    if (this.viewAsMemberBannerHost.parentNode !== this.element) {
+      const anchor = this.header.parentNode === this.element ? this.header : this.shell;
+      this.element.insertBefore(this.viewAsMemberBannerHost, anchor);
+    }
+    litRender(renderViewAsMemberBanner(this.user), this.viewAsMemberBannerHost);
   }
 
   /**
@@ -779,11 +891,29 @@ export class TerminalWorkspaceRoot {
   }
 
   /**
+   * Opens the "Jump to agent" palette when no terminals are open in this
+   * window and no cross-window status action is active (used by the Dashboard
+   * "Open Terminal" quick action, ptone/scion#8468). Focuses the rail footer's
+   * "Jump to agent" button first so a non-selection dismiss (Escape) restores
+   * focus to a visible control inside the workspace.
+   */
+  openPaletteIfEmpty(): void {
+    if (this.element.hidden) return;
+    if (this.entries.size > 0) return;
+    if (this.statusAction.dataset.active === 'true') return;
+    if (this.paletteHost.hasUnrelatedModalOpen()) return;
+    this.jumpButton?.focus({ preventScroll: true });
+    this.openPalette();
+  }
+
+  /**
    * Removes the document-level listeners this root installs. The root lives
    * for the whole tab in production; tests call this between instances.
    */
   dispose(): void {
+    window.removeEventListener(BRANDING_UPDATED_EVENT, this.handleBrandingUpdated);
     window.removeEventListener(TEST_INFRA_STATUS_EVENT, this.handleTestInfraStatus);
+    window.removeEventListener(TERMINAL_DROPDOWN_SELECT_EVENT, this.handleDropdownSelect);
     document.removeEventListener('keydown', this.handleGlobalKeydown);
     document.removeEventListener('focusin', this.handleGlobalFocusIn);
     this.element.removeEventListener(TERMINAL_PANE_DIALOG_OPEN_EVENT, this.handlePaneDialogOpen);
@@ -869,6 +999,7 @@ export class TerminalWorkspaceRoot {
       inRailOrPane = true;
       for (const [key, pane] of this.panes) {
         if (pane === node) {
+          const prevFocused = this.lastFocusedPaneSessionKey;
           this.lastFocusedPaneSessionKey = key;
           if (
             this.railFocusAgentId !== null &&
@@ -882,6 +1013,9 @@ export class TerminalWorkspaceRoot {
             this.entries.get(key)?.state.agentId !== this.paletteFocusAgentId
           ) {
             this.paletteFocusAgentId = null;
+          }
+          if (prevFocused !== key) {
+            this.publishWorkspaceSnapshot();
           }
           return;
         }
@@ -900,6 +1034,9 @@ export class TerminalWorkspaceRoot {
    */
   private openPalette(): void {
     if (this.paletteHost.isOpen) return;
+    // From the drawer, the palette's invoker becomes the pane's menu button,
+    // where its close returns focus (the drawer's own button is inert).
+    this.setDrawerOpen(false);
     this.paletteFocusAgentId = null;
     this.railFocusAgentId = null;
     this.paletteHost.open();
@@ -1180,7 +1317,9 @@ export class TerminalWorkspaceRoot {
         addedAt: this.entryCounter++,
       };
       entry.unsubscribeState = session.subscribe((next) => {
+        const prev = entry.state;
         entry.state = next;
+        if (this.railSort !== 'activity' && isOutputOnlyStateChange(prev, next)) return;
         this.queueRefresh();
       });
       entry.unsubscribeMetadata = this.registry!.metadata.subscribe(state.agentId, (next) => {
@@ -1199,9 +1338,12 @@ export class TerminalWorkspaceRoot {
             entry.session.markUnavailable('agent-deleted', next.error ?? 'Agent was deleted.');
           } else if (
             // A crashed container reports phase 'error', not 'stopped'
-            // (ptone/scion#2096); treat both the same so a crashed agent's
-            // pane also re-arms once it is running again.
-            (next.agent?.phase === 'stopped' || next.agent?.phase === 'error') &&
+            // (ptone/scion#2096), and a suspended agent stops its container
+            // too (ptone/scion#8954); treat all three the same so the pane
+            // records the down observation and re-arms once running again.
+            (next.agent?.phase === 'stopped' ||
+              next.agent?.phase === 'error' ||
+              next.agent?.phase === 'suspended') &&
             entry.session.state.connection !== 'closed' &&
             // Idle entries (restored, not yet connected) stay idle while
             // their agent is stopped: marking a never-connected entry
@@ -1211,7 +1353,11 @@ export class TerminalWorkspaceRoot {
             entry.session.state.connection !== 'idle'
           ) {
             if (entry.session.state.connection !== 'unavailable') {
-              entry.session.markUnavailable('agent-stopped', AGENT_STOPPED_MESSAGE);
+              const message =
+                next.agent.phase === 'suspended'
+                  ? 'Agent phase is suspended. Terminal is not available until the agent has started.'
+                  : AGENT_STOPPED_MESSAGE;
+              entry.session.markUnavailable('agent-stopped', message);
             } else {
               // The session is already unavailable — most often because a
               // WebSocket close already reported agent_stopped before this
@@ -1279,14 +1425,9 @@ export class TerminalWorkspaceRoot {
           break;
         }
         case 'activity': {
-          const tsA = a.metadata.agent?.lastActivityEvent ?? a.metadata.agent?.lastSeen ?? '';
-          const tsB = b.metadata.agent?.lastActivityEvent ?? b.metadata.agent?.lastSeen ?? '';
-          // Numeric comparison handles mixed-precision ISO timestamps correctly
-          // (e.g. "…T01:00:00Z" vs "…T01:00:00.500Z" where localeCompare fails
-          // because '.' < 'Z' lexicographically). Missing/invalid → 0 (oldest).
-          const dateA = tsA ? Date.parse(tsA) : 0;
-          const dateB = tsB ? Date.parse(tsB) : 0;
-          cmp = (isNaN(dateB) ? 0 : dateB) - (isNaN(dateA) ? 0 : dateA);
+          const tsA = this.entryActivityTimestamp(a);
+          const tsB = this.entryActivityTimestamp(b);
+          cmp = tsB - tsA;
           break;
         }
       }
@@ -1301,6 +1442,25 @@ export class TerminalWorkspaceRoot {
       }
       return cmp;
     });
+  }
+
+  /**
+   * Compute the most recent activity timestamp (epoch ms) for a rail entry,
+   * taking the maximum of live PTY output (`state.lastOutputAt`), hub
+   * `lastActivityEvent`, and `lastSeen`. Missing or invalid values yield 0
+   * (oldest). Numeric parsing handles mixed-precision ISO timestamps correctly
+   * (e.g. "…T01:00:00Z" vs "…T01:00:00.500Z" where localeCompare fails because
+   * '.' < 'Z' lexicographically).
+   */
+  private entryActivityTimestamp(entry: RailEntry): number {
+    let best = entry.state.lastOutputAt ?? 0;
+    const eventMs = entry.metadata.agent?.lastActivityEvent
+      ? Date.parse(entry.metadata.agent.lastActivityEvent)
+      : 0;
+    if (!Number.isNaN(eventMs) && eventMs > best) best = eventMs;
+    const seenMs = entry.metadata.agent?.lastSeen ? Date.parse(entry.metadata.agent.lastSeen) : 0;
+    if (!Number.isNaN(seenMs) && seenMs > best) best = seenMs;
+    return best;
   }
 
   private refresh(): void {
@@ -1363,7 +1523,7 @@ export class TerminalWorkspaceRoot {
 
     // Visibility
     this.refreshPaneVisibility();
-    this.publishCount();
+    this.publishWorkspaceSnapshot(entries);
     this.focusPaletteTarget();
     this.focusRailTarget();
   }
@@ -1552,6 +1712,114 @@ export class TerminalWorkspaceRoot {
     // The rail renders before pane visibility in refresh(), so re-render it
     // once a pane is first shown: its row leaves "Not opened yet".
     if (newlyShown) this.queueRefresh();
+    this.applyPhoneChrome(isNarrow, visibleKeys.size > 0);
+  }
+
+  /**
+   * On a narrow viewport the terminal takes the screen while one is shown:
+   * the rail (the terminal list and Jump to agent) and the app header move
+   * into a drawer that the pane's menu button opens, and each pane shows its
+   * phone header (ScionTerminalPane.phoneChrome). The layout bar is hidden,
+   * since a narrow viewport always shows one pane. With no terminal shown,
+   * the rail stays on screen, as before.
+   */
+  private applyPhoneChrome(isNarrow: boolean, paneShown: boolean): void {
+    for (const pane of this.panes.values()) pane.phoneChrome = isNarrow;
+    // While the workspace is hidden (e.g. switched to chat), close the drawer
+    // without moving <scion-header> out of the rail and back on return, which
+    // would disconnect/reconnect its notification tray twice per round-trip.
+    if (this.element.hidden) {
+      this.drawerOpen = false;
+      this.syncDrawer();
+      this.element.dataset.narrow = String(isNarrow);
+      return;
+    }
+    const drawerMode = isNarrow && paneShown;
+    if (drawerMode !== this.drawerMode) {
+      this.drawerMode = drawerMode;
+      // The slide animates only a toggle, never the switch into drawer mode
+      // (a load, a rotation), which would slide the rail across the terminal.
+      delete this.element.dataset.drawerAnim;
+      // Moving the header disconnects and reconnects it: its notification
+      // tray refetches and restarts its stream, as on any reconnect. That
+      // happens once per switch (a load, a rotation), not per toggle.
+      if (drawerMode) {
+        this.rail.prepend(this.header);
+        requestAnimationFrame(() =>
+          requestAnimationFrame(() => {
+            if (this.drawerMode) this.element.dataset.drawerAnim = 'on';
+          })
+        );
+      } else {
+        this.element.insertBefore(this.header, this.shell);
+        this.drawerOpen = false;
+      }
+    }
+    this.syncDrawer();
+    this.element.dataset.narrow = String(isNarrow);
+  }
+
+  /**
+   * Applies the drawer state: an open drawer is a modal dialog over the
+   * terminal (the pane area and workspace banners are inert behind it); a
+   * closed one is off screen, so nothing in it is focusable or read. Out of
+   * drawer mode the rail is an ordinary landmark again.
+   */
+  private syncDrawer(): void {
+    const open = this.drawerMode && this.drawerOpen;
+    const nextState = this.drawerMode ? (open ? 'open' : 'closed') : 'off';
+    const prevState = this.element.dataset.phoneDrawer;
+    this.element.dataset.phoneDrawer = nextState;
+    if (prevState !== undefined && prevState !== nextState && !this.placeMenu.hidden) {
+      this.closePlaceMenu();
+    }
+    this.rail.inert = this.drawerMode && !open;
+    if (this.paneArea) this.paneArea.inert = open;
+    this.testHubBannerHost.inert = open;
+    this.viewAsMemberBannerHost.inert = open;
+    if (open) {
+      this.rail.setAttribute('role', 'dialog');
+      this.rail.setAttribute('aria-modal', 'true');
+      this.rail.setAttribute('aria-label', 'Terminals');
+    } else {
+      this.rail.removeAttribute('role');
+      this.rail.removeAttribute('aria-modal');
+      this.rail.setAttribute('aria-label', 'Open terminal sessions');
+    }
+    for (const pane of this.panes.values()) pane.drawerOpen = open;
+  }
+
+  /**
+   * Opens or closes the phone drawer. A close returns focus to the shown
+   * pane's menu button unless the caller moves it itself (a rail pick
+   * focuses the picked terminal).
+   */
+  private setDrawerOpen(open: boolean, returnFocus = true): void {
+    if (!this.drawerMode || open === this.drawerOpen) return;
+    this.drawerOpen = open;
+    if (open) {
+      // Off the terminal first: on a phone that also lowers the keyboard.
+      // xterm's helper textarea lives inside <scion-terminal-pane>'s shadow
+      // root, so blur the deep active element rather than the shadow host.
+      if (this.paneArea?.contains(document.activeElement)) {
+        const active = deepActiveElement();
+        if (active instanceof HTMLElement) active.blur();
+      }
+    }
+    this.syncDrawer();
+    if (open) {
+      const current =
+        this.railList.querySelector<HTMLElement>('[aria-current="page"]') ??
+        this.railList.querySelector<HTMLElement>('.terminal-rail-select');
+      (current ?? this.railFooter.querySelector<HTMLElement>('button'))?.focus();
+    } else if (returnFocus) {
+      this.shownPane()?.focusMenuButton();
+    }
+  }
+
+  private shownPane(): ScionTerminalPane | undefined {
+    for (const pane of this.panes.values()) if (!pane.hidden) return pane;
+    return undefined;
   }
 
   private restoreRailFocus(focusedId: string): void {
@@ -1606,14 +1874,14 @@ export class TerminalWorkspaceRoot {
 
     this.bulkReconnect.type = 'button';
     this.bulkReconnect.className = 'terminal-bulk-action terminal-bulk-reconnect';
-    this.bulkReconnect.innerHTML = '<sl-icon name="arrow-repeat"></sl-icon>';
+    this.bulkReconnect.replaceChildren(createSlIcon('arrow-repeat'));
     this.bulkReconnect.addEventListener('click', () => {
       if (!isBulkActionDisabled(this.bulkReconnect)) this.reconnectAll();
     });
 
     this.bulkRemove.type = 'button';
     this.bulkRemove.className = 'terminal-bulk-action terminal-bulk-remove';
-    this.bulkRemove.innerHTML = '<sl-icon name="trash"></sl-icon>';
+    this.bulkRemove.replaceChildren(createSlIcon('trash'));
     this.bulkRemove.addEventListener('click', () => {
       if (!isBulkActionDisabled(this.bulkRemove)) void this.removeAllInactive();
     });
@@ -1853,7 +2121,7 @@ export class TerminalWorkspaceRoot {
     reconnect.setAttribute('aria-label', `Reconnect ${agentName}`);
     reconnect.dataset.railFocusId = `${entry.state.key}:reconnect`;
     reconnect.title = 'Reconnect';
-    reconnect.innerHTML = '<sl-icon name="arrow-clockwise"></sl-icon>';
+    reconnect.replaceChildren(createSlIcon('arrow-clockwise'));
     reconnect.disabled = !canReconnectEntry(entry);
     reconnect.addEventListener('click', (event) => {
       event.stopPropagation();
@@ -1865,7 +2133,7 @@ export class TerminalWorkspaceRoot {
     close.setAttribute('aria-label', `Close ${agentName}`);
     close.dataset.railFocusId = `${entry.state.key}:close`;
     close.title = 'Close';
-    close.innerHTML = '<sl-icon name="x-circle"></sl-icon>';
+    close.replaceChildren(createSlIcon('x-circle'));
     close.addEventListener('click', (event) => {
       event.stopPropagation();
       this.removeEntry(entry);
@@ -1894,7 +2162,7 @@ export class TerminalWorkspaceRoot {
     placeBtn.setAttribute('aria-label', `Place ${agentName} in pane`);
     placeBtn.dataset.railFocusId = `${entry.state.key}:place`;
     placeBtn.title = 'Place in pane…';
-    placeBtn.innerHTML = '<sl-icon name="grid"></sl-icon>';
+    placeBtn.replaceChildren(createSlIcon('grid'));
     placeBtn.addEventListener('click', (event) => {
       event.stopPropagation();
       this.openPlaceMenu(entry.state.key, agentName, placeBtn);
@@ -1913,6 +2181,7 @@ export class TerminalWorkspaceRoot {
    * terminal — see {@link focusRailTarget}.
    */
   private openSessionRoute(entry: RailEntry): void {
+    this.setDrawerOpen(false, false);
     this.placeInNextFreeSlot(entry.state.key);
     this.railFocusAgentId = entry.state.agentId;
     this.dispatchNavigation(`/terminals/${entry.state.agentId}`);
@@ -2078,6 +2347,7 @@ export class TerminalWorkspaceRoot {
 
     if (event.key === 'Escape') {
       event.preventDefault();
+      event.stopPropagation();
       this.closePlaceMenu();
       return;
     }
@@ -2096,12 +2366,71 @@ export class TerminalWorkspaceRoot {
     }
   }
 
-  private publishCount(): void {
-    window.dispatchEvent(
-      new CustomEvent<TerminalSessionCountDetail>(TERMINAL_SESSION_COUNT_EVENT, {
-        detail: { count: this.entries.size },
-      })
-    );
+  /**
+   * Handles a selection from the header's Terminals dropdown: places an
+   * existing rail session into the next free multi-pane slot (matching a rail
+   * click) and moves keyboard focus into that agent's pane once visible.
+   */
+  private readonly handleDropdownSelect = (event: Event): void => {
+    const agentId = (event as CustomEvent<TerminalDropdownSelectDetail>).detail?.agentId;
+    if (!agentId) return;
+    this.setDrawerOpen(false, false);
+    const key = this.findSessionKeyByAgentId(agentId);
+    if (key) {
+      this.placeInNextFreeSlot(key);
+    }
+    this.railFocusAgentId = agentId;
+    this.focusRailTarget();
+  };
+
+  /**
+   * Resolves the current focused agent inside the terminal workspace:
+   * - when zoomed: the zoomed pane's agent;
+   * - when a single pane is effectively shown (single preset or narrow viewport):
+   *   that single visible slot's agent;
+   * - in a multi-pane grid: `lastFocusedPaneSessionKey`'s agent when that key is
+   *   currently in the visible slots, or null when no visible pane has focus.
+   */
+  private getFocusedAgentId(): string | null {
+    const zoomedKey = this.layoutManager.getZoomed();
+    if (zoomedKey) {
+      return this.entries.get(zoomedKey)?.state.agentId ?? null;
+    }
+    const state = this.layoutManager.getState();
+    if (this.isSinglePaneView()) {
+      const activeSlots = this.getActivePresetSlots(state.active);
+      const firstOccupied = activeSlots.find((s) => s !== null) ?? null;
+      return firstOccupied ? (this.entries.get(firstOccupied)?.state.agentId ?? null) : null;
+    }
+    const visibleSlots = this.layoutManager.getVisibleSlots();
+    if (this.lastFocusedPaneSessionKey && visibleSlots.includes(this.lastFocusedPaneSessionKey)) {
+      return this.entries.get(this.lastFocusedPaneSessionKey)?.state.agentId ?? null;
+    }
+    return null;
+  }
+
+  private publishWorkspaceSnapshot(sortedEntries?: readonly RailEntry[]): void {
+    let entries: readonly RailEntry[];
+    if (sortedEntries) {
+      entries = sortedEntries;
+    } else {
+      const copy = [...this.entries.values()];
+      this.sortEntries(copy);
+      entries = copy;
+    }
+    const sessions: TerminalSessionSummary[] = entries.map((entry) => {
+      const agent = entry.metadata.agent ?? entry.state.agent;
+      return {
+        agentId: entry.state.agentId,
+        name: agent?.name || entry.state.agentId,
+        dot: connectionDot(entry, !this.shownKeys.has(entry.state.key)),
+      };
+    });
+    publishTerminalWorkspaceSnapshot({
+      count: this.entries.size,
+      sessions,
+      focusedAgentId: this.getFocusedAgentId(),
+    });
   }
 
   // ── URL layout sync (#1715) ─────────────────────────────────────────────
@@ -2197,14 +2526,36 @@ export class TerminalWorkspaceRoot {
       #terminal-workspace > scion-header {
         padding-inline: 1.5rem;
       }
-      .terminal-test-hub-banner {
+      /* The header in the phone drawer (applyPhoneChrome). The rail owns the
+         top and left safe-area insets, so zero the header's own insets here to
+         avoid doubling them under viewport-fit=cover. */
+      #terminal-workspace .terminal-rail > scion-header {
+        padding-top: 0;
+        padding-inline: 1rem;
+        --scion-header-inset-left: 0px;
         flex-shrink: 0;
       }
-      .terminal-test-hub-banner sl-alert.test-hub-banner {
+      .terminal-test-hub-banner,
+      .terminal-view-as-member-banner {
+        flex-shrink: 0;
+      }
+      .terminal-test-hub-banner sl-alert.test-hub-banner,
+      .terminal-view-as-member-banner sl-alert.view-as-member-banner {
         display: block;
       }
-      .terminal-test-hub-banner sl-alert.test-hub-banner::part(base) {
+      .terminal-test-hub-banner sl-alert.test-hub-banner::part(base),
+      .terminal-view-as-member-banner sl-alert.view-as-member-banner::part(base) {
         border-radius: 0;
+      }
+      .terminal-view-as-member-banner .view-as-member-banner-body {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        flex-wrap: wrap;
+      }
+      .terminal-view-as-member-banner .view-as-member-exit-btn {
+        flex-shrink: 0;
       }
       .terminal-workspace-shell {
         flex: 1;
@@ -2328,7 +2679,7 @@ export class TerminalWorkspaceRoot {
         gap: 0.5rem;
         padding: 0 0.625rem;
         border: 0;
-        border-radius: 6px;
+        border-radius: calc(var(--scion-radius) * 0.75);
         background: transparent;
         color: var(--scion-text, #1e293b);
         font: inherit;
@@ -2380,7 +2731,7 @@ export class TerminalWorkspaceRoot {
         grid-template-columns: auto minmax(0, 1fr) auto;
         align-items: center;
         gap: 0.25rem;
-        border-radius: 6px;
+        border-radius: calc(var(--scion-radius) * 0.75);
       }
       .terminal-rail-item[data-dragging='true'] {
         opacity: 0.5;
@@ -2416,24 +2767,24 @@ export class TerminalWorkspaceRoot {
       .terminal-rail-select:focus-visible {
         outline: none;
         background: var(--scion-bg-subtle, #f1f5f9);
-        border-radius: 6px;
+        border-radius: calc(var(--scion-radius) * 0.75);
       }
       .terminal-connection-dot {
         width: 0.625rem;
         height: 0.625rem;
         border-radius: 50%;
         margin-top: 0.25rem;
-        background: #94a3b8;
+        background: var(--scion-text-disabled, #94a3b8);
         flex: 0 0 auto;
       }
       .terminal-rail-item[data-dot='green'] .terminal-connection-dot {
-        background: #22c55e;
+        background: var(--scion-status-success, #22c55e);
       }
       .terminal-rail-item[data-dot='red'] .terminal-connection-dot {
-        background: #ef4444;
+        background: var(--scion-status-danger, #ef4444);
       }
       .terminal-rail-item[data-dot='amber'] .terminal-connection-dot {
-        background: #f59e0b;
+        background: var(--scion-status-warning, #f59e0b);
       }
       /* Not opened yet: a hollow neutral ring, distinct from solid grey. */
       .terminal-rail-item[data-dot='neutral'] .terminal-connection-dot {
@@ -2475,7 +2826,7 @@ export class TerminalWorkspaceRoot {
         border: 0;
         background: transparent;
         color: var(--scion-text-muted, #64748b);
-        border-radius: 4px;
+        border-radius: var(--scion-radius-sm);
         cursor: pointer;
       }
       .terminal-icon-action:hover,
@@ -2513,7 +2864,7 @@ export class TerminalWorkspaceRoot {
         font-size: 0.75rem;
         padding: 0.25rem 0.5rem;
         border: 1px solid var(--scion-border, #e2e8f0);
-        border-radius: 4px;
+        border-radius: var(--scion-radius-sm);
         background: transparent;
         color: var(--scion-text-muted, #64748b);
         cursor: pointer;
@@ -2536,7 +2887,7 @@ export class TerminalWorkspaceRoot {
         padding: 0.25rem 0.5rem;
         margin-left: auto;
         border: 1px solid var(--scion-border, #e2e8f0);
-        border-radius: 4px;
+        border-radius: var(--scion-radius-sm);
         background: transparent;
         color: var(--scion-text-muted, #64748b);
         cursor: pointer;
@@ -2567,7 +2918,7 @@ export class TerminalWorkspaceRoot {
         min-height: 0;
         min-width: 0;
         border: 1px solid #333;
-        border-radius: 4px;
+        border-radius: var(--scion-radius-sm);
       }
       /* Focus outline only in multi-pane layouts — in single-pane mode focus
          is implicit and the outline is visual noise (#1716). */
@@ -2583,7 +2934,7 @@ export class TerminalWorkspaceRoot {
         align-items: center;
         justify-content: center;
         border: 2px dashed var(--scion-border, #e2e8f0);
-        border-radius: 8px;
+        border-radius: var(--scion-radius);
         margin: 4px;
         color: var(--scion-text-muted, #64748b);
         font-size: 0.875rem;
@@ -2622,7 +2973,7 @@ export class TerminalWorkspaceRoot {
         min-width: 12rem;
         background: var(--scion-surface, #fff);
         border: 1px solid var(--scion-border, #e2e8f0);
-        border-radius: 6px;
+        border-radius: calc(var(--scion-radius) * 0.75);
         box-shadow: 0 4px 12px rgba(0,0,0,0.1);
         padding: 0.25rem;
       }
@@ -2636,7 +2987,7 @@ export class TerminalWorkspaceRoot {
         color: var(--scion-text, #1e293b);
         font-size: 0.8125rem;
         cursor: pointer;
-        border-radius: 4px;
+        border-radius: var(--scion-radius-sm);
       }
       .terminal-place-menu-item:hover,
       .terminal-place-menu-item:focus-visible {
@@ -2670,7 +3021,7 @@ export class TerminalWorkspaceRoot {
         max-width: 18rem;
         padding: 0.6rem 0.75rem;
         border: 1px solid var(--scion-border, #cbd5e1);
-        border-radius: 0.375rem;
+        border-radius: calc(var(--scion-radius) * 0.75);
         background: var(--scion-surface, #ffffff);
         color: var(--scion-text, #0f172a);
         font-size: 0.875rem;
@@ -2685,7 +3036,7 @@ export class TerminalWorkspaceRoot {
         z-index: 2;
         padding: 0.4rem 0.9rem;
         border: 1px solid var(--scion-border, #cbd5e1);
-        border-radius: 0.375rem;
+        border-radius: calc(var(--scion-radius) * 0.75);
         background: var(--scion-surface, #ffffff);
         color: var(--scion-text, #0f172a);
         font: inherit;
@@ -2714,6 +3065,64 @@ export class TerminalWorkspaceRoot {
           border-right: 0;
           border-bottom: 1px solid var(--scion-border, #e2e8f0);
         }
+        /* A narrow viewport always shows one pane, so the presets do nothing. */
+        #terminal-workspace .terminal-layout-bar {
+          display: none;
+        }
+      }
+      .terminal-drawer-scrim {
+        display: none;
+      }
+      /* Phone drawer (applyPhoneChrome): the terminal fills the shell; the
+         rail, with the app header on top, slides in over it. */
+      #terminal-workspace[data-phone-drawer='closed'] .terminal-workspace-shell,
+      #terminal-workspace[data-phone-drawer='open'] .terminal-workspace-shell {
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-rows: minmax(0, 1fr);
+      }
+      #terminal-workspace[data-phone-drawer='closed'] .terminal-rail,
+      #terminal-workspace[data-phone-drawer='open'] .terminal-rail {
+        position: fixed;
+        z-index: 40;
+        top: 0;
+        bottom: 0;
+        left: 0;
+        width: min(88vw, 24rem);
+        height: var(--scion-app-height, 100dvh);
+        padding-top: env(safe-area-inset-top, 0px);
+        padding-bottom: env(safe-area-inset-bottom, 0px);
+        padding-left: env(safe-area-inset-left, 0px);
+        box-sizing: border-box;
+        background: var(--scion-surface, var(--scion-bg, #ffffff));
+        border-right: 1px solid var(--scion-border, #e2e8f0);
+        border-bottom: 0;
+        box-shadow: 0 0 24px rgba(15, 23, 42, 0.25);
+        transform: translateX(-100%);
+        visibility: hidden;
+      }
+      #terminal-workspace[data-drawer-anim='on'][data-phone-drawer='closed'] .terminal-rail {
+        transition:
+          transform 0.2s ease,
+          visibility 0s linear 0.2s;
+      }
+      #terminal-workspace[data-phone-drawer='open'] .terminal-rail {
+        transform: none;
+        visibility: visible;
+      }
+      #terminal-workspace[data-drawer-anim='on'][data-phone-drawer='open'] .terminal-rail {
+        transition: transform 0.2s ease;
+      }
+      #terminal-workspace[data-phone-drawer='open'] .terminal-drawer-scrim {
+        display: block;
+        position: fixed;
+        inset: 0;
+        z-index: 39;
+        background: rgba(15, 23, 42, 0.45);
+      }
+      @media (prefers-reduced-motion: reduce) {
+        #terminal-workspace .terminal-rail {
+          transition: none !important;
+        }
       }
       /* While an on-screen keyboard is up (ptone/scion#5059) the screen is
          the terminal and the keyboard. client/viewport.ts detects the
@@ -2723,8 +3132,9 @@ export class TerminalWorkspaceRoot {
          what is left through their own ResizeObserver. Nothing hidden here holds a text field, so
          hiding it cannot blur the field that raised the keyboard. */
       html[data-keyboard='open'] #terminal-workspace > .terminal-test-hub-banner,
+      html[data-keyboard='open'] #terminal-workspace > .terminal-view-as-member-banner,
       html[data-keyboard='open'] #terminal-workspace > scion-header,
-      html[data-keyboard='open'] #terminal-workspace .terminal-rail,
+      html[data-keyboard='open'] #terminal-workspace:not([data-phone-drawer='open']) .terminal-rail,
       html[data-keyboard='open'] #terminal-workspace .terminal-layout-bar {
         display: none;
       }

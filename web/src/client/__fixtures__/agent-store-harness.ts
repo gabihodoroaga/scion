@@ -104,7 +104,7 @@ export function agent(id: string, extra: Partial<Agent> = {}): Agent {
     phase: 'running',
     activity: 'idle',
     ...extra,
-  } as Agent;
+  };
 }
 
 interface Gate {
@@ -193,6 +193,8 @@ export const COMPACT_KEYS = [
   'labels',
   'phase',
   'activity',
+  'suspendReason',
+  'suspendPolicy',
   'containerStatus',
   'message',
   'messageMode',

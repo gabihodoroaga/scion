@@ -38,18 +38,6 @@ func clearAmbientGCPProjectEnv() {
 	hubtestutil.ClearAmbientGCPProjectEnv()
 }
 
-type gitLsRemoteStub = hubtestutil.GitLsRemoteStub
-
-type gitSparseCheckoutStub = hubtestutil.GitSparseCheckoutStub
-
-func installHermeticGitLsRemote() (restore func()) {
-	return hubtestutil.InstallHermeticGitLsRemote()
-}
-
-func installHermeticGitSparseCheckout() (restore func()) {
-	return hubtestutil.InstallHermeticGitSparseCheckout()
-}
-
 type leakGuardResult = hubtestutil.LeakGuardResult
 
 var leakGuardSignatures = hubtestutil.LeakGuardSignatures
@@ -70,7 +58,13 @@ func memGuardUsage() (uint64, string, bool) {
 
 func openTestMemorySQLite(t testing.TB, driver string) *sql.DB {
 	t.Helper()
-	return hubtestutil.OpenTestMemorySQLite(t, driver)
+	db := hubtestutil.OpenTestMemorySQLite(t, driver)
+	if driver == "sqlite" {
+		if _, err := db.Exec(hubtestutil.ConversationsTableDDL); err != nil {
+			t.Fatalf("create conversations table: %v", err)
+		}
+	}
+	return db
 }
 
 func requireUUID(t *testing.T, what, s string) {
@@ -99,16 +93,6 @@ func startMemGuard() (stop func()) {
 }
 
 type storeFaultSwitch = hubtestutil.StoreFaultSwitch
-
-func stubGitLsRemote(t *testing.T, output string) *gitLsRemoteStub {
-	t.Helper()
-	return hubtestutil.StubGitLsRemote(t, output)
-}
-
-func stubGitSparseCheckout(t *testing.T, files map[string]string) *gitSparseCheckoutStub {
-	t.Helper()
-	return hubtestutil.StubGitSparseCheckout(t, files)
-}
 
 type syncBuffer = hubtestutil.SyncBuffer
 

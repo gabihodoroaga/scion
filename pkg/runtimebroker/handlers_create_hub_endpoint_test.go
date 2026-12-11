@@ -359,21 +359,25 @@ func TestResolveProjectSettingsDir(t *testing.T) {
 		}
 	})
 
-	t.Run("project marker file - resolves to the external dir", func(t *testing.T) {
+	t.Run("broker-workspaces record - resolves to the external dir", func(t *testing.T) {
 		home := t.TempDir()
 		t.Setenv("HOME", home)
-		projectDir := filepath.Join(t.TempDir(), "proj")
+		projectDir := filepath.Join(home, ".scion", "projects", "proj")
 		if err := os.MkdirAll(projectDir, 0755); err != nil {
 			t.Fatal(err)
 		}
-		marker := &config.ProjectMarker{ProjectID: "11111111-2222-3333-4444-555555555555", ProjectName: "proj", ProjectSlug: "proj"}
-		if err := config.WriteProjectMarker(filepath.Join(projectDir, ".scion"), marker); err != nil {
+		const id = "11111111-2222-3333-4444-555555555555"
+		recPath, err := config.BrokerWorkspaceRecordPath("proj")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := config.WriteWorkspaceRecord(recPath, id); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(projectDir, "settings.yaml"), []byte("hub:\n  endpoint: https://root.example.com\n"), 0644); err != nil {
 			t.Fatal(err)
 		}
-		want, err := config.ResolveProjectMarker(filepath.Join(projectDir, ".scion"))
+		want, err := (config.ProjectMarker{ProjectID: id, ProjectSlug: "proj"}).ExternalProjectPath()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -524,6 +528,37 @@ hub:
 		// Non-localhost endpoint should NOT be overridden by ContainerHubEndpoint
 		if got := mgr.lastEnv["SCION_HUB_ENDPOINT"]; got != "https://hub.example.com" {
 			t.Errorf("expected SCION_HUB_ENDPOINT='https://hub.example.com' (non-localhost preserved), got %q", got)
+		}
+	})
+
+	t.Run("configured container endpoint overrides a non-localhost endpoint", func(t *testing.T) {
+		cfg := testServerConfig()
+		cfg.BrokerID = "test-broker-id"
+		cfg.BrokerName = "test-host"
+		cfg.ContainerHubEndpoint = "http://scion-hub.internal:8080"
+		cfg.ContainerHubEndpointConfigured = true
+		cfg.ForceRuntime = "mock"
+
+		mgr := &envCapturingManager{}
+		rt := &runtime.MockRuntime{NameFunc: func() string { return "docker" }}
+		srv := New(cfg, mgr, rt, config.RuntimeBuildRecord{})
+
+		body := `{
+			"name": "test-agent",
+			"hubEndpoint": "https://hub.example.com"
+		}`
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/agents", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+
+		srv.Handler().ServeHTTP(w, req)
+
+		if w.Code != http.StatusCreated {
+			t.Fatalf("expected status %d, got %d: %s", http.StatusCreated, w.Code, w.Body.String())
+		}
+
+		if got := mgr.lastEnv["SCION_HUB_ENDPOINT"]; got != "http://scion-hub.internal:8080" {
+			t.Errorf("expected SCION_HUB_ENDPOINT='http://scion-hub.internal:8080' (configured override), got %q", got)
 		}
 	})
 

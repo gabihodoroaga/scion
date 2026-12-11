@@ -17,7 +17,7 @@
 /**
  * Header Component
  *
- * Provides the top header bar with breadcrumb, user menu, and actions.
+ * Provides the top header bar with page title, user menu, and actions.
  *
  * Three-tier responsive layout:
  *
@@ -39,13 +39,21 @@
  */
 
 import { LitElement, html, css, nothing, type TemplateResult } from 'lit';
+import { syncSingleSelectMenuChecked, type SlCheckboxMenuItem } from '../../utils/menu-checkbox.js';
 import { customElement, property, state } from 'lit/decorators.js';
 
 import type { Project, User } from '../../shared/types.js';
 import { isFeatureEnabled } from '../../utils/feature-flags.js';
 import { TouchPrimaryController } from '../../utils/input-modality.js';
 import { apiFetch } from '../../client/api.js';
-import { TERMINAL_SESSION_COUNT_EVENT } from '../../client/terminal-workspace-events.js';
+import { onCurrentUserUpdated } from '../../client/current-user.js';
+import { openInNewTab } from '../../client/navigation.js';
+import {
+  TERMINAL_SESSION_COUNT_EVENT,
+  getTerminalWorkspaceSnapshot,
+  type TerminalSessionCountDetail,
+  type TerminalSessionSummary,
+} from '../../client/terminal-workspace-events.js';
 import { TRAY_COUNT_EVENT, type TrayCountDetail } from '../../client/tray-count-events.js';
 import {
   CHAT_UNREAD_COUNT_EVENT,
@@ -58,7 +66,13 @@ import {
   isGraphPaletteAvailable,
 } from '../../client/graph-palette-events.js';
 import { touchMenuItemStyles } from './touch-styles.js';
-import './notification-tray.js';
+import { getBranding, getBrandName } from '../../client/branding.js';
+import {
+  brandMarkStyles,
+  observeBranding,
+  renderBrandLogoImages,
+  renderCompactBrandMark,
+} from './brand-mark.js';
 import { isMacPlatform } from '../../utils/platform.js';
 import { hasOpenModalDescendant } from './open-modal.js';
 import {
@@ -122,6 +136,47 @@ const rememberedModePaths = {
   chat: '/chat',
 };
 
+type HeaderTerminalsMenuMod = typeof import('./header-terminals-menu.js');
+let cachedTerminalsMenuMod: HeaderTerminalsMenuMod | null = null;
+let terminalsMenuModPromise: Promise<HeaderTerminalsMenuMod> | null = null;
+
+/** Single-flight lazy loader for the wide Terminals dropdown menu helper. */
+export function preloadHeaderTerminalsMenu(): Promise<HeaderTerminalsMenuMod> {
+  return (terminalsMenuModPromise ??= import('./header-terminals-menu.js').then((m) => {
+    cachedTerminalsMenuMod = m;
+    return m;
+  }));
+}
+
+let notificationTrayLoaded = false;
+let notificationTrayLoadPromise: Promise<unknown> | null = null;
+
+/**
+ * Single-flight lazy loader for `<scion-notification-tray>` (ptone/scion#10290).
+ * Keeps the tray component out of the initial entry bundle (`assets/main.js`)
+ * while upgrading the mounted element as soon as the header connects for a
+ * signed-in user or when the user clicks the bell button.
+ */
+export function preloadNotificationTray(): Promise<unknown> {
+  if (notificationTrayLoaded || customElements.get('scion-notification-tray')) {
+    notificationTrayLoaded = true;
+    return Promise.resolve();
+  }
+  if (!notificationTrayLoadPromise) {
+    const load = import('./notification-tray.js')
+      .then((mod) => {
+        notificationTrayLoaded = true;
+        return mod;
+      })
+      .catch((err) => {
+        if (notificationTrayLoadPromise === load) notificationTrayLoadPromise = null;
+        throw err;
+      });
+    notificationTrayLoadPromise = load;
+  }
+  return notificationTrayLoadPromise;
+}
+
 @customElement('scion-header')
 export class ScionHeader extends LitElement {
   /**
@@ -131,7 +186,7 @@ export class ScionHeader extends LitElement {
   user: User | null = null;
 
   /**
-   * Current page path for breadcrumb
+   * Current page path
    */
   @property({ type: String })
   currentPath = '/';
@@ -140,7 +195,7 @@ export class ScionHeader extends LitElement {
    * Page title to display
    */
   @property({ type: String })
-  pageTitle = 'Dashboard';
+  pageTitle = 'Home';
 
   /**
    * Whether to show the mobile menu button
@@ -153,6 +208,26 @@ export class ScionHeader extends LitElement {
 
   @state()
   private terminalSessionCount = 0;
+
+  @state()
+  private terminalSessions: readonly TerminalSessionSummary[] = [];
+
+  @state()
+  private terminalFocusedAgentId: string | null = null;
+
+  @state()
+  private terminalsMenuMounted = false;
+
+  @state()
+  private narrowTerminalsMounted = false;
+
+  @state()
+  private terminalsMenuOpenScope: string | null = null;
+
+  @state()
+  private terminalsMenuMod: HeaderTerminalsMenuMod | null = cachedTerminalsMenuMod;
+
+  private unsubscribeTerminalsMenu: (() => void) | null = null;
 
   /** Whether a graph view on screen offers the "Jump to agent" palette. */
   @state()
@@ -176,8 +251,32 @@ export class ScionHeader extends LitElement {
   /** Whether the device's primary pointer is touch — hides keyboard-shortcut affordances on the palette button. */
   private touchPrimary = new TouchPrimaryController(this);
 
+  constructor() {
+    super();
+    observeBranding(this);
+  }
+
   static override styles = css`
     ${touchMenuItemStyles}
+    ${brandMarkStyles}
+
+    .header-brand-logo {
+      max-height: 24px;
+      max-width: 140px;
+      object-fit: contain;
+    }
+
+    .chat-brand-badge {
+      font-size: 0.75rem;
+      font-weight: 600;
+      color: var(--scion-text-muted, #64748b);
+      padding: 0.125rem 0.5rem;
+      border-radius: var(--scion-radius-full, 9999px);
+      background: var(--scion-bg-subtle, #f1f5f9);
+      border: 1px solid var(--scion-border, #e2e8f0);
+      line-height: 1.4;
+      white-space: nowrap;
+    }
 
     /* ------------------------------------------------------------------ */
     /* Grid: three-tier responsive                                         */
@@ -191,7 +290,7 @@ export class ScionHeader extends LitElement {
          below what it holds. With minmax(0, 1fr) it could collapse toward
          zero while its flex contents kept full width, and because it is
          justify-self:end the overflow spilled leftward across the centre
-         column — landing the unread badges on top of the "Terminal" label.
+         column — landing the unread badges on top of the "Terminals" label.
          The title column keeps the 0 floor and truncates instead, since it
          is the one element here that can lose characters harmlessly. */
       grid-template-columns: minmax(0, 1fr) auto minmax(max-content, 1fr);
@@ -228,7 +327,7 @@ export class ScionHeader extends LitElement {
       padding: 0.5rem;
       background: transparent;
       border: none;
-      border-radius: 0.375rem;
+      border-radius: calc(var(--scion-radius, 0.5rem) * 0.75);
       cursor: pointer;
       color: var(--scion-text, #1e293b);
     }
@@ -304,7 +403,7 @@ export class ScionHeader extends LitElement {
       gap: 0.25rem;
       padding: 0.25rem;
       border: 1px solid var(--scion-border, #e2e8f0);
-      border-radius: 0.5rem;
+      border-radius: var(--scion-radius, 0.5rem);
       background: var(--scion-bg-subtle, #f1f5f9);
     }
 
@@ -314,7 +413,7 @@ export class ScionHeader extends LitElement {
       gap: 0.375rem;
       padding: 0.5rem 0.75rem;
       border: none;
-      border-radius: 0.375rem;
+      border-radius: calc(var(--scion-radius, 0.5rem) * 0.75);
       background: transparent;
       color: var(--scion-text-muted, #64748b);
       cursor: pointer;
@@ -332,7 +431,7 @@ export class ScionHeader extends LitElement {
 
     .mode-switch button.active {
       background: var(--scion-primary, #3b82f6);
-      color: white;
+      color: var(--scion-primary-text, #ffffff);
     }
 
     .mode-switch button.active:hover {
@@ -346,6 +445,31 @@ export class ScionHeader extends LitElement {
     .mode-label {
       font-size: 0.875rem;
       font-weight: 500;
+    }
+
+    .terminals-split,
+    .terminals-split > sl-tooltip,
+    .terminals-dropdown {
+      display: inline-flex;
+      align-items: stretch;
+    }
+    .terminals-split > sl-tooltip > button {
+      border-radius: calc(var(--scion-radius, 0.5rem) * 0.75) 0 0
+        calc(var(--scion-radius, 0.5rem) * 0.75);
+      padding-right: 0.625rem;
+    }
+    .mode-switch button.terminals-menu-trigger {
+      padding: 0.5rem 0.4375rem;
+      border-radius: 0 calc(var(--scion-radius, 0.5rem) * 0.75)
+        calc(var(--scion-radius, 0.5rem) * 0.75) 0;
+      border-left: 1px solid var(--scion-border, #e2e8f0);
+      gap: 0;
+    }
+    .mode-switch button.terminals-menu-trigger.active {
+      border-left-color: color-mix(in srgb, var(--scion-primary-text, #ffffff) 28%, transparent);
+    }
+    .mode-switch button.terminals-menu-trigger sl-icon {
+      font-size: 0.75rem;
     }
 
     /* ------------------------------------------------------------------ */
@@ -367,10 +491,10 @@ export class ScionHeader extends LitElement {
       min-width: 16px;
       height: 16px;
       padding: 0 4px;
-      border-radius: 8px;
+      border-radius: var(--scion-radius-full, 9999px);
       background: var(--sl-color-danger-600, #dc2626);
       box-shadow: 0 0 0 1px var(--scion-surface, #ffffff);
-      color: #fff;
+      color: var(--sl-color-neutral-0, #fff);
       font-size: 10px;
       font-weight: 600;
       line-height: 16px;
@@ -410,7 +534,7 @@ export class ScionHeader extends LitElement {
       height: 2rem;
       padding: 0;
       border: none;
-      border-radius: 0.375rem;
+      border-radius: calc(var(--scion-radius, 0.5rem) * 0.75);
       background: transparent;
       color: var(--scion-text-muted, #64748b);
       cursor: pointer;
@@ -438,7 +562,9 @@ export class ScionHeader extends LitElement {
        (32px) desktop sizing above does not meet the minimum. Desktop keeps
        the compact sizing to match the other header icon buttons. */
     @media (hover: none) and (pointer: coarse) {
-      .palette-button {
+      .palette-button,
+      .mode-trigger,
+      .mode-switch button.terminals-menu-trigger {
         min-width: 44px;
         min-height: 44px;
       }
@@ -476,7 +602,7 @@ export class ScionHeader extends LitElement {
       align-items: center;
       gap: 0.5rem;
       padding: 0.5rem 1rem;
-      border-radius: 0.5rem;
+      border-radius: var(--scion-radius, 0.5rem);
       background: var(--scion-bg-subtle, #f1f5f9);
       color: var(--scion-text, #1e293b);
       text-decoration: none;
@@ -498,7 +624,7 @@ export class ScionHeader extends LitElement {
       align-items: center;
       gap: 0.5rem;
       padding: 0.5rem 1rem;
-      border-radius: 0.5rem;
+      border-radius: var(--scion-radius, 0.5rem);
       background: transparent;
       color: var(--scion-text-muted, #64748b);
       font-size: 0.875rem;
@@ -538,7 +664,7 @@ export class ScionHeader extends LitElement {
       width: 36px;
       height: 20px;
       background: var(--scion-border, #e2e8f0);
-      border-radius: 10px;
+      border-radius: var(--scion-radius-full, 9999px);
       cursor: pointer;
       transition: background 0.2s ease;
       border: none;
@@ -596,7 +722,7 @@ export class ScionHeader extends LitElement {
       gap: 0.375rem;
       padding: 0.375rem 0.625rem;
       border: 1px solid var(--scion-border, #e2e8f0);
-      border-radius: 0.375rem;
+      border-radius: calc(var(--scion-radius, 0.5rem) * 0.75);
       background: transparent;
       color: var(--scion-text, #1e293b);
       cursor: pointer;
@@ -636,7 +762,7 @@ export class ScionHeader extends LitElement {
       gap: 0.25rem;
       padding: 0.375rem 0.5rem;
       border: 1px solid var(--scion-border, #e2e8f0);
-      border-radius: 0.375rem;
+      border-radius: calc(var(--scion-radius, 0.5rem) * 0.75);
       background: transparent;
       color: var(--scion-text-muted, #64748b);
       cursor: pointer;
@@ -666,7 +792,7 @@ export class ScionHeader extends LitElement {
       width: 8px;
       height: 8px;
       border-radius: 50%;
-      background: var(--scion-danger, #ef4444);
+      background: var(--scion-status-danger, #ef4444);
       pointer-events: none;
     }
 
@@ -682,9 +808,9 @@ export class ScionHeader extends LitElement {
       width: auto;
       height: 16px;
       padding: 0 4px;
-      border-radius: 8px;
+      border-radius: var(--scion-radius-full, 9999px);
       background: var(--sl-color-danger-600, #dc2626);
-      color: white;
+      color: var(--sl-color-neutral-0, #fff);
       font-size: 10px;
       font-weight: 600;
       line-height: 16px;
@@ -701,9 +827,9 @@ export class ScionHeader extends LitElement {
       min-width: 18px;
       height: 18px;
       padding: 0 5px;
-      border-radius: 9px;
+      border-radius: var(--scion-radius-full, 9999px);
       background: var(--scion-primary, #3b82f6);
-      color: #fff;
+      color: var(--scion-primary-text, #ffffff);
       font-size: 0.6875rem;
       font-weight: 700;
       line-height: 1;
@@ -725,9 +851,9 @@ export class ScionHeader extends LitElement {
       align-items: center;
       gap: 0.5rem;
       padding: 0.5rem 1rem;
-      border-radius: 0.5rem;
+      border-radius: var(--scion-radius, 0.5rem);
       background: var(--scion-primary, #3b82f6);
-      color: white;
+      color: var(--scion-primary-text, #ffffff);
       text-decoration: none;
       font-size: 0.875rem;
       font-weight: 500;
@@ -829,19 +955,30 @@ export class ScionHeader extends LitElement {
             `
           : ''}
         ${this.isChatView()
-          ? html`
-              <div class="logo">
-                <div class="logo-icon">🌱</div>
-                <div class="logo-text">
-                  <h1>Scion Chat</h1>
+          ? (() => {
+              const b = getBranding();
+              const hasLogo = Boolean(b?.logoLight || b?.logoDark);
+              return html`
+                <div class="logo">
+                  ${hasLogo
+                    ? html`
+                        ${renderBrandLogoImages('header-brand-logo')}
+                        <span class="chat-brand-badge">Chat</span>
+                      `
+                    : html`
+                        <div class="logo-icon">${renderCompactBrandMark()}</div>
+                        <div class="logo-text">
+                          <h1>${getBrandName()} Chat</h1>
+                        </div>
+                      `}
                 </div>
-              </div>
-            `
+              `;
+            })()
           : html`<h1 class="page-title">${this.pageTitle}</h1>`}
       </div>
 
       <!-- Wide center column: segmented mode switch with labels (>1100px) -->
-      <div class="wide-center">${this.renderModeSwitch()}</div>
+      <div class="wide-center">${this.renderModeSwitch('.wide-center')}</div>
 
       <div class="header-right">
         ${this.renderPaletteButton()}
@@ -867,7 +1004,7 @@ export class ScionHeader extends LitElement {
                       name="question-circle"
                       label="Help"
                       @click=${(): void => {
-                        window.open(DOCS_URL, '_blank', 'noopener,noreferrer');
+                        openInNewTab(DOCS_URL, 'noopener,noreferrer');
                       }}
                     ></sl-icon-button>
                   </sl-tooltip>
@@ -910,7 +1047,9 @@ export class ScionHeader extends LitElement {
 
         <!-- Compact layout (<=1100px): mode segments/dropdown + user dropdown -->
         <div class="compact-right">
-          <div class="compact-mode-segments">${this.renderModeSwitch()}</div>
+          <div class="compact-mode-segments">
+            ${this.renderModeSwitch('.compact-mode-segments')}
+          </div>
           <div class="compact-mode-dropdown">${this.renderModeDropdown()}</div>
           ${this.user
             ? this.renderUserDropdown()
@@ -994,11 +1133,12 @@ export class ScionHeader extends LitElement {
   // =========================================================================
 
   /**
-   * Inline segmented control for switching between Dashboard / Chat /
-   * Terminal modes. Used in the wide center column (with labels) and in
-   * the compact tier (icon-only via CSS).
+   * Inline segmented control for switching between Console / Chat /
+   * Terminals modes. Used in the wide center column (with labels) and in the
+   * compact medium tier (icon-only via CSS), both with the Terminals chevron
+   * split-button.
    */
-  private renderModeSwitch(): TemplateResult {
+  private renderModeSwitch(scope: string): TemplateResult {
     const chatEnabled = isFeatureEnabled(NATIVE_CHAT_FLAG);
 
     const isChat = this.isChatView();
@@ -1010,17 +1150,18 @@ export class ScionHeader extends LitElement {
 
     return html`
       <div class="mode-switch" role="group" aria-label="Switch view">
-        <sl-tooltip content=${withHint('Dashboard', dashboardHint)}>
+        <sl-tooltip content=${withHint('Console', dashboardHint)}>
           <button
             class=${!isChat && !isTerminal ? 'active' : ''}
+            data-mode="dashboard"
             @click=${(): void => {
               void this.handleModeSwitch('dashboard');
             }}
-            aria-label="Dashboard"
+            aria-label="Console"
             aria-keyshortcuts=${dashboardHint?.aria ?? nothing}
           >
-            <sl-icon name="house"></sl-icon>
-            <span class="mode-label">Dashboard</span>
+            <sl-icon name="grid-1x2"></sl-icon>
+            <span class="mode-label">Console</span>
           </button>
         </sl-tooltip>
         ${chatEnabled
@@ -1044,21 +1185,109 @@ export class ScionHeader extends LitElement {
               </sl-tooltip>
             `
           : ''}
-        <sl-tooltip content=${withHint(terminalsLabel, terminalsHint)}>
-          <button
-            class=${isTerminal ? 'active' : ''}
-            @click=${(): void => {
-              void this.handleModeSwitch('terminals');
-            }}
-            aria-label=${terminalsLabel}
-            aria-keyshortcuts=${terminalsHint?.aria ?? nothing}
-          >
-            <sl-icon name="terminal"></sl-icon>
-            <span class="mode-label">Terminal</span>
-          </button>
-        </sl-tooltip>
+        <div class="terminals-split">
+          <sl-tooltip content=${withHint(terminalsLabel, terminalsHint)}>
+            <button
+              class=${isTerminal ? 'active' : ''}
+              data-mode="terminals"
+              @click=${(): void => {
+                void this.handleModeSwitch('terminals');
+              }}
+              aria-label=${terminalsLabel}
+              aria-keyshortcuts=${terminalsHint?.aria ?? nothing}
+            >
+              <sl-icon name="terminal"></sl-icon>
+              <span class="mode-label">Terminals</span>
+            </button>
+          </sl-tooltip>
+          ${this.renderTerminalsDropdown(isTerminal, scope)}
+        </div>
       </div>
     `;
+  }
+
+  private terminalsMenuCtx(): {
+    currentPath: string;
+    userId: string;
+    sessions: readonly TerminalSessionSummary[];
+    focusedAgentId: string | null;
+  } {
+    return {
+      currentPath: this.currentPath,
+      userId: this.user?.id ?? '',
+      sessions: this.terminalSessions,
+      focusedAgentId: this.terminalFocusedAgentId,
+    };
+  }
+
+  private renderTerminalsDropdown(isTerminal: boolean, scope: string): TemplateResult {
+    const mod = this.terminalsMenuMounted ? this.terminalsMenuMod : null;
+    if (mod) {
+      return mod.renderMountedTerminalsDropdown({
+        ...this.terminalsMenuCtx(),
+        isTerminal,
+        open: this.terminalsMenuOpenScope === scope,
+        root: this.shadowRoot,
+        setOpen: (open: boolean): void => {
+          if (open) this.terminalsMenuOpenScope = scope;
+          else if (this.terminalsMenuOpenScope === scope) this.terminalsMenuOpenScope = null;
+        },
+      });
+    }
+    return html`<button
+      type="button"
+      class="terminals-menu-trigger ${isTerminal ? 'active' : ''}"
+      title="Open terminals menu"
+      aria-label="Open terminals menu"
+      aria-haspopup="menu"
+      aria-expanded="false"
+      @click=${(): void => {
+        void this.openTerminalsMenu(scope, 'none');
+      }}
+      @keydown=${(e: KeyboardEvent): void => {
+        const k = e.key;
+        const focus =
+          k === 'Enter' || k === ' ' || k === 'ArrowDown' || k === 'Home'
+            ? 'first'
+            : k === 'ArrowUp' || k === 'End'
+              ? 'last'
+              : null;
+        if (!focus) return;
+        e.preventDefault();
+        void this.openTerminalsMenu(scope, focus);
+      }}
+    >
+      <sl-icon name="chevron-down" aria-hidden="true"></sl-icon>
+    </button>`;
+  }
+
+  private async ensureTerminalsMenuMod(): Promise<HeaderTerminalsMenuMod | null> {
+    const mod = this.terminalsMenuMod ?? (await preloadHeaderTerminalsMenu());
+    if (!this.isConnected) return null;
+    this.terminalsMenuMod = mod;
+    mod.ensureTerminalsMenuStyles(this.shadowRoot);
+    this.unsubscribeTerminalsMenu ??= mod.subscribeCurrentAgentChanges(
+      this.handleCurrentAgentChanged
+    );
+    return mod;
+  }
+
+  private async openTerminalsMenu(
+    scope: string,
+    focusTarget: 'none' | 'first' | 'last'
+  ): Promise<void> {
+    const mod = await this.ensureTerminalsMenuMod();
+    if (!mod) return;
+    this.terminalsMenuMounted = true;
+    this.terminalsMenuOpenScope = scope;
+    await this.updateComplete;
+    mod.syncTerminalsTriggerAria(this.shadowRoot);
+    mod.openMountedTerminalsDropdown(this.shadowRoot, scope, focusTarget);
+  }
+
+  private async openNarrowTerminals(): Promise<void> {
+    const mod = await this.ensureTerminalsMenuMod();
+    if (mod) this.narrowTerminalsMounted = true;
   }
 
   // =========================================================================
@@ -1066,7 +1295,7 @@ export class ScionHeader extends LitElement {
   // =========================================================================
 
   /**
-   * Dropdown for switching between Dashboard / Chat / Terminal modes.
+   * Dropdown for switching between Console / Chat / Terminals modes.
    */
   private renderModeDropdown(): TemplateResult {
     const chatEnabled = isFeatureEnabled(NATIVE_CHAT_FLAG);
@@ -1076,7 +1305,11 @@ export class ScionHeader extends LitElement {
     const isTerminal = this.isTerminalView();
 
     return html`
-      <sl-dropdown>
+      <sl-dropdown
+        @sl-show=${(): void => {
+          void this.openNarrowTerminals();
+        }}
+      >
         <button
           slot="trigger"
           class="mode-trigger"
@@ -1092,16 +1325,16 @@ export class ScionHeader extends LitElement {
           <sl-icon class="caret" name="chevron-down"></sl-icon>
         </button>
         <sl-menu
-          @sl-select=${(e: CustomEvent<{ item: { value: string } }>): void =>
+          @sl-select=${(e: CustomEvent<{ item: SlCheckboxMenuItem }>): void =>
             this.handleModeSelect(e)}
         >
-          <sl-menu-item value="dashboard" ?checked=${!isChat && !isTerminal}>
-            <sl-icon slot="prefix" name="house"></sl-icon>
-            Dashboard ${this.renderMenuShortcutHint('dashboard')}
+          <sl-menu-item type="checkbox" value="dashboard" ?checked=${!isChat && !isTerminal}>
+            <sl-icon slot="prefix" name="grid-1x2"></sl-icon>
+            Console ${this.renderMenuShortcutHint('dashboard')}
           </sl-menu-item>
           ${chatEnabled
             ? html`
-                <sl-menu-item value="chat" ?checked=${isChat}>
+                <sl-menu-item type="checkbox" value="chat" ?checked=${isChat}>
                   <sl-icon slot="prefix" name="chat-dots"></sl-icon>
                   Chat
                   ${this.chatUnreadShown() > 0
@@ -1116,14 +1349,17 @@ export class ScionHeader extends LitElement {
                 </sl-menu-item>
               `
             : ''}
-          <sl-menu-item value="terminals" ?checked=${isTerminal}>
+          <sl-menu-item type="checkbox" value="terminals" ?checked=${isTerminal}>
             <sl-icon slot="prefix" name="terminal"></sl-icon>
-            Terminal
+            Terminals
             ${this.terminalSessionCount > 0
               ? html`<span slot="suffix" class="count-badge">${this.terminalSessionCount}</span>`
               : ''}
             ${this.renderMenuShortcutHint('terminals')}
           </sl-menu-item>
+          ${this.narrowTerminalsMounted && this.terminalsMenuMod
+            ? this.terminalsMenuMod.renderNarrowTerminalsSection(this.terminalsMenuCtx())
+            : nothing}
         </sl-menu>
       </sl-dropdown>
     `;
@@ -1162,15 +1398,24 @@ export class ScionHeader extends LitElement {
   /** Icon and label for the currently active mode. */
   private getCurrentMode(): { icon: string; label: string } {
     if (this.isChatView()) return { icon: 'chat-dots', label: 'Chat' };
-    if (this.isTerminalView()) return { icon: 'terminal', label: 'Terminal' };
-    return { icon: 'house', label: 'Dashboard' };
+    if (this.isTerminalView()) return { icon: 'terminal', label: 'Terminals' };
+    return { icon: 'grid-1x2', label: 'Console' };
   }
 
   /** Handle mode selection from the dropdown menu. */
-  private handleModeSelect(e: CustomEvent<{ item: { value: string } }>): void {
-    const value = e.detail.item.value;
+  private handleModeSelect(e: CustomEvent<{ item: SlCheckboxMenuItem }>): void {
+    const item = e.detail.item;
+    const value = item.value;
     if (value === 'dashboard' || value === 'chat' || value === 'terminals') {
+      const currentMode = this.isChatView()
+        ? 'chat'
+        : this.isTerminalView()
+          ? 'terminals'
+          : 'dashboard';
+      syncSingleSelectMenuChecked(item, value === currentMode);
       void this.handleModeSwitch(value);
+    } else {
+      this.terminalsMenuMod?.selectNarrowTerminalValue(value);
     }
   }
 
@@ -1252,7 +1497,7 @@ export class ScionHeader extends LitElement {
         break;
 
       case 'help':
-        window.open(DOCS_URL, '_blank', 'noopener,noreferrer');
+        openInNewTab(DOCS_URL, 'noopener,noreferrer');
         break;
 
       case 'theme':
@@ -1288,15 +1533,52 @@ export class ScionHeader extends LitElement {
   // ----------------------------------------------------------------------
 
   /**
+   * Loads `<scion-notification-tray>` lazily and hides its internal trigger
+   * button as soon as the upgraded element completes its first render.
+   */
+  private async ensureNotificationTrayLoaded(): Promise<void> {
+    if (!notificationTrayLoaded && !customElements.get('scion-notification-tray')) {
+      try {
+        await preloadNotificationTray();
+      } catch {
+        return;
+      }
+    } else {
+      notificationTrayLoaded = true;
+    }
+    if (!this.isConnected) return;
+    await this.updateComplete;
+    const tray = this.shadowRoot?.querySelector('scion-notification-tray') as
+      | (HTMLElement & { updateComplete?: Promise<boolean> })
+      | null;
+    if (tray?.updateComplete) {
+      await tray.updateComplete;
+    }
+    if (this.isConnected) {
+      this.hideTrayTriggers();
+    }
+  }
+
+  /**
    * Programmatically open the notification tray by clicking its (hidden)
    * trigger button. This reuses the tray's own toggle logic, including the
    * click-outside handler and data refresh.
    */
   private openNotificationTray(): void {
-    const tray = this.shadowRoot?.querySelector('scion-notification-tray');
-    if (!tray) return;
-    const btn = tray.shadowRoot?.querySelector('.bell-btn') as HTMLElement | null;
-    btn?.click();
+    const clickTrayBtn = (): void => {
+      const tray = this.shadowRoot?.querySelector('scion-notification-tray');
+      if (!tray) return;
+      const btn = tray.shadowRoot?.querySelector('.bell-btn') as HTMLElement | null;
+      btn?.click();
+    };
+    if (notificationTrayLoaded || customElements.get('scion-notification-tray')) {
+      notificationTrayLoaded = true;
+      clickTrayBtn();
+      return;
+    }
+    void this.ensureNotificationTrayLoaded().then(() => {
+      if (this.isConnected) clickTrayBtn();
+    });
   }
 
   /**
@@ -1456,10 +1738,19 @@ export class ScionHeader extends LitElement {
       root.setAttribute('data-theme', 'light');
       root.classList.remove('sl-theme-dark');
     }
+    const terminalSnap = getTerminalWorkspaceSnapshot();
+    this.terminalSessionCount = terminalSnap.count;
+    this.terminalSessions = terminalSnap.sessions;
+    this.terminalFocusedAgentId = terminalSnap.focusedAgentId;
     window.addEventListener(
       TERMINAL_SESSION_COUNT_EVENT,
       this.handleTerminalSessionCount as EventListener
     );
+    if (this.terminalsMenuMod && (this.terminalsMenuMounted || this.narrowTerminalsMounted)) {
+      this.unsubscribeTerminalsMenu ??= this.terminalsMenuMod.subscribeCurrentAgentChanges(
+        this.handleCurrentAgentChanged
+      );
+    }
     this.graphPaletteAvailable = isGraphPaletteAvailable();
     window.addEventListener(GRAPH_PALETTE_AVAILABILITY_EVENT, this.handleGraphPaletteAvailability);
     this.rememberModePath();
@@ -1474,14 +1765,29 @@ export class ScionHeader extends LitElement {
     window.addEventListener(VIEW_MODE_SHORTCUTS_CHANGED_EVENT, this.handleViewModeShortcutsChanged);
     window.addEventListener('storage', this.handleViewModeShortcutsStorage);
     window.addEventListener('keydown', this.handleViewModeShortcut, true);
+    this.unsubscribeCurrentUser = onCurrentUserUpdated((u) => {
+      if (this.user && this.user.id === u.id) {
+        this.user = { ...this.user, name: u.displayName };
+      }
+    });
+
+    if (this.user) {
+      void this.ensureNotificationTrayLoaded();
+    }
   }
+
+  private unsubscribeCurrentUser: (() => void) | null = null;
 
   override disconnectedCallback(): void {
     super.disconnectedCallback();
+    this.unsubscribeCurrentUser?.();
+    this.unsubscribeCurrentUser = null;
     window.removeEventListener(
       TERMINAL_SESSION_COUNT_EVENT,
       this.handleTerminalSessionCount as EventListener
     );
+    this.unsubscribeTerminalsMenu?.();
+    this.unsubscribeTerminalsMenu = null;
     window.removeEventListener(
       GRAPH_PALETTE_AVAILABILITY_EVENT,
       this.handleGraphPaletteAvailability
@@ -1510,6 +1816,12 @@ export class ScionHeader extends LitElement {
 
   override updated(changedProperties: Map<string, unknown>): void {
     if (changedProperties.has('currentPath')) this.rememberModePath();
+    if (changedProperties.has('user') && this.user) {
+      void this.ensureNotificationTrayLoaded();
+    }
+    if (this.terminalsMenuMounted) {
+      queueMicrotask(() => this.terminalsMenuMod?.syncTerminalsTriggerAria(this.shadowRoot));
+    }
   }
 
   /**
@@ -1531,8 +1843,26 @@ export class ScionHeader extends LitElement {
   // Event handlers
   // =========================================================================
 
-  private readonly handleTerminalSessionCount = (event: CustomEvent<{ count?: number }>): void => {
-    this.terminalSessionCount = Math.max(0, event.detail?.count ?? 0);
+  private readonly handleTerminalSessionCount = (
+    event: CustomEvent<Partial<TerminalSessionCountDetail>>
+  ): void => {
+    const detail = event.detail;
+    const count = Math.max(0, detail?.count ?? 0);
+    this.terminalSessionCount = count;
+    if (detail && Array.isArray(detail.sessions)) {
+      this.terminalSessions = detail.sessions;
+    } else if (count === 0) {
+      this.terminalSessions = [];
+    }
+    if (detail && 'focusedAgentId' in detail) {
+      this.terminalFocusedAgentId = detail.focusedAgentId ?? null;
+    } else if (count === 0) {
+      this.terminalFocusedAgentId = null;
+    }
+  };
+
+  private readonly handleCurrentAgentChanged = (): void => {
+    this.requestUpdate();
   };
 
   private readonly handleGraphPaletteAvailability = (): void => {

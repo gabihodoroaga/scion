@@ -34,8 +34,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Suspended default agent: the phase gate must persist the row failed,
-// report it in the response, and never dispatch.
+// Suspended default agent: durably queued until resume rather than failed or
+// live-dispatched (ptone/scion#8363).
 func TestUnreachableNC_SuspendedDefault(t *testing.T) {
 	d := &brokerMockDispatcher{}
 	srv, s, topic, _ := unreachableTestSetup(t, "suspended", false, d)
@@ -44,18 +44,14 @@ func TestUnreachableNC_SuspendedDefault(t *testing.T) {
 	if code != http.StatusCreated {
 		t.Fatalf("expected 201, got %d (body=%v)", code, resp)
 	}
-	if m == nil || m.DispatchState != store.MessageDispatchFailed {
-		t.Fatalf("expected row failed, got %+v", m)
+	if m == nil || m.DispatchState != store.MessageDispatchAwaitingSession {
+		t.Fatalf("expected row awaiting_session, got %+v", m)
 	}
-	// The row is born failed, so its reason must survive CreateMessage.
-	if m.DispatchFailureReason == nil || *m.DispatchFailureReason != "Agent unreachable (suspended)" {
-		t.Fatalf("expected row reason %q, got %v", "Agent unreachable (suspended)", m.DispatchFailureReason)
+	if m.HoldKind != store.MessageHoldKindSuspended {
+		t.Fatalf("expected hold_kind=suspended, got %q", m.HoldKind)
 	}
-	if resp["dispatchState"] != "failed" {
-		t.Fatalf("expected response dispatchState=failed, got %v", resp["dispatchState"])
-	}
-	if resp["dispatchFailureCode"] != "agent_unreachable" {
-		t.Fatalf("expected dispatchFailureCode=agent_unreachable, got %v", resp["dispatchFailureCode"])
+	if resp["dispatchState"] != string(store.MessageDispatchAwaitingSession) {
+		t.Fatalf("expected response dispatchState=awaiting_session, got %v", resp["dispatchState"])
 	}
 	if len(d.getMessages()) != 0 {
 		t.Fatalf("expected zero dispatches, got %d", len(d.getMessages()))
@@ -146,6 +142,12 @@ func TestUnreachableNC_DeletedDefault(t *testing.T) {
 	}
 	if resp["dispatchFailureCode"] != "agent_unreachable" {
 		t.Fatalf("expected dispatchFailureCode=agent_unreachable, got %v", resp)
+	}
+	if resp["dispatchFailureReason"] != agentDeletedReason {
+		t.Fatalf("expected dispatchFailureReason=%q, got %v", agentDeletedReason, resp)
+	}
+	if m.DispatchFailureReason == nil || *m.DispatchFailureReason != agentDeletedReason {
+		t.Fatalf("expected row reason %q, got %v", agentDeletedReason, m.DispatchFailureReason)
 	}
 }
 
@@ -332,10 +334,7 @@ func TestUnreachableNC_DM_DeletedPeerAgent(t *testing.T) {
 	if err := s.CreateAgent(ctx, agent); err != nil {
 		t.Fatal(err)
 	}
-	agent.DeletedAt = time.Now()
-	if err := s.UpdateAgent(ctx, agent); err != nil {
-		t.Fatal(err)
-	}
+	markAgentSoftDeletedAt(t, ctx, s, agent.ID, time.Now())
 
 	dmKey := "dm:agent:" + agent.ID + ":user:" + DevUserID
 	setDMConversationID(t, s, dmKey, proj.ID)
@@ -420,7 +419,7 @@ func TestUnreachableNC_DispatchErrorBranch_ResponseReasonSanitizedLikeRow(t *tes
 func TestUnreachableNC_RoutingPlanError_DeletedDefault_NotMislabelledUnreachable(t *testing.T) {
 	d := &brokerMockDispatcher{}
 	srv, s, topic, _ := unreachableTestSetup(t, "running", true, d)
-	srv.store = &errListAgentsStore{Store: s, err: errors.New("list agents: connection reset by peer")}
+	srv.store = newErrListAgentsStore(s, errors.New("list agents: connection reset by peer"))
 
 	code, resp, m := unreachableSend(t, srv, s, topic, "hello")
 	if code != http.StatusCreated {
@@ -438,8 +437,8 @@ func TestUnreachableNC_RoutingPlanError_DeletedDefault_NotMislabelledUnreachable
 	if resp["dispatchFailureCode"] == "agent_unreachable" {
 		t.Fatalf("expected no agent_unreachable code on a routing-plan error, got %v", resp)
 	}
-	if want := agentGoneReason; m.DispatchFailureReason != nil && *m.DispatchFailureReason == want {
-		t.Fatalf("expected the routing-plan error to NOT persist %q, got %+v", want, m)
+	if m.DispatchFailureReason != nil && (*m.DispatchFailureReason == agentGoneReason || *m.DispatchFailureReason == agentDeletedReason) {
+		t.Fatalf("expected the routing-plan error to NOT persist an unreachable reason, got %+v", m)
 	}
 }
 
@@ -461,7 +460,7 @@ func TestUnreachableNC_TransientDefaultLookupError_FallsThroughToHumanToHuman(t 
 	}
 	setTopicConversationID(t, db, s, topicID, proj.ID)
 
-	srv.store = &transientAgentLookupStore{Store: s, failSlug: "ghost-agent", err: errors.New("connection reset by peer")}
+	srv.store = newTransientAgentLookupStore(s, "ghost-agent", errors.New("connection reset by peer"))
 
 	code, resp, m := unreachableSend(t, srv, s, topicID, "hello")
 	if code != http.StatusCreated {
@@ -520,9 +519,11 @@ func dmRefusal(t *testing.T, srv *Server, s store.Store, d *brokerMockDispatcher
 	before := len(d.getMessages())
 	rec := doRequest(t, srv, http.MethodPost, "/api/v1/chat/conversations/"+dmKey+"/messages",
 		map[string]string{"content": "hello"})
-	res, err := s.ListMessages(t.Context(), store.MessageFilter{ThreadID: dmKey}, store.ListOptions{Limit: 10})
-	require.NoError(t, err)
-	require.Empty(t, res.Items, "a refused DM must not persist a message")
+	if convID := testConvIDForKey(t, s, "", dmKey); convID != "" {
+		res, err := s.ListMessages(t.Context(), store.MessageFilter{ConversationID: convID}, store.ListOptions{Limit: 10})
+		require.NoError(t, err)
+		require.Empty(t, res.Items, "a refused DM must not persist a message")
+	}
 	require.Equal(t, before, len(d.getMessages()), "a refused DM must not dispatch")
 	return rec.Code, rec.Body.String()
 }
@@ -541,8 +542,7 @@ func TestUnreachableNC_DM_DeletedAndMissingAgentSameOutcome(t *testing.T) {
 	soft := &store.Agent{ID: tid("dm-soft-gone"), ProjectID: proj.ID, Name: "Soft", Slug: "soft-gone",
 		Phase: "running", OwnerID: DevUserID, CreatedBy: DevUserID}
 	require.NoError(t, s.CreateAgent(ctx, soft))
-	soft.DeletedAt = time.Now()
-	require.NoError(t, s.UpdateAgent(ctx, soft))
+	markAgentSoftDeletedAt(t, ctx, s, soft.ID, time.Now())
 
 	hard := &store.Agent{ID: tid("dm-hard-gone"), ProjectID: proj.ID, Name: "Hard", Slug: "hard-gone",
 		Phase: "running", OwnerID: DevUserID, CreatedBy: DevUserID}
@@ -550,9 +550,9 @@ func TestUnreachableNC_DM_DeletedAndMissingAgentSameOutcome(t *testing.T) {
 	require.NoError(t, s.DeleteAgent(ctx, hard.ID))
 
 	softOut := sendDMOutcome(t, srv, s, d, soft.ID)
-	want := dmOutcome{Code: http.StatusCreated, State: store.MessageDispatchFailed, Reason: agentGoneReason,
+	want := dmOutcome{Code: http.StatusCreated, State: store.MessageDispatchFailed, Reason: agentDeletedReason,
 		FailCode: dispatchFailureCodeAgentUnreachable, Type: messages.TypeInstruction,
-		RowState: store.MessageDispatchFailed, RowReason: agentGoneReason}
+		RowState: store.MessageDispatchFailed, RowReason: agentDeletedReason}
 	require.Equal(t, want, softOut, "soft-deleted agent")
 
 	missingCode, missingBody := dmRefusal(t, srv, s, d, tid("dm-never-existed"))
@@ -583,5 +583,5 @@ func TestUnreachableNC_TopicDeletedAndMissingDefaultSameReason(t *testing.T) {
 	require.Equal(t, missingResp["dispatchFailureCode"], deletedResp["dispatchFailureCode"])
 	require.Equal(t, missingRow.DispatchState, deletedRow.DispatchState)
 	require.Equal(t, *missingRow.DispatchFailureReason, *deletedRow.DispatchFailureReason)
-	require.Equal(t, agentGoneReason, *deletedRow.DispatchFailureReason)
+	require.Equal(t, agentDeletedReason, *deletedRow.DispatchFailureReason)
 }

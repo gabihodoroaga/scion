@@ -26,6 +26,8 @@ type Tx struct {
 	AgentDelegatedCredential *AgentDelegatedCredentialClient
 	// AgentDelegationGrant is the client for interacting with the AgentDelegationGrant builders.
 	AgentDelegationGrant *AgentDelegationGrantClient
+	// AgentDeliveryHold is the client for interacting with the AgentDeliveryHold builders.
+	AgentDeliveryHold *AgentDeliveryHoldClient
 	// AgentHold is the client for interacting with the AgentHold builders.
 	AgentHold *AgentHoldClient
 	// AgentIdentityKey is the client for interacting with the AgentIdentityKey builders.
@@ -34,6 +36,8 @@ type Tx struct {
 	AgentLifecycleCursor *AgentLifecycleCursorClient
 	// AgentLifecycleOutbox is the client for interacting with the AgentLifecycleOutbox builders.
 	AgentLifecycleOutbox *AgentLifecycleOutboxClient
+	// AgentReadinessStreak is the client for interacting with the AgentReadinessStreak builders.
+	AgentReadinessStreak *AgentReadinessStreakClient
 	// AgentRecovery is the client for interacting with the AgentRecovery builders.
 	AgentRecovery *AgentRecoveryClient
 	// AgentReincarnation is the client for interacting with the AgentReincarnation builders.
@@ -42,10 +46,14 @@ type Tx struct {
 	AgentServiceAccountAssignment *AgentServiceAccountAssignmentClient
 	// AgentSessionMetrics is the client for interacting with the AgentSessionMetrics builders.
 	AgentSessionMetrics *AgentSessionMetricsClient
+	// AgentSuspendScreen is the client for interacting with the AgentSuspendScreen builders.
+	AgentSuspendScreen *AgentSuspendScreenClient
 	// AllowListEntry is the client for interacting with the AllowListEntry builders.
 	AllowListEntry *AllowListEntryClient
 	// ApiKey is the client for interacting with the ApiKey builders.
 	ApiKey *ApiKeyClient
+	// AppSnapshot is the client for interacting with the AppSnapshot builders.
+	AppSnapshot *AppSnapshotClient
 	// BrokerDispatch is the client for interacting with the BrokerDispatch builders.
 	BrokerDispatch *BrokerDispatchClient
 	// BrokerJoinToken is the client for interacting with the BrokerJoinToken builders.
@@ -64,6 +72,12 @@ type Tx struct {
 	ChatRetentionCursor *ChatRetentionCursorClient
 	// ChatRetentionRun is the client for interacting with the ChatRetentionRun builders.
 	ChatRetentionRun *ChatRetentionRunClient
+	// ChatTriggerBinding is the client for interacting with the ChatTriggerBinding builders.
+	ChatTriggerBinding *ChatTriggerBindingClient
+	// CommandRequest is the client for interacting with the CommandRequest builders.
+	CommandRequest *CommandRequestClient
+	// CommandRun is the client for interacting with the CommandRun builders.
+	CommandRun *CommandRunClient
 	// ConduitPrincipalEpoch is the client for interacting with the ConduitPrincipalEpoch builders.
 	ConduitPrincipalEpoch *ConduitPrincipalEpochClient
 	// ConduitSession is the client for interacting with the ConduitSession builders.
@@ -76,16 +90,24 @@ type Tx struct {
 	Decision *DecisionClient
 	// DecisionAnswer is the client for interacting with the DecisionAnswer builders.
 	DecisionAnswer *DecisionAnswerClient
+	// DecisionFacetEntry is the client for interacting with the DecisionFacetEntry builders.
+	DecisionFacetEntry *DecisionFacetEntryClient
 	// DecisionKeyCounter is the client for interacting with the DecisionKeyCounter builders.
 	DecisionKeyCounter *DecisionKeyCounterClient
+	// DecisionRetentionRun is the client for interacting with the DecisionRetentionRun builders.
+	DecisionRetentionRun *DecisionRetentionRunClient
 	// DelegationAdoption is the client for interacting with the DelegationAdoption builders.
 	DelegationAdoption *DelegationAdoptionClient
 	// DelegationEdge is the client for interacting with the DelegationEdge builders.
 	DelegationEdge *DelegationEdgeClient
+	// DurableQueueItem is the client for interacting with the DurableQueueItem builders.
+	DurableQueueItem *DurableQueueItemClient
 	// EntitlementBinding is the client for interacting with the EntitlementBinding builders.
 	EntitlementBinding *EntitlementBindingClient
 	// EnvVar is the client for interacting with the EnvVar builders.
 	EnvVar *EnvVarClient
+	// ExecRunOutput is the client for interacting with the ExecRunOutput builders.
+	ExecRunOutput *ExecRunOutputClient
 	// ExternalIdentity is the client for interacting with the ExternalIdentity builders.
 	ExternalIdentity *ExternalIdentityClient
 	// GCPServiceAccount is the client for interacting with the GCPServiceAccount builders.
@@ -114,6 +136,12 @@ type Tx struct {
 	IntegrationUpdate *IntegrationUpdateClient
 	// InviteCode is the client for interacting with the InviteCode builders.
 	InviteCode *InviteCodeClient
+	// JiraProjectBinding is the client for interacting with the JiraProjectBinding builders.
+	JiraProjectBinding *JiraProjectBindingClient
+	// JiraProjectLink is the client for interacting with the JiraProjectLink builders.
+	JiraProjectLink *JiraProjectLinkClient
+	// JiraServiceAccount is the client for interacting with the JiraServiceAccount builders.
+	JiraServiceAccount *JiraServiceAccountClient
 	// LaunchReaperState is the client for interacting with the LaunchReaperState builders.
 	LaunchReaperState *LaunchReaperStateClient
 	// LifecycleHook is the client for interacting with the LifecycleHook builders.
@@ -132,6 +160,12 @@ type Tx struct {
 	Message *MessageClient
 	// MessageAddressee is the client for interacting with the MessageAddressee builders.
 	MessageAddressee *MessageAddresseeClient
+	// MessagePolicy is the client for interacting with the MessagePolicy builders.
+	MessagePolicy *MessagePolicyClient
+	// MessagePolicyDecision is the client for interacting with the MessagePolicyDecision builders.
+	MessagePolicyDecision *MessagePolicyDecisionClient
+	// MeterHealth is the client for interacting with the MeterHealth builders.
+	MeterHealth *MeterHealthClient
 	// MutationAudit is the client for interacting with the MutationAudit builders.
 	MutationAudit *MutationAuditClient
 	// NonceCache is the client for interacting with the NonceCache builders.
@@ -144,10 +178,20 @@ type Tx struct {
 	PendingSecret *PendingSecretClient
 	// PolicyBinding is the client for interacting with the PolicyBinding builders.
 	PolicyBinding *PolicyBindingClient
+	// PricingAlias is the client for interacting with the PricingAlias builders.
+	PricingAlias *PricingAliasClient
+	// PricingConfigRevision is the client for interacting with the PricingConfigRevision builders.
+	PricingConfigRevision *PricingConfigRevisionClient
+	// PricingOverride is the client for interacting with the PricingOverride builders.
+	PricingOverride *PricingOverrideClient
 	// Project is the client for interacting with the Project builders.
 	Project *ProjectClient
+	// ProjectAppBinding is the client for interacting with the ProjectAppBinding builders.
+	ProjectAppBinding *ProjectAppBindingClient
 	// ProjectContributor is the client for interacting with the ProjectContributor builders.
 	ProjectContributor *ProjectContributorClient
+	// ProjectGitSSHKey is the client for interacting with the ProjectGitSSHKey builders.
+	ProjectGitSSHKey *ProjectGitSSHKeyClient
 	// ProjectPreStartHook is the client for interacting with the ProjectPreStartHook builders.
 	ProjectPreStartHook *ProjectPreStartHookClient
 	// ProjectSyncState is the client for interacting with the ProjectSyncState builders.
@@ -156,20 +200,36 @@ type Tx struct {
 	ProjectVisitorExclusion *ProjectVisitorExclusionClient
 	// ProjectVisitorRule is the client for interacting with the ProjectVisitorRule builders.
 	ProjectVisitorRule *ProjectVisitorRuleClient
+	// ProjectWorkspaceMigration is the client for interacting with the ProjectWorkspaceMigration builders.
+	ProjectWorkspaceMigration *ProjectWorkspaceMigrationClient
 	// RelayInstance is the client for interacting with the RelayInstance builders.
 	RelayInstance *RelayInstanceClient
 	// RoleBinding is the client for interacting with the RoleBinding builders.
 	RoleBinding *RoleBindingClient
 	// RoleDefinition is the client for interacting with the RoleDefinition builders.
 	RoleDefinition *RoleDefinitionClient
+	// RuleProposal is the client for interacting with the RuleProposal builders.
+	RuleProposal *RuleProposalClient
+	// RunAttribution is the client for interacting with the RunAttribution builders.
+	RunAttribution *RunAttributionClient
 	// RuntimeBroker is the client for interacting with the RuntimeBroker builders.
 	RuntimeBroker *RuntimeBrokerClient
+	// RuntimeOrphan is the client for interacting with the RuntimeOrphan builders.
+	RuntimeOrphan *RuntimeOrphanClient
+	// SCIMToken is the client for interacting with the SCIMToken builders.
+	SCIMToken *SCIMTokenClient
 	// Schedule is the client for interacting with the Schedule builders.
 	Schedule *ScheduleClient
 	// ScheduledEvent is the client for interacting with the ScheduledEvent builders.
 	ScheduledEvent *ScheduledEventClient
+	// ScheduledExecPollCursor is the client for interacting with the ScheduledExecPollCursor builders.
+	ScheduledExecPollCursor *ScheduledExecPollCursorClient
+	// ScheduledExecRun is the client for interacting with the ScheduledExecRun builders.
+	ScheduledExecRun *ScheduledExecRunClient
 	// Secret is the client for interacting with the Secret builders.
 	Secret *SecretClient
+	// SecretRequest is the client for interacting with the SecretRequest builders.
+	SecretRequest *SecretRequestClient
 	// Skill is the client for interacting with the Skill builders.
 	Skill *SkillClient
 	// SkillInjection is the client for interacting with the SkillInjection builders.
@@ -180,6 +240,8 @@ type Tx struct {
 	SkillVersion *SkillVersionClient
 	// SubscriptionTemplate is the client for interacting with the SubscriptionTemplate builders.
 	SubscriptionTemplate *SubscriptionTemplateClient
+	// SystemOneInstance is the client for interacting with the SystemOneInstance builders.
+	SystemOneInstance *SystemOneInstanceClient
 	// Template is the client for interacting with the Template builders.
 	Template *TemplateClient
 	// TestIdentityDelegation is the client for interacting with the TestIdentityDelegation builders.
@@ -192,8 +254,36 @@ type Tx struct {
 	ThreadGroup *ThreadGroupClient
 	// ThreadGroupMember is the client for interacting with the ThreadGroupMember builders.
 	ThreadGroupMember *ThreadGroupMemberClient
+	// TrajectoryHarvest is the client for interacting with the TrajectoryHarvest builders.
+	TrajectoryHarvest *TrajectoryHarvestClient
+	// TrajectorySegment is the client for interacting with the TrajectorySegment builders.
+	TrajectorySegment *TrajectorySegmentClient
+	// Trigger is the client for interacting with the Trigger builders.
+	Trigger *TriggerClient
+	// TriggerEvent is the client for interacting with the TriggerEvent builders.
+	TriggerEvent *TriggerEventClient
+	// TriggerFire is the client for interacting with the TriggerFire builders.
+	TriggerFire *TriggerFireClient
+	// TriggerSubjectClaim is the client for interacting with the TriggerSubjectClaim builders.
+	TriggerSubjectClaim *TriggerSubjectClaimClient
+	// UploadSession is the client for interacting with the UploadSession builders.
+	UploadSession *UploadSessionClient
+	// UsageBudgetState is the client for interacting with the UsageBudgetState builders.
+	UsageBudgetState *UsageBudgetStateClient
+	// UsageEvent is the client for interacting with the UsageEvent builders.
+	UsageEvent *UsageEventClient
+	// UsageGroupBudgetSeed is the client for interacting with the UsageGroupBudgetSeed builders.
+	UsageGroupBudgetSeed *UsageGroupBudgetSeedClient
+	// UsageGroupRollupDaily is the client for interacting with the UsageGroupRollupDaily builders.
+	UsageGroupRollupDaily *UsageGroupRollupDailyClient
 	// UsageReservation is the client for interacting with the UsageReservation builders.
 	UsageReservation *UsageReservationClient
+	// UsageRollupDaily is the client for interacting with the UsageRollupDaily builders.
+	UsageRollupDaily *UsageRollupDailyClient
+	// UsageRollupHourly is the client for interacting with the UsageRollupHourly builders.
+	UsageRollupHourly *UsageRollupHourlyClient
+	// UsageScopeCounterDaily is the client for interacting with the UsageScopeCounterDaily builders.
+	UsageScopeCounterDaily *UsageScopeCounterDailyClient
 	// User is the client for interacting with the User builders.
 	User *UserClient
 	// UserAccessToken is the client for interacting with the UserAccessToken builders.
@@ -202,8 +292,12 @@ type Tx struct {
 	UserDeletion *UserDeletionClient
 	// UserDeletionAgent is the client for interacting with the UserDeletionAgent builders.
 	UserDeletionAgent *UserDeletionAgentClient
+	// UserExecContainer is the client for interacting with the UserExecContainer builders.
+	UserExecContainer *UserExecContainerClient
 	// UserTerminalWorkspace is the client for interacting with the UserTerminalWorkspace builders.
 	UserTerminalWorkspace *UserTerminalWorkspaceClient
+	// WebhookEndpoint is the client for interacting with the WebhookEndpoint builders.
+	WebhookEndpoint *WebhookEndpointClient
 
 	// lazily loaded.
 	client     *Client
@@ -342,16 +436,20 @@ func (tx *Tx) init() {
 	tx.AgentCredential = NewAgentCredentialClient(tx.config)
 	tx.AgentDelegatedCredential = NewAgentDelegatedCredentialClient(tx.config)
 	tx.AgentDelegationGrant = NewAgentDelegationGrantClient(tx.config)
+	tx.AgentDeliveryHold = NewAgentDeliveryHoldClient(tx.config)
 	tx.AgentHold = NewAgentHoldClient(tx.config)
 	tx.AgentIdentityKey = NewAgentIdentityKeyClient(tx.config)
 	tx.AgentLifecycleCursor = NewAgentLifecycleCursorClient(tx.config)
 	tx.AgentLifecycleOutbox = NewAgentLifecycleOutboxClient(tx.config)
+	tx.AgentReadinessStreak = NewAgentReadinessStreakClient(tx.config)
 	tx.AgentRecovery = NewAgentRecoveryClient(tx.config)
 	tx.AgentReincarnation = NewAgentReincarnationClient(tx.config)
 	tx.AgentServiceAccountAssignment = NewAgentServiceAccountAssignmentClient(tx.config)
 	tx.AgentSessionMetrics = NewAgentSessionMetricsClient(tx.config)
+	tx.AgentSuspendScreen = NewAgentSuspendScreenClient(tx.config)
 	tx.AllowListEntry = NewAllowListEntryClient(tx.config)
 	tx.ApiKey = NewApiKeyClient(tx.config)
+	tx.AppSnapshot = NewAppSnapshotClient(tx.config)
 	tx.BrokerDispatch = NewBrokerDispatchClient(tx.config)
 	tx.BrokerJoinToken = NewBrokerJoinTokenClient(tx.config)
 	tx.BrokerReportedRun = NewBrokerReportedRunClient(tx.config)
@@ -361,17 +459,24 @@ func (tx *Tx) init() {
 	tx.ChatLinkCode = NewChatLinkCodeClient(tx.config)
 	tx.ChatRetentionCursor = NewChatRetentionCursorClient(tx.config)
 	tx.ChatRetentionRun = NewChatRetentionRunClient(tx.config)
+	tx.ChatTriggerBinding = NewChatTriggerBindingClient(tx.config)
+	tx.CommandRequest = NewCommandRequestClient(tx.config)
+	tx.CommandRun = NewCommandRunClient(tx.config)
 	tx.ConduitPrincipalEpoch = NewConduitPrincipalEpochClient(tx.config)
 	tx.ConduitSession = NewConduitSessionClient(tx.config)
 	tx.Conversation = NewConversationClient(tx.config)
 	tx.ConversationParticipant = NewConversationParticipantClient(tx.config)
 	tx.Decision = NewDecisionClient(tx.config)
 	tx.DecisionAnswer = NewDecisionAnswerClient(tx.config)
+	tx.DecisionFacetEntry = NewDecisionFacetEntryClient(tx.config)
 	tx.DecisionKeyCounter = NewDecisionKeyCounterClient(tx.config)
+	tx.DecisionRetentionRun = NewDecisionRetentionRunClient(tx.config)
 	tx.DelegationAdoption = NewDelegationAdoptionClient(tx.config)
 	tx.DelegationEdge = NewDelegationEdgeClient(tx.config)
+	tx.DurableQueueItem = NewDurableQueueItemClient(tx.config)
 	tx.EntitlementBinding = NewEntitlementBindingClient(tx.config)
 	tx.EnvVar = NewEnvVarClient(tx.config)
+	tx.ExecRunOutput = NewExecRunOutputClient(tx.config)
 	tx.ExternalIdentity = NewExternalIdentityClient(tx.config)
 	tx.GCPServiceAccount = NewGCPServiceAccountClient(tx.config)
 	tx.GitHubResolutionCache = NewGitHubResolutionCacheClient(tx.config)
@@ -386,6 +491,9 @@ func (tx *Tx) init() {
 	tx.IntegrationConfig = NewIntegrationConfigClient(tx.config)
 	tx.IntegrationUpdate = NewIntegrationUpdateClient(tx.config)
 	tx.InviteCode = NewInviteCodeClient(tx.config)
+	tx.JiraProjectBinding = NewJiraProjectBindingClient(tx.config)
+	tx.JiraProjectLink = NewJiraProjectLinkClient(tx.config)
+	tx.JiraServiceAccount = NewJiraServiceAccountClient(tx.config)
 	tx.LaunchReaperState = NewLaunchReaperStateClient(tx.config)
 	tx.LifecycleHook = NewLifecycleHookClient(tx.config)
 	tx.LifecycleHookAgentPhase = NewLifecycleHookAgentPhaseClient(tx.config)
@@ -395,42 +503,75 @@ func (tx *Tx) init() {
 	tx.MembershipLossCheck = NewMembershipLossCheckClient(tx.config)
 	tx.Message = NewMessageClient(tx.config)
 	tx.MessageAddressee = NewMessageAddresseeClient(tx.config)
+	tx.MessagePolicy = NewMessagePolicyClient(tx.config)
+	tx.MessagePolicyDecision = NewMessagePolicyDecisionClient(tx.config)
+	tx.MeterHealth = NewMeterHealthClient(tx.config)
 	tx.MutationAudit = NewMutationAuditClient(tx.config)
 	tx.NonceCache = NewNonceCacheClient(tx.config)
 	tx.Notification = NewNotificationClient(tx.config)
 	tx.NotificationSubscription = NewNotificationSubscriptionClient(tx.config)
 	tx.PendingSecret = NewPendingSecretClient(tx.config)
 	tx.PolicyBinding = NewPolicyBindingClient(tx.config)
+	tx.PricingAlias = NewPricingAliasClient(tx.config)
+	tx.PricingConfigRevision = NewPricingConfigRevisionClient(tx.config)
+	tx.PricingOverride = NewPricingOverrideClient(tx.config)
 	tx.Project = NewProjectClient(tx.config)
+	tx.ProjectAppBinding = NewProjectAppBindingClient(tx.config)
 	tx.ProjectContributor = NewProjectContributorClient(tx.config)
+	tx.ProjectGitSSHKey = NewProjectGitSSHKeyClient(tx.config)
 	tx.ProjectPreStartHook = NewProjectPreStartHookClient(tx.config)
 	tx.ProjectSyncState = NewProjectSyncStateClient(tx.config)
 	tx.ProjectVisitorExclusion = NewProjectVisitorExclusionClient(tx.config)
 	tx.ProjectVisitorRule = NewProjectVisitorRuleClient(tx.config)
+	tx.ProjectWorkspaceMigration = NewProjectWorkspaceMigrationClient(tx.config)
 	tx.RelayInstance = NewRelayInstanceClient(tx.config)
 	tx.RoleBinding = NewRoleBindingClient(tx.config)
 	tx.RoleDefinition = NewRoleDefinitionClient(tx.config)
+	tx.RuleProposal = NewRuleProposalClient(tx.config)
+	tx.RunAttribution = NewRunAttributionClient(tx.config)
 	tx.RuntimeBroker = NewRuntimeBrokerClient(tx.config)
+	tx.RuntimeOrphan = NewRuntimeOrphanClient(tx.config)
+	tx.SCIMToken = NewSCIMTokenClient(tx.config)
 	tx.Schedule = NewScheduleClient(tx.config)
 	tx.ScheduledEvent = NewScheduledEventClient(tx.config)
+	tx.ScheduledExecPollCursor = NewScheduledExecPollCursorClient(tx.config)
+	tx.ScheduledExecRun = NewScheduledExecRunClient(tx.config)
 	tx.Secret = NewSecretClient(tx.config)
+	tx.SecretRequest = NewSecretRequestClient(tx.config)
 	tx.Skill = NewSkillClient(tx.config)
 	tx.SkillInjection = NewSkillInjectionClient(tx.config)
 	tx.SkillRegistry = NewSkillRegistryClient(tx.config)
 	tx.SkillVersion = NewSkillVersionClient(tx.config)
 	tx.SubscriptionTemplate = NewSubscriptionTemplateClient(tx.config)
+	tx.SystemOneInstance = NewSystemOneInstanceClient(tx.config)
 	tx.Template = NewTemplateClient(tx.config)
 	tx.TestIdentityDelegation = NewTestIdentityDelegationClient(tx.config)
 	tx.TestIdentityLoginCode = NewTestIdentityLoginCodeClient(tx.config)
 	tx.TestInfraMarker = NewTestInfraMarkerClient(tx.config)
 	tx.ThreadGroup = NewThreadGroupClient(tx.config)
 	tx.ThreadGroupMember = NewThreadGroupMemberClient(tx.config)
+	tx.TrajectoryHarvest = NewTrajectoryHarvestClient(tx.config)
+	tx.TrajectorySegment = NewTrajectorySegmentClient(tx.config)
+	tx.Trigger = NewTriggerClient(tx.config)
+	tx.TriggerEvent = NewTriggerEventClient(tx.config)
+	tx.TriggerFire = NewTriggerFireClient(tx.config)
+	tx.TriggerSubjectClaim = NewTriggerSubjectClaimClient(tx.config)
+	tx.UploadSession = NewUploadSessionClient(tx.config)
+	tx.UsageBudgetState = NewUsageBudgetStateClient(tx.config)
+	tx.UsageEvent = NewUsageEventClient(tx.config)
+	tx.UsageGroupBudgetSeed = NewUsageGroupBudgetSeedClient(tx.config)
+	tx.UsageGroupRollupDaily = NewUsageGroupRollupDailyClient(tx.config)
 	tx.UsageReservation = NewUsageReservationClient(tx.config)
+	tx.UsageRollupDaily = NewUsageRollupDailyClient(tx.config)
+	tx.UsageRollupHourly = NewUsageRollupHourlyClient(tx.config)
+	tx.UsageScopeCounterDaily = NewUsageScopeCounterDailyClient(tx.config)
 	tx.User = NewUserClient(tx.config)
 	tx.UserAccessToken = NewUserAccessTokenClient(tx.config)
 	tx.UserDeletion = NewUserDeletionClient(tx.config)
 	tx.UserDeletionAgent = NewUserDeletionAgentClient(tx.config)
+	tx.UserExecContainer = NewUserExecContainerClient(tx.config)
 	tx.UserTerminalWorkspace = NewUserTerminalWorkspaceClient(tx.config)
+	tx.WebhookEndpoint = NewWebhookEndpointClient(tx.config)
 }
 
 // txDriver wraps the given dialect.Tx with a nop dialect.Driver implementation.

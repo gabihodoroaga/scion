@@ -27,6 +27,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/storage"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/transfer"
@@ -117,13 +118,13 @@ func refuseTemplateConfigFields(w http.ResponseWriter, config, image json.RawMes
 }
 
 // applyTemplateMetadataUpdate returns a copy of existing with req's metadata
-// (name, slug, display name, description) applied and UpdatedBy set. Every
-// other field, including the derived, content, storage, scope, ownership,
-// inheritance and provenance fields, keeps its stored value.
-func applyTemplateMetadataUpdate(existing *store.Template, req *UpdateTemplateRequest, updatedBy string) store.Template {
+// (name, normalized slug, display name, description) applied and UpdatedBy
+// set. Every other field, including the derived, content, storage, scope,
+// ownership, inheritance and provenance fields, keeps its stored value.
+func applyTemplateMetadataUpdate(existing *store.Template, req *UpdateTemplateRequest, slug, updatedBy string) store.Template {
 	updated := *existing
 	updated.Name = req.Name
-	updated.Slug = req.Slug
+	updated.Slug = slug
 	updated.DisplayName = req.DisplayName
 	updated.Description = req.Description
 	updated.UpdatedBy = updatedBy
@@ -280,7 +281,8 @@ func (s *Server) listTemplatesV2(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx, query := r.Context(), r.URL.Query()
-	filter := store.TemplateFilter{Name: query.Get("name"), Scope: query.Get("scope"), ScopeID: query.Get("scopeId"), ProjectID: query.Get("projectId"), Harness: query.Get("harness"), Status: query.Get("status"), Search: query.Get("search")}
+	rawScopeID := query.Get("scopeId")
+	filter := store.TemplateFilter{Name: query.Get("name"), Scope: query.Get("scope"), ScopeID: rawScopeID, ProjectID: query.Get("projectId"), Harness: query.Get("harness"), Status: query.Get("status"), Search: query.Get("search")}
 	// Normalize a legacy scope name to its canonical form before it drives
 	// the scope switch below or the store filter (ptone/scion#1977).
 	filter.Scope = canonicalResourceScope(filter.Scope)
@@ -321,16 +323,17 @@ func (s *Server) listTemplatesV2(w http.ResponseWriter, r *http.Request) {
 	}
 	identity, cursor := GetIdentityFromContext(ctx), query.Get("cursor")
 	cursorBinding := scopedCursorBinding("templates", filter, identity)
-	wideAccess := s.hasCatalogWideListAccess(ctx, identity, "template", "template.list")
-	authorizeEach := identity != nil && !wideAccess
-	result, err := listAuthorizedOrAll(
-		ctx, identity, cursor, limit, cursorBinding, s.listCursorSealer, authorizeEach,
+	accessScope, err := s.resolveCatalogListScope(ctx, identity, "template", "template.list", "template.read")
+	if err != nil {
+		writeErrorFromErr(w, err, "")
+		return
+	}
+	filter.AccessScope = accessScope
+	result, err := listScopedDirect(
+		ctx, cursor, limit, cursorBinding, s.listCursorSealer,
 		func(ctx context.Context, opts store.ListOptions) (*store.ListResult[store.Template], error) {
 			return s.store.ListTemplates(ctx, filter, opts)
 		},
-		templateResource,
-		func(t *store.Template) string { return authorizedListCursor(t.Created, t.ID, cursorBinding) },
-		s.catalogListReadBatch(identity),
 	)
 	if err != nil {
 		writeErrorFromErr(w, err, "")
@@ -353,9 +356,90 @@ func (s *Server) listTemplatesV2(w http.ResponseWriter, r *http.Request) {
 	}
 	var scopeCap *Capabilities
 	if identity != nil {
-		scopeCap = s.authzService.ComputeScopeCapabilities(ctx, identity, "", "", "template")
+		scopeCap = s.templateListCapabilities(ctx, filter.Scope, rawScopeID, filter.ProjectID)
 	}
 	writeJSON(w, http.StatusOK, ListTemplatesResponse{Templates: templates, NextCursor: nextCursor, TotalCount: totalCount, TotalCountApproximate: totalApprox, Capabilities: scopeCap})
+}
+
+// templateListCapabilities returns the list-level capabilities for a templates
+// list request. "create" is reported when the caller can create a template in
+// at least one scope the request covers: any scope when no scope filter is
+// given, otherwise only the filtered scope (and, for project and user scopes,
+// the filtered scopeId/projectId when one is set). Each scope is checked the
+// same way createTemplateV2 authorizes a create in it, including
+// template.create_global for global scope. Listing is not reported as a
+// capability: a 200 response already means the caller may list.
+func (s *Server) templateListCapabilities(ctx context.Context, scopeFilter, scopeIDFilter, projectIDFilter string) *Capabilities {
+	scopes := []string{scopeFilter}
+	if scopeFilter == "" {
+		scopes = []string{store.TemplateScopeUser, store.TemplateScopeProject, store.TemplateScopeGlobal}
+	}
+	for _, scope := range scopes {
+		if s.canCreateTemplateInScope(ctx, scope, scopeIDFilter, projectIDFilter) {
+			return &Capabilities{Actions: []string{string(ActionCreate)}}
+		}
+	}
+	return &Capabilities{Actions: []string{}}
+}
+
+// canCreateTemplateInScope reports whether the caller in ctx could create a
+// template in scope, following the authorization branches of createTemplateV2.
+func (s *Server) canCreateTemplateInScope(ctx context.Context, scope, scopeID, projectID string) bool {
+	switch scope {
+	case store.TemplateScopeUser:
+		userIdent := GetUserIdentityFromContext(ctx)
+		if userIdent == nil || isFederatedCaller(ctx) {
+			return false
+		}
+		if scopeID != "" && scopeID != userIdent.ID() {
+			return false
+		}
+		return s.authzService.CheckAccess(ctx, userIdent, templateUserScopeResource(userIdent), ActionCreate).Allowed
+	case store.TemplateScopeGlobal:
+		userIdent := GetUserIdentityFromContext(ctx)
+		if userIdent == nil {
+			return false
+		}
+		return s.authzService.CheckAccessWithEvidence(ctx, userIdent,
+			templateScopeResource(store.TemplateScopeGlobal, ""),
+			catalogWriteAction(permissions.ResourceTemplate, store.TemplateScopeGlobal, ActionCreate),
+			hubCollectionEvidence("template.create_global")).Allowed
+	case store.TemplateScopeProject:
+		targetProjectID := scopeID
+		if targetProjectID == "" {
+			targetProjectID = projectID
+		}
+		if agentIdent := GetAgentIdentityFromContext(ctx); agentIdent != nil {
+			own := agentIdent.ProjectID()
+			if own == "" || (targetProjectID != "" && targetProjectID != own) {
+				return false
+			}
+			return s.authzService.CheckAccess(ctx, agentIdent, templateScopeResource(store.TemplateScopeProject, own), ActionCreate).Allowed
+		}
+		userIdent := GetUserIdentityFromContext(ctx)
+		if userIdent == nil {
+			return false
+		}
+		if targetProjectID != "" {
+			return s.authzService.CheckAccess(ctx, userIdent, templateScopeResource(store.TemplateScopeProject, targetProjectID), ActionCreate).Allowed
+		}
+		scopeRes, err := s.authzService.ResolveListScopes(ctx, userIdent, "template.create")
+		if err != nil {
+			return false
+		}
+		if scopeRes.Scopes.IsAll() {
+			return s.authzService.CheckAccessWithEvidence(ctx, userIdent,
+				templateScopeResource(store.TemplateScopeProject, ""),
+				ActionCreate,
+				projectCollectionEvidence("template.create", "_")).Allowed
+		}
+		for _, pid := range scopeRes.Scopes.ProjectIDs() {
+			if s.authzService.CheckAccess(ctx, userIdent, templateScopeResource(store.TemplateScopeProject, pid), ActionCreate).Allowed {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // createTemplateV2 creates a template with optional file upload URLs.
@@ -363,8 +447,7 @@ func (s *Server) createTemplateV2(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
 	var req CreateTemplateRequest
-	if err := readJSON(r, &req); err != nil {
-		BadRequest(w, "Invalid request body: "+err.Error())
+	if !decodeJSONWithLimit(w, r, maxFileManifestBodySize, fileManifestTooLargeMsg, &req) {
 		return
 	}
 	if refuseTemplateConfigFields(w, req.Config, req.Image) {
@@ -405,7 +488,8 @@ func (s *Server) createTemplateV2(w http.ResponseWriter, r *http.Request) {
 	if createScope == "" {
 		createScope = store.TemplateScopeGlobal
 	}
-	if createScope == store.TemplateScopeUser {
+	switch createScope {
+	case store.TemplateScopeUser:
 		userIdent := GetUserIdentityFromContext(ctx)
 		if userIdent == nil {
 			Unauthorized(w)
@@ -418,8 +502,22 @@ func (s *Server) createTemplateV2(w http.ResponseWriter, r *http.Request) {
 		if !s.authorize(w, r, templateUserScopeResource(userIdent), ActionCreate) {
 			return
 		}
-	} else if !s.authorize(w, r, templateScopeResource(createScope, scopeID), ActionCreate) {
-		return
+	case store.TemplateScopeGlobal:
+		if !s.authorizeWithEvidence(w, r,
+			templateScopeResource(store.TemplateScopeGlobal, ""),
+			catalogWriteAction(permissions.ResourceTemplate, store.TemplateScopeGlobal, ActionCreate),
+			hubCollectionEvidence("template.create_global")) {
+			return
+		}
+	default:
+		if !s.authorize(w, r, templateScopeResource(createScope, scopeID), ActionCreate) {
+			return
+		}
+		if agentIdent := GetAgentIdentityFromContext(ctx); agentIdent != nil {
+			if s.agentStandingForbidden(ctx, w, agentIdent.ID()) {
+				return
+			}
+		}
 	}
 
 	// Generate slug from request or name — always sanitize caller-supplied
@@ -433,6 +531,9 @@ func (s *Server) createTemplateV2(w http.ResponseWriter, r *http.Request) {
 	}
 	if slug == "" {
 		BadRequest(w, "invalid slug: name cannot be slugified")
+		return
+	}
+	if s.refuseGlobalTemplateName(ctx, w, createScope, req.Name, slug) {
 		return
 	}
 
@@ -464,8 +565,11 @@ func (s *Server) createTemplateV2(w http.ResponseWriter, r *http.Request) {
 
 	// For user-scoped templates, always set the owner and scope ID from the
 	// authenticated user. ScopeID is forced unconditionally to prevent callers
-	// from injecting another user's ID.
-	if template.Scope == store.TemplateScopeUser {
+	// from injecting another user's ID. Global-scoped templates record
+	// CreatedBy for audit without stamping OwnerID, so the owner relationship
+	// confers no residual write authority on global catalog records.
+	switch template.Scope {
+	case store.TemplateScopeUser:
 		userIdent := GetUserIdentityFromContext(ctx)
 		if userIdent == nil {
 			Unauthorized(w)
@@ -474,6 +578,10 @@ func (s *Server) createTemplateV2(w http.ResponseWriter, r *http.Request) {
 		template.OwnerID = userIdent.ID()
 		template.CreatedBy = userIdent.ID()
 		template.ScopeID = userIdent.ID()
+	case store.TemplateScopeGlobal:
+		if userIdent := GetUserIdentityFromContext(ctx); userIdent != nil {
+			template.CreatedBy = userIdent.ID()
+		}
 	}
 
 	// If no files provided, keep the template in 'pending' status so it
@@ -496,6 +604,15 @@ func (s *Server) createTemplateV2(w http.ResponseWriter, r *http.Request) {
 		template.StorageURI = storage.StorageURIForPath(stor.Bucket(), storagePath)
 	}
 
+	// Refuse overwriting an app-managed template slug in the same project.
+	if template.Scope == store.TemplateScopeProject && template.ScopeID != "" {
+		if existing, err := s.store.GetTemplateBySlug(ctx, template.Slug, template.Scope, template.ScopeID); err == nil && existing != nil {
+			if refuseAppManaged(w, existing.ManagedBy) {
+				return
+			}
+		}
+	}
+
 	// Create the template record
 	if err := s.store.CreateTemplate(ctx, template); err != nil {
 		writeErrorFromErr(w, err, "")
@@ -510,7 +627,7 @@ func (s *Server) createTemplateV2(w http.ResponseWriter, r *http.Request) {
 	// available. Finalize commits them.
 	if len(req.Files) > 0 && stor != nil {
 		uploadID := api.NewUUID()
-		uploadURLs, err := s.generateTemplateUploadURLs(ctx, stor, template, req.Files, uploadID, s.requestBaseURL(r))
+		uploadURLs, err := s.generateTemplateUploadURLs(ctx, stor, template, req.Files, uploadID, s.proxyBaseURL(r))
 		if err == nil {
 			response.UploadURLs = uploadURLs
 			response.UploadID = uploadID
@@ -599,7 +716,7 @@ func (s *Server) getTemplateV2(w http.ResponseWriter, r *http.Request, id string
 	// A denial reads as 404 (ptone/scion#1916), matching the skill fix: a
 	// template a caller may not read must not be distinguishable from one
 	// that does not exist.
-	if !s.authorizeTemplateReadRoute(w, r, template) {
+	if !s.authorizeTemplateReadRoute(w, r, template, true) {
 		return
 	}
 
@@ -625,7 +742,10 @@ func (s *Server) updateTemplateV2(w http.ResponseWriter, r *http.Request, id str
 		return
 	}
 	// SECURITY-GATE: authorize update access to this specific template.
-	if !s.authorize(w, r, templateResource(existing), ActionUpdate) {
+	if !s.authorize(w, r, templateResource(existing), catalogWriteAction(permissions.ResourceTemplate, existing.Scope, ActionUpdate)) {
+		return
+	}
+	if refuseAppManaged(w, existing.ManagedBy) {
 		return
 	}
 
@@ -649,9 +769,14 @@ func (s *Server) updateTemplateV2(w http.ResponseWriter, r *http.Request, id str
 	// the creation audit fields. UpdatedBy comes from the authenticated
 	// caller; the deref is safe because authorize above returns false on a
 	// nil identity.
-	template := applyTemplateMetadataUpdate(existing, &req, GetIdentityFromContext(ctx).ID())
-	if template.Slug == "" {
-		template.Slug = api.Slugify(template.Name)
+	slug, ok := normalizeUpdatedResourceSlug(w, existing.Slug, req.Slug, req.Name)
+	if !ok {
+		return
+	}
+	template := applyTemplateMetadataUpdate(existing, &req, slug, GetIdentityFromContext(ctx).ID())
+	if (template.Slug != existing.Slug || template.Name != existing.Name) &&
+		s.refuseGlobalTemplateName(ctx, w, template.Scope, template.Name, template.Slug) {
+		return
 	}
 
 	if err := s.store.UpdateTemplate(ctx, &template); err != nil {
@@ -676,16 +801,24 @@ func (s *Server) patchTemplateV2(w http.ResponseWriter, r *http.Request, id stri
 		return
 	}
 	// SECURITY-GATE: authorize update access to this specific template.
-	if !s.authorize(w, r, templateResource(existing), ActionUpdate) {
+	if !s.authorize(w, r, templateResource(existing), catalogWriteAction(permissions.ResourceTemplate, existing.Scope, ActionUpdate)) {
+		return
+	}
+	if refuseAppManaged(w, existing.ManagedBy) {
 		return
 	}
 
+	priorSlug, priorName := existing.Slug, existing.Name
 	if !applyResourceMetadataPatch(w, r, resourceMetadataFields{
 		Name:        &existing.Name,
 		Slug:        &existing.Slug,
 		DisplayName: &existing.DisplayName,
 		Description: &existing.Description,
 	}) {
+		return
+	}
+	if (existing.Slug != priorSlug || existing.Name != priorName) &&
+		s.refuseGlobalTemplateName(ctx, w, existing.Scope, existing.Name, existing.Slug) {
 		return
 	}
 
@@ -722,7 +855,8 @@ func (s *Server) deleteTemplateV2(w http.ResponseWriter, r *http.Request, id str
 			writeError(w, http.StatusUnauthorized, "unauthorized", "Authentication required", nil)
 			return
 		}
-		decision := s.authzService.CheckAccess(ctx, userIdent, templateScopeResource(store.TemplateScopeGlobal, ""), ActionDelete)
+		decision := s.authzService.CheckAccess(ctx, userIdent, templateResource(existing),
+			catalogWriteAction(permissions.ResourceTemplate, existing.Scope, ActionDelete))
 		if !decision.Allowed {
 			writeError(w, http.StatusForbidden, ErrCodeForbidden, "You do not have permission to delete global resources", nil)
 			return
@@ -768,6 +902,9 @@ func (s *Server) deleteTemplateV2(w http.ResponseWriter, r *http.Request, id str
 			return
 		}
 	}
+	if refuseAppManaged(w, existing.ManagedBy) {
+		return
+	}
 
 	// If deleteFiles is true and we have storage, delete the files
 	if deleteFiles && existing.StoragePath != "" {
@@ -807,8 +944,16 @@ func (s *Server) handleTemplateUpload(w http.ResponseWriter, r *http.Request, id
 	}
 
 	// SECURITY-GATE: authorize update access to this template (upload mutates content).
-	if !s.authorize(w, r, templateResource(template), ActionUpdate) {
+	if !s.authorize(w, r, templateResource(template), catalogWriteAction(permissions.ResourceTemplate, template.Scope, ActionUpdate)) {
 		return
+	}
+	if refuseAppManaged(w, template.ManagedBy) {
+		return
+	}
+	if agentIdent := GetAgentIdentityFromContext(ctx); agentIdent != nil {
+		if s.agentStandingForbidden(ctx, w, agentIdent.ID()) {
+			return
+		}
 	}
 
 	stor := s.GetStorage()
@@ -818,8 +963,7 @@ func (s *Server) handleTemplateUpload(w http.ResponseWriter, r *http.Request, id
 	}
 
 	var req UploadRequest
-	if err := readJSON(r, &req); err != nil {
-		BadRequest(w, "Invalid request body: "+err.Error())
+	if !decodeJSONWithLimit(w, r, maxFileManifestBodySize, fileManifestTooLargeMsg, &req) {
 		return
 	}
 
@@ -838,7 +982,7 @@ func (s *Server) handleTemplateUpload(w http.ResponseWriter, r *http.Request, id
 	// them and commits (ptone/scion#4221). Local-storage URLs point at the
 	// hub's raw file endpoint with ?uploadId=, which stages only.
 	uploadID := api.NewUUID()
-	uploadURLs, err := s.generateTemplateUploadURLs(ctx, stor, template, req.Files, uploadID, s.requestBaseURL(r))
+	uploadURLs, err := s.generateTemplateUploadURLs(ctx, stor, template, req.Files, uploadID, s.proxyBaseURL(r))
 	if err != nil {
 		if writeInvalidFilePathError(w, err) {
 			return
@@ -880,7 +1024,10 @@ func (s *Server) handleTemplateFinalize(w http.ResponseWriter, r *http.Request, 
 	}
 
 	// SECURITY-GATE: authorize update access to this template (finalize mutates state).
-	if !s.authorize(w, r, templateResource(template), ActionUpdate) {
+	if !s.authorize(w, r, templateResource(template), catalogWriteAction(permissions.ResourceTemplate, template.Scope, ActionUpdate)) {
+		return
+	}
+	if refuseAppManaged(w, template.ManagedBy) {
 		return
 	}
 
@@ -891,8 +1038,7 @@ func (s *Server) handleTemplateFinalize(w http.ResponseWriter, r *http.Request, 
 	}
 
 	var req FinalizeRequest
-	if err := readJSON(r, &req); err != nil {
-		BadRequest(w, "Invalid request body: "+err.Error())
+	if !decodeJSONWithLimit(w, r, maxFileManifestBodySize, fileManifestTooLargeMsg, &req) {
 		return
 	}
 
@@ -932,6 +1078,9 @@ func (s *Server) handleTemplateDownload(w http.ResponseWriter, r *http.Request, 
 		MethodNotAllowed(w, http.MethodGet)
 		return
 	}
+	if !checkAgentReadScope(w, r) {
+		return
+	}
 
 	ctx := r.Context()
 
@@ -943,7 +1092,11 @@ func (s *Server) handleTemplateDownload(w http.ResponseWriter, r *http.Request, 
 
 	// SECURITY-GATE: authorize read access to this template's files. A
 	// denial reads as 404 (ptone/scion#1916), matching getTemplateV2.
-	if !s.authorizeTemplateReadRoute(w, r, template) {
+	if !s.authorizeTemplateReadRoute(w, r, template, true) {
+		return
+	}
+	if agentIdent := GetAgentIdentityFromContext(ctx); agentIdent != nil && s.agentStanding(ctx, agentIdent.ID()) != nil {
+		NotFound(w, "Template")
 		return
 	}
 
@@ -974,8 +1127,11 @@ func (s *Server) handleTemplateDownload(w http.ResponseWriter, r *http.Request, 
 
 	// For local storage, rewrite file:// URLs to HTTP proxy URLs
 	if stor.Provider() == storage.ProviderLocal {
-		hubURL := s.requestBaseURL(r)
+		hubURL := s.proxyBaseURL(r)
 		downloadURLs = rewriteLocalTemplateDownloadURLs(downloadURLs, hubURL, id, isBlobLayout(template))
+		if GetBrokerIdentityFromContext(ctx) != nil && template.Scope == store.TemplateScopeUser {
+			downloadURLs = appendAgentIDToDownloadURLs(downloadURLs, r.URL.Query().Get(api.AgentIDQueryParam))
+		}
 	}
 
 	response := DownloadResponse{
@@ -1096,7 +1252,10 @@ func (s *Server) handleTemplateClone(w http.ResponseWriter, r *http.Request, id 
 			writeError(w, http.StatusUnauthorized, "unauthorized", "Authentication required", nil)
 			return
 		}
-		decision := s.authzService.CheckAccess(ctx, userIdent, templateScopeResource(store.TemplateScopeGlobal, ""), ActionCreate)
+		decision := s.authzService.CheckAccessWithEvidence(ctx, userIdent,
+			templateScopeResource(store.TemplateScopeGlobal, ""),
+			catalogWriteAction(permissions.ResourceTemplate, store.TemplateScopeGlobal, ActionCreate),
+			hubCollectionEvidence("template.create_global"))
 		if !decision.Allowed {
 			writeError(w, http.StatusForbidden, ErrCodeForbidden, "You do not have permission to create global resources", nil)
 			return
@@ -1149,6 +1308,15 @@ func (s *Server) handleTemplateClone(w http.ResponseWriter, r *http.Request, id 
 		return
 	}
 
+	// Refuse cloning over an app-managed template slug in the target project.
+	if destScope == store.TemplateScopeProject && scopeID != "" {
+		if existing, err := s.store.GetTemplateBySlug(ctx, api.Slugify(req.Name), destScope, scopeID); err == nil && existing != nil {
+			if refuseAppManaged(w, existing.ManagedBy) {
+				return
+			}
+		}
+	}
+
 	// Create new template based on source
 	clone := &store.Template{
 		ID:           api.NewUUID(),
@@ -1163,10 +1331,17 @@ func (s *Server) handleTemplateClone(w http.ResponseWriter, r *http.Request, id 
 		Status:       store.TemplateStatusPending,
 	}
 
-	// For user-scoped clones, set the owner from the authenticated user
-	if clone.Scope == store.TemplateScopeUser {
+	// User-scoped clones set OwnerID and CreatedBy from the authenticated
+	// user; global-scoped clones record CreatedBy only, leaving OwnerID
+	// empty so the owner relationship confers no residual write authority.
+	switch clone.Scope {
+	case store.TemplateScopeUser:
 		if userIdent := GetUserIdentityFromContext(ctx); userIdent != nil {
 			clone.OwnerID = userIdent.ID()
+			clone.CreatedBy = userIdent.ID()
+		}
+	case store.TemplateScopeGlobal:
+		if userIdent := GetUserIdentityFromContext(ctx); userIdent != nil {
 			clone.CreatedBy = userIdent.ID()
 		}
 	}
@@ -1184,6 +1359,9 @@ func (s *Server) handleTemplateClone(w http.ResponseWriter, r *http.Request, id 
 		return
 	} else if existing != nil {
 		writeError(w, http.StatusConflict, "conflict", "A resource with this slug already exists in the target scope. Choose a different name.", nil)
+		return
+	}
+	if s.refuseGlobalTemplateName(ctx, w, clone.Scope, clone.Name, clone.Slug) {
 		return
 	}
 
@@ -1236,52 +1414,6 @@ func (s *Server) handleTemplateClone(w http.ResponseWriter, r *http.Request, id 
 	writeJSON(w, http.StatusCreated, clone)
 }
 
-// templateScopeResource builds an ad hoc "template" Resource for
-// authorization checks that have a project or global scope to evaluate but
-// no concrete store.Template record (e.g. authorizing a create or clone
-// destination before the new record exists). scope should be
-// store.TemplateScopeProject or store.TemplateScopeGlobal; scopeID is the
-// owning project ID for project scope, and is ignored for global scope.
-//
-// User scope is deliberately not handled here — use
-// templateUserScopeResource, which takes the authenticated UserIdentity
-// directly instead of a bare scopeID string. See that function's doc for
-// why the distinction matters (ptone/scion#2015).
-//
-// ptone/scion#1916: every ad hoc "template" Resource literal must set
-// ScopeKind through this constructor (or templateResource, for a real
-// record, or templateUserScopeResource, for user scope), never by hand —
-// filterHubWideTemplateGrants only narrows the curated hub-member/hub-viewer
-// grant when ScopeKind is populated, so a hand-built literal that forgets it
-// would fall through unfiltered. See
-// TestTemplateResourceLiterals_AllUseCanonicalConstructor.
-func templateScopeResource(scope, scopeID string) Resource {
-	r := Resource{Type: "template", ScopeKind: scope}
-	if scope == store.TemplateScopeProject && scopeID != "" {
-		r.ParentType = "project"
-		r.ParentID = scopeID
-	}
-	return r
-}
-
-// templateUserScopeResource builds the ad hoc "template" Resource for the
-// user-scope authorization check in template create (createTemplateV2), the
-// user-scope counterpart to templateScopeResource.
-//
-// It takes the authenticated UserIdentity directly, never a bare scopeID
-// string (ptone/scion#2015): Resource.OwnerID drives the kernel's
-// "relationship grant: resource owner" check (authz.go), so whatever lands
-// there gets ownership access to that scope. Taking UserIdentity makes
-// sourcing OwnerID from an unvalidated request field a type error rather
-// than a doc-comment violation.
-//
-// filterHubWideTemplateGrants (ptone/scion#1916) narrows the hub-member/
-// hub-viewer system-scope grant to global-scope records only, so without
-// OwnerID set here, a user-scope create would have no candidate binding.
-func templateUserScopeResource(userIdent UserIdentity) Resource {
-	return Resource{Type: "template", ScopeKind: store.TemplateScopeUser, OwnerID: userIdent.ID()}
-}
-
 // authorizeTemplateReadRoute is the shared read gate for every template read
 // surface that must also admit a runtime broker: get, download, and files
 // (template_file_handlers.go). A denial reads as 404, matching authorizeRead.
@@ -1299,13 +1431,22 @@ func templateUserScopeResource(userIdent UserIdentity) Resource {
 // comment on Decide's step 5b, authz.go) and deliberately does not carry a
 // hub-wide-catalog exception, because that would leak into every other
 // parentless resource type the kernel evaluates for agents. Applying the
-// exception here instead — the same way catalogListReadBatch
-// (authorized_list.go) applies it to list — keeps list and this per-ID read
-// in agreement without widening what CheckAccess itself grants an agent.
-func (s *Server) authorizeTemplateReadRoute(w http.ResponseWriter, r *http.Request, template *store.Template) bool {
+// exception here instead — the same way ResolveCatalogListScope
+// (internal/authorize/authorized_list.go) applies it to list — keeps list and
+// this per-ID read in agreement without widening what CheckAccess itself grants
+// an agent.
+// When allowAgentBound is true (per-ID get, download, and single-file read,
+// but not directory listing), a broker whose signed request carries ?agentId=
+// naming a live agent assigned to that broker with AppliedConfig.TemplateID
+// matching this user-scoped template is also admitted
+// (brokerMayReadUserTemplateForAgent, ptone/scion#5770).
+func (s *Server) authorizeTemplateReadRoute(w http.ResponseWriter, r *http.Request, template *store.Template, allowAgentBound bool) bool {
 	ctx := r.Context()
 	if broker := GetBrokerIdentityFromContext(ctx); broker != nil {
 		if s.brokerMayReadCatalogResource(ctx, broker, template.Scope, template.ScopeID) {
+			return true
+		}
+		if allowAgentBound && s.brokerMayReadUserTemplateForAgent(ctx, broker, template, r.URL.Query().Get(api.AgentIDQueryParam)) {
 			return true
 		}
 		NotFound(w, "Template")

@@ -58,6 +58,7 @@ const (
 	HealthAttentionDispatch       = "dispatch"
 	HealthAttentionAgents         = "agents"
 	HealthAttentionSchedule       = "schedule"
+	HealthAttentionTrigger        = "trigger"
 )
 
 // HealthAttentionBrokerHostIdentity is the attention item kind for a
@@ -76,6 +77,22 @@ const HealthAttentionBrokerCommandPath = "broker_command_path"
 // (ptone/scion#5972). Mirrored as hubclient.HealthAttentionBrokerVersionMismatch.
 const HealthAttentionBrokerVersionMismatch = "broker_version_mismatch"
 
+// HealthAttentionBrokerVersionUnknown is the attention item kind for an
+// online runtime broker that reports no usable version (empty or "unknown")
+// while the hub fleet has a single known version (ptone/scion#7430). Mirrored
+// as hubclient.HealthAttentionBrokerVersionUnknown.
+const HealthAttentionBrokerVersionUnknown = "broker_version_unknown"
+
+// HealthAttentionIntegrationVersionIncompatible is the attention item kind for
+// a live-reported broker plugin whose MinScionVersion exceeds the hub's version
+// (ptone/scion#9453). Mirrored as hubclient.HealthAttentionIntegrationVersionIncompatible.
+const HealthAttentionIntegrationVersionIncompatible = "integration_version_incompatible"
+
+// HealthAttentionAgentReadiness is the attention item kind for an active
+// running agent with repeated consecutive not_ready delivery failures
+// (ptone/scion#11451). Mirrored as hubclient.HealthAttentionAgentReadiness.
+const HealthAttentionAgentReadiness = "agent_readiness"
+
 // Attention subject types.
 const (
 	HealthSubjectHub         = "hub"
@@ -86,6 +103,8 @@ const (
 	HealthSubjectAgents      = "agents"
 	HealthSubjectSchedule    = "schedule"
 	HealthSubjectSchedules   = "schedules"
+	HealthSubjectTrigger     = "trigger"
+	HealthSubjectTriggers    = "triggers"
 )
 
 // HealthAttentionItem is one entry of the health summary's ranked "Needs
@@ -95,7 +114,8 @@ type HealthAttentionItem struct {
 	Severity string `json:"severity"`
 	// Kind is hub_check, hub_instance, broker_offline, broker_degraded,
 	// broker_command_path, broker_nfs, broker_host_identity,
-	// broker_version_mismatch, integration, dispatch, agents or schedule.
+	// broker_version_mismatch, broker_version_unknown, integration,
+	// integration_version_incompatible, dispatch, agents or schedule.
 	Kind    string                 `json:"kind"`
 	Subject HealthAttentionSubject `json:"subject"`
 	// Message is a fixed, server-composed sentence.
@@ -120,7 +140,8 @@ type HealthAttentionSubject struct {
 //     as degraded or unhealthy, reports an unhealthy NFS workspace share, or
 //     has a host identity state of mismatch or pinned_absent;
 //   - degraded when dispatch has stuck messages or stuck broker dispatches;
-//   - degraded when a managed integration reports unhealthy;
+//   - degraded when a managed integration reports unhealthy or requires a
+//     newer Scion version (MinScionVersion) than the hub runs;
 //   - degraded when at least agentErrorDegradedRatio of the considered
 //     agents are in error or crashed.
 //
@@ -137,8 +158,10 @@ type HealthAttentionSubject struct {
 // agents below the ratio, add warning items only. Failing and hub-paused
 // schedules add warning items only (scheduleAttention): the schedules
 // section holds only what the caller may read, so it must not change the
-// status. An online runtime broker whose version differs from the hub's
-// adds a broker_version_mismatch warning, last among that broker's items,
+// status. An online runtime broker whose version differs from the hub's adds
+// a broker_version_mismatch warning, and an online runtime broker reporting
+// no usable version while the hub has a single known version adds a
+// broker_version_unknown warning; either is last among that broker's items
 // and does not change the status.
 //
 // Hub check items, one per non-healthy check per live hub instance, are
@@ -228,12 +251,19 @@ func deriveHealthSummaryStatus(resp *HealthSummaryResponse) (string, []HealthAtt
 			})
 		}
 		// Last for this broker: an online broker whose version differs
-		// from the hub's. A warning only; it never changes the status.
-		// Both versions are bounded (brokerVersionToken, hubBuildToken).
+		// from the hub's, or reports no usable version while the hub's
+		// version is a single known value. A warning only; it never
+		// changes the status. Both versions are bounded
+		// (brokerVersionToken, hubBuildToken).
 		if healthSummaryBrokerVersionIsProblem(b) {
 			items = append(items, HealthAttentionItem{
 				Severity: HealthAttentionWarning, Kind: HealthAttentionBrokerVersionMismatch, Subject: subject,
 				Message: "Runtime broker " + label + " runs " + b.Version + "; the hub runs " + resp.Hub.Version,
+			})
+		} else if healthSummaryBrokerVersionIsUnknown(b, resp.Hub.Version) {
+			items = append(items, HealthAttentionItem{
+				Severity: HealthAttentionWarning, Kind: HealthAttentionBrokerVersionUnknown, Subject: subject,
+				Message: "Runtime broker " + label + " reports no version; cannot verify it matches the hub (" + resp.Hub.Version + ")",
 			})
 		}
 	}
@@ -241,10 +271,10 @@ func deriveHealthSummaryStatus(resp *HealthSummaryResponse) (string, []HealthAtt
 	// Stale hub instances, after the broker items.
 	items = append(items, hubInstanceStoppedReportingAttention(resp.HubInstances)...)
 
-	// Integrations, in list order (sorted by name). Only unhealthy changes
-	// the status; degraded is a warning; unknown (not reported, not run
-	// by any live instance, or hub instance data not available) is
-	// neutral.
+	// Integrations, in list order (sorted by name). Only unhealthy or an
+	// incompatible MinScionVersion changes the status; degraded is a warning;
+	// unknown (not reported, not run by any live instance, or hub instance
+	// data not available) is neutral.
 	for _, it := range resp.Integrations {
 		subject := HealthAttentionSubject{Type: HealthSubjectIntegration, ID: it.Name, Name: it.Name}
 		switch it.Health {
@@ -258,6 +288,13 @@ func deriveHealthSummaryStatus(resp *HealthSummaryResponse) (string, []HealthAtt
 			items = append(items, HealthAttentionItem{
 				Severity: HealthAttentionWarning, Kind: HealthAttentionIntegration, Subject: subject,
 				Message: "Integration " + it.Name + " is degraded",
+			})
+		}
+		if healthSummaryIntegrationVersionIsIncompatible(it) {
+			degrade()
+			items = append(items, HealthAttentionItem{
+				Severity: HealthAttentionCritical, Kind: HealthAttentionIntegrationVersionIncompatible, Subject: subject,
+				Message: "Integration " + it.Name + " requires Scion " + it.MinScionVersion + " or newer; the hub runs " + resp.Hub.Version,
 			})
 		}
 	}
@@ -307,7 +344,9 @@ func deriveHealthSummaryStatus(resp *HealthSummaryResponse) (string, []HealthAtt
 		}
 	}
 
+	items = append(items, readinessStreakAttention(resp.ReadinessStreaks)...)
 	items = append(items, scheduleAttention(resp.Schedules)...)
+	items = append(items, triggerAttention(resp.Triggers)...)
 
 	return status, items
 }

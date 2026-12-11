@@ -66,17 +66,38 @@ func TestRunID_CreateStartRestartMintPersistAndSend(t *testing.T) {
 	if err := f.dispatcher.DispatchAgentStart(ctx, f.agent, "", false); err != nil {
 		t.Fatalf("DispatchAgentStart: %v", err)
 	}
-	check("start", f.client.lastStartExtras.RunID)
+	startRun := f.client.lastStartExtras.RunID
+	check("start", startRun)
+	if f.client.lastStartExtras.PreviousRunID != "" {
+		t.Fatalf("start must not set PreviousRunID, got %q", f.client.lastStartExtras.PreviousRunID)
+	}
 
 	if err := f.dispatcher.DispatchAgentRestart(ctx, f.agent); err != nil {
 		t.Fatalf("DispatchAgentRestart: %v", err)
 	}
-	check("restart", f.client.lastRestartExtras.RunID)
+	firstRestartRun := f.client.lastRestartExtras.RunID
+	check("restart", firstRestartRun)
+	if got := f.client.lastRestartExtras.PreviousRunID; got != startRun {
+		t.Fatalf("restart PreviousRunID = %q, want %q", got, startRun)
+	}
 
 	if err := f.dispatcher.DispatchAgentRestart(ctx, f.agent); err != nil {
 		t.Fatalf("second DispatchAgentRestart: %v", err)
 	}
 	check("second restart", f.client.lastRestartExtras.RunID)
+	if got := f.client.lastRestartExtras.PreviousRunID; got != firstRestartRun {
+		t.Fatalf("second restart PreviousRunID = %q, want %q", got, firstRestartRun)
+	}
+
+	// An agent with no prior run ID sends an empty PreviousRunID so older
+	// brokers and legacy agents keep name-scoped stop behaviour.
+	fEmpty := newRunIDFixture(t, "runid-restart-empty-prev")
+	if err := fEmpty.dispatcher.DispatchAgentRestart(ctx, fEmpty.agent); err != nil {
+		t.Fatalf("DispatchAgentRestart (no prior run): %v", err)
+	}
+	if got := fEmpty.client.lastRestartExtras.PreviousRunID; got != "" {
+		t.Fatalf("restart without prior run sent PreviousRunID = %q, want empty", got)
+	}
 }
 
 // Create-with-gather's first pass and finalize_env each carry a fresh run
@@ -132,12 +153,22 @@ func TestRunID_ProvisionDoesNotMint(t *testing.T) {
 func TestRunID_StartOnAlreadyRunningAdoptsExistingLabel(t *testing.T) {
 	ctx := context.Background()
 	f := newRunIDFixture(t, "runid-adopt")
-	if _, err := f.store.SetAgentRunID(ctx, f.agent.ID, "live-run", nil); err != nil {
+	if _, err := f.store.SetAgentRunID(ctx, f.agent.ID, "live-run", &store.AgentCredential{
+		ID:           tid("cred-start-live-run"),
+		AgentID:      f.agent.ID,
+		ProjectID:    f.agent.ProjectID,
+		RunID:        "live-run",
+		TokenJTIHash: "jti-hash-" + tid("cred-start-live-run"),
+		IssuedAt:     time.Now(),
+		ExpiresAt:    time.Now().Add(time.Hour),
+	}); err != nil {
 		t.Fatal(err)
 	}
 	f.agent.RunID = "live-run"
 	f.client.startReturnResp = &RemoteAgentResponse{Agent: &RemoteAgentInfo{
-		ID: f.agent.Slug, Name: f.agent.Slug, Phase: "running", RunID: "live-run",
+		ID: f.agent.ID, Slug: f.agent.Slug, Name: f.agent.Slug, ProjectID: f.agent.ProjectID,
+		Labels: map[string]string{"agent_id": f.agent.ID, "scion.project_id": f.agent.ProjectID},
+		Phase:  "running", RunID: "live-run",
 	}}
 
 	if err := f.dispatcher.DispatchAgentStart(ctx, f.agent, "", false); err != nil {
@@ -382,11 +413,21 @@ func TestRunID_RevertDoesNotOverwriteNewerRun(t *testing.T) {
 func TestRunID_RestartAdoptsBrokerRunID(t *testing.T) {
 	ctx := context.Background()
 	f := newRunIDFixture(t, "runid-restart-adopt")
-	if _, err := f.store.SetAgentRunID(ctx, f.agent.ID, "live-run", nil); err != nil {
+	if _, err := f.store.SetAgentRunID(ctx, f.agent.ID, "live-run", &store.AgentCredential{
+		ID:           tid("cred-restart-live-run"),
+		AgentID:      f.agent.ID,
+		ProjectID:    f.agent.ProjectID,
+		RunID:        "live-run",
+		TokenJTIHash: "jti-hash-" + tid("cred-restart-live-run"),
+		IssuedAt:     time.Now(),
+		ExpiresAt:    time.Now().Add(time.Hour),
+	}); err != nil {
 		t.Fatal(err)
 	}
 	f.client.restartReturnResp = &RemoteAgentResponse{Agent: &RemoteAgentInfo{
-		ID: f.agent.Slug, Name: f.agent.Slug, Phase: "running", RunID: "live-run",
+		ID: f.agent.ID, Slug: f.agent.Slug, Name: f.agent.Slug, ProjectID: f.agent.ProjectID,
+		Labels: map[string]string{"agent_id": f.agent.ID, "scion.project_id": f.agent.ProjectID},
+		Phase:  "running", RunID: "live-run",
 	}}
 	if err := f.dispatcher.DispatchAgentRestart(ctx, f.agent); err != nil {
 		t.Fatalf("DispatchAgentRestart: %v", err)
@@ -510,18 +551,24 @@ func TestControlChannelBrokerClient_DeleteAgentSendsRunID(t *testing.T) {
 	}
 }
 
-// The start and restart payloads carry runId (both transports share
-// applyStartExtras).
+// The start and restart payloads carry runId and previousRunId (both
+// transports share applyStartExtras).
 func TestApplyStartExtras_RunID(t *testing.T) {
 	payload := map[string]interface{}{}
-	applyStartExtras(payload, StartExtras{RunID: "run-1"})
+	applyStartExtras(payload, StartExtras{RunID: "run-1", PreviousRunID: "run-0"})
 	if payload["runId"] != "run-1" {
 		t.Errorf("payload runId = %v, want run-1", payload["runId"])
+	}
+	if payload["previousRunId"] != "run-0" {
+		t.Errorf("payload previousRunId = %v, want run-0", payload["previousRunId"])
 	}
 	payload = map[string]interface{}{}
 	applyStartExtras(payload, StartExtras{})
 	if _, ok := payload["runId"]; ok {
 		t.Error("runId sent without a run ID")
+	}
+	if _, ok := payload["previousRunId"]; ok {
+		t.Error("previousRunId sent without a previous run ID")
 	}
 }
 
@@ -620,13 +667,28 @@ type reportingCreateClient struct {
 
 func (c *reportingCreateClient) CreateAgent(ctx context.Context, brokerID, brokerEndpoint string, req *RemoteCreateAgentRequest) (*RemoteAgentResponse, error) {
 	c.lastCreateReq = req
-	return &RemoteAgentResponse{Agent: &RemoteAgentInfo{ID: req.ID, Slug: req.Slug, Phase: "running", RunID: c.runID}, Created: true}, nil
+	return &RemoteAgentResponse{Agent: &RemoteAgentInfo{
+		ID: req.ID, Slug: req.Slug, ProjectID: req.ProjectID,
+		Labels: map[string]string{"agent_id": req.ID, "scion.project_id": req.ProjectID},
+		Phase:  "running", RunID: c.runID,
+	}, Created: true}, nil
 }
 
 // Create adopts the run ID the broker reports for the entry, as start does.
 func TestRunID_CreateAdoptsBrokerRunID(t *testing.T) {
 	ctx := context.Background()
 	f := newRunIDFixture(t, "runid-create-adopt")
+	if err := f.store.CreateAgentCredential(ctx, &store.AgentCredential{
+		ID:           tid("cred-create-broker-run"),
+		AgentID:      f.agent.ID,
+		ProjectID:    f.agent.ProjectID,
+		RunID:        "broker-run",
+		TokenJTIHash: "jti-hash-" + tid("cred-create-broker-run"),
+		IssuedAt:     time.Now(),
+		ExpiresAt:    time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
 	client := &reportingCreateClient{mockRuntimeBrokerClient: f.client, runID: "broker-run"}
 	d := NewHTTPAgentDispatcherWithClient(f.store, client, false, slog.Default())
 	if _, err := d.DispatchAgentCreate(ctx, f.agent); err != nil {
@@ -678,24 +740,14 @@ func TestDeleteClaimedDuringDispatch(t *testing.T) {
 func TestDeleteClaimedDuringDispatch_PrecedesIncompleteCreate(t *testing.T) {
 	ctx := context.Background()
 	f := newRunIDFixture(t, "runid-claimed-launch")
-	created, err := f.store.GetAgent(ctx, f.agent.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	created.Phase = "created"
-	if err := f.store.UpdateAgent(ctx, created); err != nil {
-		t.Fatalf("UpdateAgent: %v", err)
+	if err := f.store.UpdateAgentStatus(ctx, f.agent.ID, store.AgentStatusUpdate{Phase: "created", Restore: true}); err != nil {
+		t.Fatalf("UpdateAgentStatus(created): %v", err)
 	}
 	if _, err := f.store.BeginLaunch(ctx, f.agent.ID, store.LaunchKindCreate, time.Minute); err != nil {
 		t.Fatalf("BeginLaunch: %v", err)
 	}
-	row, err := f.store.GetAgent(ctx, f.agent.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	row.Phase = "stopping"
-	if err := f.store.UpdateAgent(ctx, row); err != nil {
-		t.Fatalf("UpdateAgent: %v", err)
+	if err := f.store.UpdateAgentStatus(ctx, f.agent.ID, store.AgentStatusUpdate{Phase: "stopping", Restore: true}); err != nil {
+		t.Fatalf("UpdateAgentStatus(stopping): %v", err)
 	}
 	lease := time.Now().Add(time.Minute)
 	deleting := store.DeletionStateDeleting

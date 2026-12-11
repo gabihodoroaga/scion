@@ -14,12 +14,6 @@
 
 package hub
 
-import (
-	"context"
-	"net"
-	"net/http"
-)
-
 // ---------------------------------------------------------------------------
 // External-bearer rate limiter — per-client-IP token bucket
 // guarding the external-bearer authentication path (auth_external_bearer.go).
@@ -31,11 +25,8 @@ import (
 // is already free of any upstream call, so it does not need — and must not
 // be subject to — this budget).
 //
-// Reuses geExchangeRateLimiter's bucket algorithm and geExchangeClientIP's
-// safe trusted-proxy client-IP extraction (ge_exchange_ratelimit.go) rather
-// than duplicating either: the two limiters differ only in their rate/burst
-// budget, sized for different traffic shapes (a handful of pre-auth bridge
-// replicas for the exchange endpoint, vs. arbitrary per-request callers here).
+// Configured on top of requestIPRateLimiter (ip_ratelimit.go) and
+// trustedClientIP (client_ip.go).
 // ---------------------------------------------------------------------------
 
 const (
@@ -49,40 +40,14 @@ const (
 
 // externalBearerRateLimiter is a per-client-IP token bucket rate limiter for
 // the external-bearer authentication path.
-type externalBearerRateLimiter struct {
-	buckets     *geExchangeRateLimiter
-	trustedNets []*net.IPNet
-}
+type externalBearerRateLimiter = requestIPRateLimiter
 
 // newExternalBearerRateLimiter creates a rate limiter with the default
 // budget (5 rps / burst 20 per IP). trustedProxies is parsed once at
-// construction, matching how UnifiedAuthMiddleware itself resolves
-// cfg.TrustedProxies (auth.go): trusted-proxy configuration is a startup-time
-// setting, not part of the request-time hot-reload surface (that is
+// construction: trusted-proxy configuration is a startup-time setting,
+// not part of the request-time hot-reload surface (that is
 // FederationAuth's atomic.Pointer, which googleTrust reads fresh on every
 // call — see auth_external_bearer.go).
 func newExternalBearerRateLimiter(trustedProxies []string) *externalBearerRateLimiter {
-	l := newGEExchangeRateLimiter()
-	l.rate = externalBearerRatePerSecond
-	l.burst = externalBearerBurst
-	return &externalBearerRateLimiter{
-		buckets:     l,
-		trustedNets: parseTrustedProxies(trustedProxies),
-	}
-}
-
-// Allow reports whether r's client IP is within budget. retryAfterSeconds is
-// meaningful only when allowed is false.
-func (l *externalBearerRateLimiter) Allow(r *http.Request) (allowed bool, retryAfterSeconds int) {
-	clientIP := geExchangeClientIP(r, l.trustedNets)
-	return l.buckets.Allow(clientIP)
-}
-
-// StartCleanup runs the background goroutine that evicts stale per-IP
-// buckets, exiting when ctx is cancelled. Without this, the bounded bucket
-// map fills permanently after maxEntries distinct client IPs and fails
-// closed for every new one — see the caller (server.go's Start) for why this
-// must run whenever the limiter is constructed.
-func (l *externalBearerRateLimiter) StartCleanup(ctx context.Context) {
-	l.buckets.StartCleanup(ctx)
+	return newRequestIPRateLimiter(externalBearerRatePerSecond, externalBearerBurst, trustedProxies)
 }

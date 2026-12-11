@@ -44,6 +44,7 @@ const (
 var (
 	projSettingsResolved bool
 	projSettingsProfile  string
+	projSettingsBroker   string
 )
 
 // resolveProjectForSettings returns the Hub client and the linked project.
@@ -119,7 +120,8 @@ YAML or JSON object, or one of its keys (defaultResources.limits.cpu 2).
 
 The default GCP identity is set with the key defaultGCPIdentity, as
 'scion project identity default set' does: an account id, email or name,
-or passthrough or block; --profile sets a broker profile's default account.
+or passthrough or block; --broker sets a flat Runtime Broker's default
+account and --profile sets a broker profile's default account.
 
 Examples:
   scion project settings set defaultTemplate claude
@@ -143,7 +145,8 @@ the built-in one) instead.
 
 A key below defaultResources (defaultResources.limits.cpu) removes that part
 and keeps the rest. defaultGCPIdentity clears the project default identity
-(mode and account), or with --profile that profile's default account.`,
+(mode and account), or with --broker or --profile that broker's or
+profile's default account.`,
 	Args: cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		changes := make([]settingsChange, 0, len(args))
@@ -158,13 +161,16 @@ and keeps the rest. defaultGCPIdentity clears the project default identity
 // through the 'project identity default' code, everything else in one
 // settings save.
 func runProjectSettingsCommand(cmd *cobra.Command, changes []settingsChange) error {
-	if err := checkProjectSettingsIdentityUse(changes, projSettingsProfile); err != nil {
+	if err := checkProjectSettingsIdentityUse(changes, projSettingsProfile, projSettingsBroker); err != nil {
 		return err
 	}
 	if len(changes) == 1 && isProjectSettingsIdentityKey(changes[0].Key) {
-		prev := identityDefaultProfile
-		identityDefaultProfile = projSettingsProfile
-		defer func() { identityDefaultProfile = prev }()
+		prevProfile, prevBroker := identityDefaultProfile, identityDefaultBroker
+		identityDefaultProfile, identityDefaultBroker = projSettingsProfile, projSettingsBroker
+		defer func() {
+			identityDefaultProfile = prevProfile
+			identityDefaultBroker = prevBroker
+		}()
 		if changes[0].Unset {
 			return runIdentityDefaultUnset(cmd, nil)
 		}
@@ -180,13 +186,13 @@ func runProjectSettingsCommand(cmd *cobra.Command, changes []settingsChange) err
 }
 
 // checkProjectSettingsIdentityUse keeps the identity key on its own: it is
-// saved by its own request, and --profile applies only to it.
-func checkProjectSettingsIdentityUse(changes []settingsChange, profile string) error {
+// saved by its own request, and --profile and --broker apply only to it.
+func checkProjectSettingsIdentityUse(changes []settingsChange, profile, broker string) error {
 	identity := 0
 	for _, ch := range changes {
 		if isProjectSettingsIdentityKey(ch.Key) {
 			if strings.Contains(ch.Key, ".") {
-				return fmt.Errorf("%s has no keys below it (use --profile for a broker profile's account)", projSettingsIdentityKey)
+				return fmt.Errorf("%s has no keys below it (use --broker for a flat Runtime Broker's account or --profile for a broker profile's account)", projSettingsIdentityKey)
 			}
 			identity++
 		}
@@ -194,8 +200,14 @@ func checkProjectSettingsIdentityUse(changes []settingsChange, profile string) e
 	if identity > 0 && len(changes) > 1 {
 		return fmt.Errorf("change %s in a command of its own", projSettingsIdentityKey)
 	}
+	if strings.TrimSpace(broker) != "" && profile != "" {
+		return errors.New("--broker and --profile cannot be used together")
+	}
 	if profile != "" && identity == 0 {
 		return fmt.Errorf("--profile applies only to %s", projSettingsIdentityKey)
+	}
+	if strings.TrimSpace(broker) != "" && identity == 0 {
+		return fmt.Errorf("--broker applies only to %s", projSettingsIdentityKey)
 	}
 	return nil
 }
@@ -209,6 +221,7 @@ const (
 	kindText projectSettingKind = iota
 	kindInt
 	kindBool
+	kindStringList
 	kindResources
 	kindIdentity
 )
@@ -222,6 +235,7 @@ const (
 	clearNull projectSettingClear = iota
 	clearEmptyString
 	clearEmptyObject
+	clearEmptyArray
 	clearByIdentity
 )
 
@@ -229,26 +243,37 @@ const (
 // test pins that it covers every field of hubclient.ProjectSettings, so a
 // field added there is classified here before it can be unset.
 var projectSettingsClearForms = map[string]projectSettingClear{
-	"activeProfile":          clearEmptyString,
-	"defaultTemplate":        clearEmptyString,
-	"defaultHarnessConfig":   clearEmptyString,
-	"defaultHarnessAuth":     clearEmptyString,
-	"defaultModel":           clearEmptyString,
-	"defaultThinkingLevel":   clearNull,
-	"telemetryEnabled":       clearNull,
-	"autoExposePortsEnabled": clearNull,
-	"defaultMaxTurns":        clearNull,
-	"defaultMaxModelCalls":   clearNull,
-	"defaultMaxDuration":     clearEmptyString,
-	"defaultResources":       clearEmptyObject,
-	"maxAgentRole":           clearEmptyString,
-	"defaultAgentRole":       clearEmptyString,
+	"activeProfile":                clearEmptyString,
+	"defaultTemplate":              clearEmptyString,
+	"defaultHarnessConfig":         clearEmptyString,
+	"defaultHarnessAuth":           clearEmptyString,
+	"defaultModel":                 clearEmptyString,
+	"defaultThinkingLevel":         clearNull,
+	"telemetryEnabled":             clearNull,
+	"trajectoryCapture":            clearEmptyString,
+	"usageUnmeasuredPolicy":        clearEmptyString,
+	"autoExposePortsEnabled":       clearNull,
+	"defaultMaxTurns":              clearNull,
+	"defaultMaxModelCalls":         clearNull,
+	"defaultMaxDuration":           clearEmptyString,
+	"defaultResources":             clearEmptyObject,
+	"maxAgentRole":                 clearEmptyString,
+	"defaultAgentRole":             clearEmptyString,
+	"defaultInstallationAgentRole": clearEmptyString,
 	// The default GCP identity is changed through its own command code:
-	// mode and account change together, and the per-profile map is
-	// validated entry by entry.
+	// mode and account change together, and the per-broker and per-profile
+	// maps are validated entry by entry.
 	"defaultGCPIdentityMode":                      clearByIdentity,
 	"defaultGCPIdentityServiceAccountID":          clearByIdentity,
+	"defaultGCPIdentityServiceAccountIDByBroker":  clearByIdentity,
 	"defaultGCPIdentityServiceAccountIDByProfile": clearByIdentity,
+	// Standalone System One evaluation settings (ptone/scion#10138):
+	// clearing sends "" (for strings) or [] (for the instance list) so the Hub
+	// PUT merge marks the field present, enforces owner/admin/Hub-admin human
+	// credentials, and deletes the annotation key.
+	"systemOneEvaluation":                clearEmptyString,
+	"systemOneEvaluationInstances":       clearEmptyArray,
+	"systemOneEvaluationDefaultInstance": clearEmptyString,
 }
 
 // projectSettingsUnlimited lists the count limits where 0 means Unlimited.
@@ -292,6 +317,11 @@ func projectSettingKindOf(name string, t reflect.Type) projectSettingKind {
 		return kindInt
 	case reflect.Bool:
 		return kindBool
+	case reflect.Slice:
+		if t.Elem().Kind() == reflect.String {
+			return kindStringList
+		}
+		return kindText
 	case reflect.Struct:
 		return kindResources
 	default:
@@ -324,7 +354,7 @@ func resolveProjectSettingKey(key string) (projectSettingField, []string, error)
 			continue
 		}
 		if f.Kind == kindIdentity {
-			return projectSettingField{}, nil, fmt.Errorf("%q is part of the default GCP identity; use the key %s (with --profile for a broker profile's account)", key, projSettingsIdentityKey)
+			return projectSettingField{}, nil, fmt.Errorf("%q is part of the default GCP identity; use the key %s (with --broker for a flat Runtime Broker's account or --profile for a broker profile's account)", key, projSettingsIdentityKey)
 		}
 		if len(parts) > 1 && f.Kind != kindResources {
 			return projectSettingField{}, nil, fmt.Errorf("%q has no keys below it", f.Name)
@@ -370,6 +400,8 @@ func parseProjectSettingValue(f projectSettingField, raw string) (interface{}, e
 			return nil, fmt.Errorf("%s takes true or false", f.Name)
 		}
 		return b, nil
+	case kindStringList:
+		return parseProjectSettingStringList(f, raw)
 	case kindResources:
 		v, err := parseSettingsValue(raw, false)
 		if err != nil {
@@ -390,6 +422,84 @@ func parseProjectSettingValue(f projectSettingField, raw string) (interface{}, e
 		}
 		return raw, nil
 	}
+}
+
+// coerceProjectSettingStringList converts a setting change value (a CLI string
+// or a pre-decoded slice from a YAML/JSON file) into a []string.
+func coerceProjectSettingStringList(f projectSettingField, val interface{}) ([]string, error) {
+	switch s := val.(type) {
+	case []string:
+		return validateProjectSettingStringList(f, s)
+	case []interface{}:
+		items := make([]string, 0, len(s))
+		for _, elem := range s {
+			str, ok := elem.(string)
+			if !ok {
+				return nil, fmt.Errorf("%s takes a list of strings (got %T)", f.Name, elem)
+			}
+			items = append(items, str)
+		}
+		return validateProjectSettingStringList(f, items)
+	case string:
+		return parseProjectSettingStringList(f, s)
+	default:
+		return parseProjectSettingStringList(f, fmt.Sprint(val))
+	}
+}
+
+// parseProjectSettingStringList parses a string-list setting from a JSON array
+// (["a","b"]), a YAML flow or block array ([a, b] or "- a\n- b"), or a
+// comma-separated list (a,b). Always returns a non-nil []string on success.
+func parseProjectSettingStringList(f projectSettingField, raw string) ([]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, fmt.Errorf("%s: an empty value; use 'unset' to clear it", f.Name)
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		return nil, fmt.Errorf("%s takes a list of strings (comma-separated, JSON array, or YAML array), not an object", f.Name)
+	}
+	if strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "-\n") || strings.HasPrefix(trimmed, "-\r\n") {
+		var decoded interface{}
+		if err := yaml.Unmarshal([]byte(trimmed), &decoded); err != nil {
+			return nil, fmt.Errorf("%s: invalid list syntax: %w", f.Name, err)
+		}
+		seq, ok := decoded.([]interface{})
+		if !ok {
+			return nil, fmt.Errorf("%s takes a list of strings (comma-separated, JSON array, or YAML array)", f.Name)
+		}
+		items := make([]string, 0, len(seq))
+		for _, elem := range seq {
+			str, ok := elem.(string)
+			if !ok {
+				return nil, fmt.Errorf("%s list entries must be strings (got %T)", f.Name, elem)
+			}
+			items = append(items, str)
+		}
+		return validateProjectSettingStringList(f, items)
+	}
+
+	parts := strings.Split(trimmed, ",")
+	items := make([]string, 0, len(parts))
+	for _, p := range parts {
+		item := strings.TrimSpace(p)
+		if item == "" {
+			return nil, fmt.Errorf("%s: empty entry in list %q", f.Name, raw)
+		}
+		items = append(items, item)
+	}
+	return items, nil
+}
+
+func validateProjectSettingStringList(f projectSettingField, items []string) ([]string, error) {
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" {
+			return nil, fmt.Errorf("%s: list entries must not be empty", f.Name)
+		}
+		out = append(out, trimmed)
+	}
+	return out, nil
 }
 
 // buildProjectSettingsBody turns changes into a sparse settings body. A
@@ -419,7 +529,12 @@ func buildProjectSettingsBody(current *hubclient.ProjectSettings, changes []sett
 				body[f.Name] = projectSettingClearValue(f.Name)
 				continue
 			}
-			v, err := parseProjectSettingValue(f, fmt.Sprint(ch.Value))
+			var v interface{}
+			if f.Kind == kindStringList {
+				v, err = coerceProjectSettingStringList(f, ch.Value)
+			} else {
+				v, err = parseProjectSettingValue(f, fmt.Sprint(ch.Value))
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -465,6 +580,8 @@ func projectSettingClearValue(name string) interface{} {
 		return ""
 	case clearEmptyObject:
 		return map[string]interface{}{}
+	case clearEmptyArray:
+		return []string{}
 	default:
 		return nil
 	}
@@ -896,6 +1013,10 @@ func writeStructuredOrText(out io.Writer, format string, v interface{}) error {
 }
 
 func identityDefaultsView(s *hubclient.ProjectSettings) map[string]interface{} {
+	byBroker := s.DefaultGCPIdentityServiceAccountIDByBroker
+	if byBroker == nil {
+		byBroker = map[string]string{}
+	}
 	byProfile := s.DefaultGCPIdentityServiceAccountIDByProfile
 	if byProfile == nil {
 		byProfile = map[string]string{}
@@ -903,6 +1024,7 @@ func identityDefaultsView(s *hubclient.ProjectSettings) map[string]interface{} {
 	return map[string]interface{}{
 		"defaultGCPIdentityMode":                      s.DefaultGCPIdentityMode,
 		"defaultGCPIdentityServiceAccountID":          s.DefaultGCPIdentityServiceAccountID,
+		"defaultGCPIdentityServiceAccountIDByBroker":  byBroker,
 		"defaultGCPIdentityServiceAccountIDByProfile": byProfile,
 	}
 }
@@ -922,6 +1044,7 @@ func init() {
 	projectSettingsCmd.AddCommand(projectSettingsGetCmd, projectSettingsSetCmd, projectSettingsUnsetCmd)
 	projectSettingsGetCmd.Flags().BoolVar(&projSettingsResolved, "resolved", false, "Also show whether the project sets each setting and whether the Hub has a default for it")
 	for _, c := range []*cobra.Command{projectSettingsSetCmd, projectSettingsUnsetCmd} {
+		c.Flags().StringVar(&projSettingsBroker, "broker", "", "With defaultGCPIdentity: the flat Runtime Broker whose default account to change")
 		c.Flags().StringVar(&projSettingsProfile, "profile", "", "With defaultGCPIdentity: the broker profile whose default account to change")
 	}
 }

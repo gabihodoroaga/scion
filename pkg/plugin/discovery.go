@@ -15,23 +15,41 @@
 package plugin
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
+
+	"github.com/GoogleCloudPlatform/scion/pkg/scionfs"
 )
+
+// pluginNameRE limits the <name> of scion-plugin-<name> to a valid identifier
+// (matching pkg/hub/maintenance's pluginNameRE). It rejects backup suffixes
+// such as .bak / .bak.<timestamp>, dots, tildes, and leading punctuation.
+var pluginNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+
+// IsValidPluginName reports whether name is a valid plugin identifier.
+func IsValidPluginName(name string) bool {
+	return pluginNameRE.MatchString(name)
+}
 
 // DiscoveredPlugin represents a plugin found during discovery.
 type DiscoveredPlugin struct {
-	Name        string
-	Type        string // "broker" (additional types may be added in future)
-	Path        string // absolute path to the binary (empty for self-managed plugins)
-	Config      map[string]string
-	FromConfig  bool   // true if found via settings, false if auto-discovered
-	SelfManaged bool   // true if the plugin manages its own process lifecycle
-	Address     string // RPC address for self-managed plugins
+	Name         string
+	Type         string // "broker" (additional types may be added in future)
+	Path         string // absolute path to the binary (empty for self-managed plugins)
+	ExplicitPath bool   // true when Path came from an explicit PluginEntry.Path setting
+	Config       map[string]string
+	FromConfig   bool   // true if found via settings, false if auto-discovered
+	SelfManaged  bool   // true if the plugin manages its own process lifecycle
+	Address      string // RPC address for self-managed plugins
+	Surface      string // optional declared conversation surface (e.g. "slack")
 }
 
 // DiscoverPlugins finds all available plugins from settings configuration and
@@ -58,20 +76,23 @@ func DiscoverPlugins(cfg PluginsConfig, pluginsDir string, logger *slog.Logger) 
 				FromConfig:  true,
 				SelfManaged: true,
 				Address:     entry.Address,
+				Surface:     entry.Surface,
 			})
 			continue
 		}
-		path := resolvePluginPath(name, PluginTypeBroker, entry.Path, pluginsDir, logger)
+		path, explicit := resolvePluginPath(name, PluginTypeBroker, entry.Path, pluginsDir, logger)
 		if path == "" {
 			logger.Warn("Plugin binary not found", "type", PluginTypeBroker, "name", name)
 			continue
 		}
 		discovered = append(discovered, DiscoveredPlugin{
-			Name:       name,
-			Type:       PluginTypeBroker,
-			Path:       path,
-			Config:     entry.Config,
-			FromConfig: true,
+			Name:         name,
+			Type:         PluginTypeBroker,
+			Path:         path,
+			ExplicitPath: explicit,
+			Config:       entry.Config,
+			FromConfig:   true,
+			Surface:      entry.Surface,
 		})
 	}
 
@@ -96,40 +117,67 @@ func DiscoverPlugins(cfg PluginsConfig, pluginsDir string, logger *slog.Logger) 
 	return discovered
 }
 
-// resolvePluginPath resolves the absolute path to a plugin binary.
-// It checks: explicit path → plugins dir → $PATH.
-func resolvePluginPath(name, pluginType, explicitPath, pluginsDir string, logger *slog.Logger) string {
+// resolvePluginPath resolves the absolute path to a plugin binary and reports
+// whether it came from explicitPath. It checks: explicit path → plugins dir → $PATH.
+func resolvePluginPath(name, pluginType, explicitPath, pluginsDir string, logger *slog.Logger) (string, bool) {
 	binaryName := PluginBinaryPrefix + name
 
 	// 1. Explicit path from settings
 	if explicitPath != "" {
 		expanded := expandPath(explicitPath)
 		if _, err := os.Stat(expanded); err == nil {
-			return expanded
+			return expanded, true
 		}
 		logger.Warn("Explicit plugin path not found", "path", explicitPath, "name", name)
 	}
 
-	// 2. Scan ~/.scion/plugins/<type>/ directory
-	typeDir := filepath.Join(pluginsDir, pluginType)
-	candidate := filepath.Join(typeDir, binaryName)
-	if _, err := os.Stat(candidate); err == nil {
-		return candidate
+	// 2. Scan ~/.scion/plugins/<type>/ directory (symlink-safe via scionfs)
+	if pluginsDir != "" {
+		typeDir, err := scionfs.OpenBelow(pluginsDir, pluginType, pluginDirOptions())
+		if err == nil {
+			defer func() { _ = typeDir.Close() }()
+			if f, info, openErr := typeDir.OpenRead(binaryName); openErr == nil {
+				_ = f.Close()
+				if info.Mode().IsRegular() {
+					return filepath.Join(pluginsDir, pluginType, binaryName), false
+				}
+			} else if !errors.Is(openErr, fs.ErrNotExist) {
+				logger.Warn("Refusing unsafe plugin binary", "type", pluginType, "name", name, "error", openErr)
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			logger.Warn("Refusing unsafe plugin directory", "dir", filepath.Join(pluginsDir, pluginType), "error", err)
+		}
 	}
 
 	// 3. Search $PATH
 	if path, err := exec.LookPath(binaryName); err == nil {
-		return path
+		return path, false
 	}
 
-	return ""
+	return "", false
+}
+
+func pluginDirOptions() scionfs.Options {
+	return scionfs.Options{
+		Policy:       scionfs.PolicyPrivateState,
+		MaxReadBytes: math.MaxInt64,
+	}
 }
 
 // scanPluginDir scans a directory for plugin binaries matching the naming convention.
 func scanPluginDir(dir, pluginType string, logger *slog.Logger) []DiscoveredPlugin {
-	entries, err := os.ReadDir(dir)
+	d, err := scionfs.Open(dir, pluginDirOptions())
 	if err != nil {
-		if !os.IsNotExist(err) {
+		if !errors.Is(err, fs.ErrNotExist) {
+			logger.Debug("Failed to open plugin directory", "dir", dir, "error", err)
+		}
+		return nil
+	}
+	defer func() { _ = d.Close() }()
+
+	entries, err := d.ReadDir(".")
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
 			logger.Debug("Failed to scan plugin directory", "dir", dir, "error", err)
 		}
 		return nil
@@ -137,7 +185,7 @@ func scanPluginDir(dir, pluginType string, logger *slog.Logger) []DiscoveredPlug
 
 	var discovered []DiscoveredPlugin
 	for _, entry := range entries {
-		if entry.IsDir() {
+		if entry.IsDir() || scionfs.IsSymlinkOrReparse(entry.Type()) {
 			continue
 		}
 		name := entry.Name()
@@ -151,15 +199,21 @@ func scanPluginDir(dir, pluginType string, logger *slog.Logger) []DiscoveredPlug
 		}
 
 		fullPath := filepath.Join(dir, name)
-		info, err := entry.Info()
+		f, info, err := d.OpenRead(name)
 		if err != nil {
-			logger.Debug("Failed to stat plugin file", "path", fullPath, "error", err)
+			logger.Warn("Refusing unsafe plugin file", "path", fullPath, "error", err)
 			continue
 		}
+		_ = f.Close()
 
 		// Check if executable
 		if info.Mode()&0111 == 0 {
 			logger.Debug("Plugin file is not executable", "path", fullPath)
+			continue
+		}
+
+		if !IsValidPluginName(pluginName) {
+			logger.Warn("Skipping plugin file with invalid name", "type", pluginType, "name", pluginName, "path", fullPath)
 			continue
 		}
 

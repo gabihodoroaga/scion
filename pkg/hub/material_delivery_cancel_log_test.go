@@ -42,8 +42,7 @@ func TestDispatchDelivery_WithheldWarnsQuietAfterRequestEnds(t *testing.T) {
 	m := newLDFixture(t, "warn-ended", ldOptions{edge: withBoundedCeiling("agent.read")})
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	m.authz.logger = logger
-	m.d.log = logger
+	m.setLogger(logger)
 	m.secret(t, "MD_ENDED_SECRET", "ended-secret-value", store.SecretTypeEnvironment, store.ScopeProject, m.scopeID(store.ScopeProject))
 
 	const itemMsg = "launch material withheld: not authorized for delivery"
@@ -76,7 +75,7 @@ func TestDispatchDelivery_LegacyFallbackWarnQuietAfterRequestEnds(t *testing.T) 
 	buf := lgLogger(m)
 
 	ended := endedCtx{context.Background()}
-	env, _, err := m.d.selectDeliveryEnv(ended, newDeliverySelector(m.d.authzService, m.agent, PurposeRestart), m.agent)
+	env, _, err := m.d.selectDeliveryEnv(ended, newDeliverySelector(m.d.authzService, m.agent, PurposeRestart), m.agent, nil)
 	require.NoError(t, err)
 	assert.Equal(t, "v", env["LG_ENDED_ENV"], "the ended run reached the legacy fallback and delivered the item")
 	assert.Empty(t, warnRecords(t, buf.Bytes(), lgFallbackMsg), "no legacy Warn after the request ended")

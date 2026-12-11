@@ -40,15 +40,23 @@ import '../shared/group-member-editor.js';
 import '../shared/boundary-summary-notice.js';
 import '../shared/group-form-dialog.js';
 import '../shared/group-delete-dialog.js';
+import '../shared/token-budgets-panel.js';
 import type { ScionGroupFormDialog } from '../shared/group-form-dialog.js';
 import type { ScionGroupDeleteDialog } from '../shared/group-delete-dialog.js';
 import type { GroupUpdatedDetail } from '../shared/group-form-dialog.js';
 import type { GroupDeletedDetail } from '../shared/group-delete-dialog.js';
-import { apiFetch } from '../../client/api.js';
+import { apiFetch, extractApiError } from '../../client/api.js';
+import { current } from '../../client/crumbs.js';
 import { dispatchPageTitle } from '../../client/page-title.js';
 import { navigateTo } from '../../client/navigation.js';
 import { getGroup, listMembers, GroupsApiError } from '../../client/groups-api.js';
+import type { GroupBudgetItem, GroupUsageBudgetsResponse } from '../../shared/usage-budgets.js';
 import { formatRelativeTime } from '../../utils/time.js';
+import {
+  accessConstraintsEnabled,
+  FEATURE_FLAGS_CHANGED_EVENT,
+  tokenBudgetsEnabled,
+} from '../../utils/feature-flags.js';
 
 @customElement('scion-page-admin-group-detail')
 export class ScionPageAdminGroupDetail extends LitElement {
@@ -82,6 +90,35 @@ export class ScionPageAdminGroupDetail extends LitElement {
   @state()
   private memberCount = 0;
 
+  // Pooled group token budgets state
+  @state()
+  private tokenBudgetsFlagEnabled = tokenBudgetsEnabled();
+
+  @state()
+  private groupBudgets: GroupBudgetItem[] = [];
+
+  @state()
+  private groupBudgetsLoading = false;
+
+  @state()
+  private groupBudgetsError: string | null = null;
+
+  @state()
+  private groupBudgetsForbidden = false;
+
+  private boundOnFeatureFlagsChanged = (): void => {
+    const next = tokenBudgetsEnabled();
+    if (next !== this.tokenBudgetsFlagEnabled) {
+      this.tokenBudgetsFlagEnabled = next;
+      if (next && this.group && this.group.groupType !== 'project_agents') {
+        void this.loadGroupBudgets();
+      } else if (!next) {
+        this.groupBudgets = [];
+        this.groupBudgetsError = null;
+      }
+    }
+  };
+
   // Dialog refs
   @query('scion-group-form-dialog')
   private editDialog!: ScionGroupFormDialog;
@@ -103,7 +140,7 @@ export class ScionPageAdminGroupDetail extends LitElement {
     .group-icon {
       width: 2.5rem;
       height: 2.5rem;
-      border-radius: 0.5rem;
+      border-radius: var(--scion-radius);
       display: flex;
       align-items: center;
       justify-content: center;
@@ -258,6 +295,8 @@ export class ScionPageAdminGroupDetail extends LitElement {
 
   override connectedCallback(): void {
     super.connectedCallback();
+    this.tokenBudgetsFlagEnabled = tokenBudgetsEnabled();
+    window.addEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.boundOnFeatureFlagsChanged);
     if (typeof window !== 'undefined') {
       const match = window.location.pathname.match(/\/admin\/groups\/([^/]+)/);
       if (match) {
@@ -265,6 +304,11 @@ export class ScionPageAdminGroupDetail extends LitElement {
       }
     }
     void this.loadGroup();
+  }
+
+  override disconnectedCallback(): void {
+    super.disconnectedCallback();
+    window.removeEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.boundOnFeatureFlagsChanged);
   }
 
   private async loadGroup(): Promise<void> {
@@ -277,6 +321,9 @@ export class ScionPageAdminGroupDetail extends LitElement {
       void this.loadBoundaries();
       void this.resolveOwnerName();
       void this.loadMemberCount();
+      if (this.tokenBudgetsFlagEnabled && this.group.groupType !== 'project_agents') {
+        void this.loadGroupBudgets();
+      }
     } catch (err) {
       console.error('Failed to load group:', err);
       if (err instanceof GroupsApiError) {
@@ -327,6 +374,7 @@ export class ScionPageAdminGroupDetail extends LitElement {
   }
 
   private async loadBoundaries(): Promise<void> {
+    if (!accessConstraintsEnabled()) return;
     this.boundaryLoading = true;
     this.boundaryError = '';
 
@@ -355,6 +403,45 @@ export class ScionPageAdminGroupDetail extends LitElement {
     }
   }
 
+  private async loadGroupBudgets(): Promise<void> {
+    if (!this.tokenBudgetsFlagEnabled || !this.group || this.group.groupType === 'project_agents') {
+      return;
+    }
+    const groupId = this.group.id;
+    this.groupBudgetsLoading = true;
+    this.groupBudgetsError = null;
+    this.groupBudgetsForbidden = false;
+
+    try {
+      const res = await apiFetch(`/api/v1/groups/${encodeURIComponent(groupId)}/usage/budgets`, {
+        suppressAccessDeniedToast: true,
+      });
+      if (!this.isConnected || this.group?.id !== groupId || !this.tokenBudgetsFlagEnabled) return;
+      if (res.status === 403) {
+        this.groupBudgets = [];
+        this.groupBudgetsForbidden = true;
+        return;
+      }
+      if (res.status === 404) {
+        this.groupBudgets = [];
+        return;
+      }
+      if (!res.ok) {
+        throw new Error(await extractApiError(res, `HTTP ${res.status}`));
+      }
+      const data = (await res.json()) as GroupUsageBudgetsResponse;
+      this.groupBudgets = data.budgets ?? [];
+    } catch (err) {
+      if (!this.isConnected) return;
+      this.groupBudgetsError =
+        err instanceof Error ? err.message : 'Failed to load pooled group token budgets';
+    } finally {
+      if (this.isConnected) {
+        this.groupBudgetsLoading = false;
+      }
+    }
+  }
+
   private formatRelativeTime(dateString: string): string {
     return formatRelativeTime(dateString);
   }
@@ -370,19 +457,33 @@ export class ScionPageAdminGroupDetail extends LitElement {
 
     const labels = this.group.labels ? Object.entries(this.group.labels) : [];
     const isProjectAgents = this.group.groupType === 'project_agents';
+    const isScimManaged = Boolean(this.group.scimManaged);
     const canEdit = !isProjectAgents && canGroup(this.group._capabilities, 'update');
     const canDelete = !isProjectAgents && canGroup(this.group._capabilities, 'delete');
     const ownerDisplay = this.ownerDisplayName || this.group.ownerId || '\u2014';
 
     return html`
       <scion-detail-header heading=${this.group.name}>
-        <scion-back-link slot="back" href="/admin/groups">Back to Groups</scion-back-link>
+        <scion-breadcrumb
+          slot="back"
+          .crumbs=${[
+            { label: 'Groups', href: '/admin/groups' },
+            current(this.group.name || this.groupId),
+          ]}
+        ></scion-breadcrumb>
         <div slot="icon" class="group-icon ${this.group.groupType}" aria-hidden="true">
           <sl-icon name="${isProjectAgents ? 'cpu' : 'people'}"></sl-icon>
         </div>
         <span class="type-badge ${this.group.groupType}">
           ${isProjectAgents ? 'project agents' : 'explicit'}
         </span>
+        ${isScimManaged
+          ? html`
+              <sl-tooltip content="Managed by your identity provider via SCIM">
+                <sl-badge variant="primary" pill data-scim-managed-badge>SCIM</sl-badge>
+              </sl-tooltip>
+            `
+          : nothing}
         <span slot="meta" class="header-slug">${this.group.slug}</span>
         ${canEdit || canDelete
           ? html`
@@ -413,14 +514,33 @@ export class ScionPageAdminGroupDetail extends LitElement {
                           <sl-icon name="three-dots-vertical" aria-hidden="true"></sl-icon>
                         </sl-button>
                         <sl-menu>
-                          <sl-menu-item
-                            id="delete-group-item"
-                            @click=${() => this.handleDeleteClick()}
-                            style="color: var(--sl-color-danger-600, #dc2626);"
-                          >
-                            <sl-icon slot="prefix" name="trash" aria-hidden="true"></sl-icon>
-                            Delete group
-                          </sl-menu-item>
+                          ${isScimManaged
+                            ? html`
+                                <sl-tooltip content="Managed by your identity provider via SCIM">
+                                  <sl-menu-item
+                                    id="delete-group-item"
+                                    disabled
+                                    data-scim-delete-disabled
+                                  >
+                                    <sl-icon
+                                      slot="prefix"
+                                      name="trash"
+                                      aria-hidden="true"
+                                    ></sl-icon>
+                                    Delete group
+                                  </sl-menu-item>
+                                </sl-tooltip>
+                              `
+                            : html`
+                                <sl-menu-item
+                                  id="delete-group-item"
+                                  @click=${() => this.handleDeleteClick()}
+                                  style="color: var(--sl-color-danger-600, #dc2626);"
+                                >
+                                  <sl-icon slot="prefix" name="trash" aria-hidden="true"></sl-icon>
+                                  Delete group
+                                </sl-menu-item>
+                              `}
                         </sl-menu>
                       </sl-dropdown>
                     `
@@ -438,7 +558,16 @@ export class ScionPageAdminGroupDetail extends LitElement {
               ${this.group.projectId ?? 'unknown'} and cannot be edited.
             </sl-alert>
           `
-        : nothing}
+        : isScimManaged
+          ? html`
+              <sl-alert variant="neutral" open class="system-managed-alert" data-scim-managed-alert>
+                <sl-icon slot="icon" name="info-circle" aria-hidden="true"></sl-icon>
+                This group is managed by your identity provider via SCIM. Name, description, owner,
+                deletion, and human user memberships are controlled by SCIM; labels and nested group
+                or agent memberships can still be managed locally.
+              </sl-alert>
+            `
+          : nothing}
 
       <div class="details-card">
         <div class="details-grid">
@@ -481,19 +610,39 @@ export class ScionPageAdminGroupDetail extends LitElement {
         </div>
       </div>
 
-      <scion-boundary-summary-notice
-        label="Access constraints"
-        .groups=${this.boundaryGroups}
-        ?loading=${this.boundaryLoading}
-        error=${this.boundaryError}
-        filterUrl="/admin/access-boundaries?subjectKind=group&subjectId=${encodeURIComponent(
-          this.groupId
-        )}"
-      ></scion-boundary-summary-notice>
+      ${accessConstraintsEnabled()
+        ? html`
+            <scion-boundary-summary-notice
+              label="Access constraints"
+              .groups=${this.boundaryGroups}
+              ?loading=${this.boundaryLoading}
+              error=${this.boundaryError}
+              filterUrl="/admin/access-boundaries?subjectKind=group&subjectId=${encodeURIComponent(
+                this.groupId
+              )}"
+            ></scion-boundary-summary-notice>
+          `
+        : nothing}
+      ${this.tokenBudgetsFlagEnabled && !isProjectAgents && !this.groupBudgetsForbidden
+        ? html`
+            <div style="margin-bottom: 1.5rem;" data-testid="group-token-budgets-section">
+              <scion-token-budgets-panel
+                heading="Pooled Token Budgets"
+                emptyMessage="No pooled token budgets configured for this group."
+                .budgets=${this.groupBudgets}
+                ?loading=${this.groupBudgetsLoading}
+                .error=${this.groupBudgetsError}
+                nonAdditive
+                @budgets-refresh=${() => this.loadGroupBudgets()}
+              ></scion-token-budgets-panel>
+            </div>
+          `
+        : nothing}
 
       <scion-group-member-editor
         groupId=${this.group.id}
         ?readOnly=${isProjectAgents}
+        .scimManaged=${isScimManaged}
         .capabilities=${this.group._capabilities}
       ></scion-group-member-editor>
 
@@ -508,7 +657,16 @@ export class ScionPageAdminGroupDetail extends LitElement {
         .group=${this.group}
         .memberCount=${this.memberCount}
         @group-deleted=${(e: CustomEvent<GroupDeletedDetail>) => this.handleGroupDeleted(e)}
-        @sl-after-hide=${() => this.returnFocusToOverflowTrigger()}
+        @sl-after-hide=${(e: Event) => {
+          const origin = e.composedPath()[0];
+          if (
+            origin !== e.currentTarget &&
+            !(origin instanceof Element && origin.tagName === 'SL-DIALOG')
+          ) {
+            return;
+          }
+          this.returnFocusToOverflowTrigger();
+        }}
       ></scion-group-delete-dialog>
     `;
   }
@@ -518,6 +676,7 @@ export class ScionPageAdminGroupDetail extends LitElement {
   }
 
   private handleDeleteClick(): void {
+    if (this.group?.scimManaged) return;
     this.deleteDialog?.show();
   }
 
@@ -552,6 +711,7 @@ export class ScionPageAdminGroupDetail extends LitElement {
 
   private renderLoading() {
     return html`
+      <scion-breadcrumb .crumbs=${[{ label: 'Groups', href: '/admin/groups' }]}></scion-breadcrumb>
       <div class="loading-state">
         <sl-spinner></sl-spinner>
         <p>Loading group...</p>
@@ -561,7 +721,7 @@ export class ScionPageAdminGroupDetail extends LitElement {
 
   private renderError() {
     return html`
-      <scion-back-link href="/admin/groups">Back to Groups</scion-back-link>
+      <scion-breadcrumb .crumbs=${[{ label: 'Groups', href: '/admin/groups' }]}></scion-breadcrumb>
 
       <div class="error-state" role="alert">
         <sl-icon name="exclamation-triangle" aria-hidden="true"></sl-icon>

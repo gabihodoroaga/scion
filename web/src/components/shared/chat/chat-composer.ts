@@ -20,8 +20,8 @@
  * Textarea with:
  * - Character counter (rune-aware via Intl.Segmenter where available)
  * - 2000 character limit with visual feedback (AC10)
- * - Always sends formatted (plain: false)
- * - Sends via `chat-send` custom event: {text, plain, interrupt, mentions}
+ * - Always sends formatted
+ * - Sends via `chat-send` custom event: {text, interrupt, mentions}
  * - @-mention autocomplete integration (Phase 4)
  * - The composer knows nothing about the network
  * - Send on Enter (Shift+Enter for newline); on touch-primary devices Enter
@@ -31,16 +31,18 @@
  */
 
 import { LitElement, html, css, nothing } from 'lit';
+import {
+  syncSingleSelectMenuChecked,
+  type SlCheckboxMenuItem,
+} from '../../../utils/menu-checkbox.js';
 import type { TemplateResult } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
 import { guard } from 'lit/directives/guard.js';
 import { live } from 'lit/directives/live.js';
 import type { Agent } from '../../../shared/types.js';
 import type { MentionAcceptDetail } from './mention-autocomplete.js';
-import type { SlashCommandDetail } from './slash-autocomplete.js';
 import { blurElement, focusElement } from '../focus-moved.js';
 import './mention-autocomplete.js';
-import './slash-autocomplete.js';
 import { showToast } from '../../../utils/toast.js';
 import { LongPressController } from './long-press.js';
 import type { ActionSheetItem, ActionSheetSelectDetail } from './chat-action-sheet.js';
@@ -50,11 +52,17 @@ import './chat-schedule-dialog.js';
 import { TOUCH_PRIMARY_QUERY } from '../../../utils/input-modality.js';
 import { chatDraftStorageKey } from '../../../client/chat-drafts.js';
 import { saveDraftForConversation } from './chat-wake.js';
-import { ARTIFACTS_FLAG, MAX_MESSAGE_ARTIFACTS } from '../../../client/artifacts.js';
+import {
+  ARTIFACTS_FLAG,
+  ATTACHMENT_ARTIFACTS_FLAG,
+  MAX_MESSAGE_ARTIFACTS,
+} from '../../../client/artifacts.js';
 import { isFeatureEnabled } from '../../../utils/feature-flags.js';
 import type { ArtifactPickerSelectDetail, PendingArtifact } from './artifact-picker.js';
 import './artifact-picker.js';
 import { findDefaultAgent } from './default-agent.js';
+import { hasStandaloneMentionToken } from './prose-mentions.js';
+import { deduplicateAttachmentFiles } from './attachment-name.js';
 
 /** The touch presentation of the send button's right-click menu. */
 const SEND_SHEET_INTERRUPT: ActionSheetItem = {
@@ -106,7 +114,6 @@ export const ATTACHMENT_ACCEPT = '';
 /** Event detail for the chat-send custom event. */
 export interface ChatSendDetail {
   text: string;
-  plain: boolean;
   interrupt: boolean;
   onSuccess: () => void;
   /** Restore composer state on send failure. */
@@ -133,6 +140,7 @@ export interface ChatScheduleDetail {
   text: string;
   fireAt: string;
   replyToId?: string;
+  wake?: boolean;
   onSuccess: () => void;
   /** Restore composer state when scheduling fails. */
   onError?: (errorMsg: string) => void;
@@ -247,6 +255,10 @@ export class ScionChatComposer extends LitElement {
   @property()
   projectId = '';
 
+  /** Project display name for the attachment visibility line (v2 mode). */
+  @property()
+  projectName = '';
+
   /** The signed-in user's id; the artifact picker shows their artifacts as "You". */
   @property()
   currentUserId = '';
@@ -256,6 +268,10 @@ export class ScionChatComposer extends LitElement {
   /** Reply-to context: shows a reply preview bar above the input. */
   @property({ type: Object })
   replyTo: { messageId: string; senderName: string; content: string } | null = null;
+
+  /** Optional non-blocking inline warning displayed in the reply bar (e.g. deleted reply target). */
+  @property({ type: String })
+  replyTargetWarning = '';
 
   /** Edit mode: populates the textarea with existing content. */
   @property({ type: Object })
@@ -273,6 +289,13 @@ export class ScionChatComposer extends LitElement {
    */
   @property({ type: Boolean })
   scheduleSendEnabled = false;
+
+  /**
+   * Whether the Schedule send dialog offers the opt-in wake checkbox (topics
+   * and agent DMs, never user-to-user DMs).
+   */
+  @property({ type: Boolean })
+  wakeAvailable = false;
 
   /** Whether the Schedule send dialog is open. */
   @state() private showScheduleDialog = false;
@@ -293,6 +316,22 @@ export class ScionChatComposer extends LitElement {
 
   /** W7: Upload in progress. */
   @state() private uploading = false;
+
+  /** Active chunked chat attachment upload batches, each with its own AbortController. */
+  @state() private _uploadBatches: Array<{
+    id: number;
+    label: string;
+    percent: number;
+    controller: AbortController;
+  }> = [];
+
+  private _nextUploadBatchId = 0;
+
+  /** Active legacy upload IDs for the current conversation. */
+  @state() private _legacyUploadIds: number[] = [];
+
+  /** Filenames currently in flight, keyed by upload batch ID, for collision deduplication. */
+  private _inFlightUploadNames = new Map<number, string[]>();
 
   /** Artifacts picked with "Attach artifact", sent as references. */
   @state() private pendingArtifacts: PendingArtifact[] = [];
@@ -360,10 +399,10 @@ export class ScionChatComposer extends LitElement {
       // made in: a topic upload carries the topic's project, which a DM
       // refuses at send. Drafts keep only text, so they are dropped rather
       // than carried over.
+      this.abortAllUploads();
       this.pendingFiles = [];
       this.uploadFailures = [];
       this.pendingArtifacts = [];
-      this.uploading = false;
       this.resetMentionTracking();
       this.restoreDraft();
     }
@@ -429,7 +468,7 @@ export class ScionChatComposer extends LitElement {
 
     sl-textarea::part(base) {
       font-size: var(--chat-fs-lg);
-      border-radius: 0.75rem;
+      border-radius: var(--scion-radius-lg);
       background: var(--scion-surface-raised, #ffffff);
       border-color: var(--scion-border, #e2e8f0);
     }
@@ -599,7 +638,7 @@ export class ScionChatComposer extends LitElement {
       margin-bottom: 0.25rem;
       background: var(--scion-surface, #ffffff);
       border: 1px solid var(--scion-border, #e2e8f0);
-      border-radius: 0.5rem;
+      border-radius: var(--scion-radius);
       box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12);
       min-width: 180px;
       padding: 0.25rem 0;
@@ -693,7 +732,7 @@ export class ScionChatComposer extends LitElement {
       font-size: var(--chat-fs-base);
       color: var(--scion-text-muted, #64748b);
       background: var(--scion-bg-subtle, #f1f5f9);
-      border-radius: 0.5rem 0.5rem 0 0;
+      border-radius: var(--scion-radius) var(--scion-radius) 0 0;
       border: 1px solid var(--scion-border, #e2e8f0);
       border-bottom: none;
       /* Keep the tab over the composer's content, which moves in by the
@@ -735,7 +774,7 @@ export class ScionChatComposer extends LitElement {
     }
 
     .destination-chip.dm {
-      background: var(--scion-primary-50, #eff6ff);
+      background: var(--scion-primary-tint, #eff6ff);
     }
 
     /* In a narrow composer the chip keeps to one line: a long agent name is
@@ -776,7 +815,7 @@ export class ScionChatComposer extends LitElement {
       padding: 0.125rem 0.25rem 0.125rem 0.5rem;
       border: 1px solid var(--sl-color-primary-200, #bfdbfe);
       background: var(--sl-color-primary-50, #eff6ff);
-      border-radius: 0.5rem;
+      border-radius: var(--scion-radius);
       font-size: var(--chat-fs-sm);
       max-width: 100%;
     }
@@ -815,7 +854,7 @@ export class ScionChatComposer extends LitElement {
       padding: 0.25rem 0.5rem;
       background: var(--scion-bg-subtle, #f1f5f9);
       border: 1px solid var(--scion-border, #e2e8f0);
-      border-radius: 0.375rem;
+      border-radius: calc(var(--scion-radius) * 0.75);
       font-size: var(--chat-fs-sm);
       color: var(--scion-text, #1e293b);
       max-width: 200px;
@@ -825,7 +864,7 @@ export class ScionChatComposer extends LitElement {
       width: 24px;
       height: 24px;
       object-fit: cover;
-      border-radius: 0.25rem;
+      border-radius: var(--scion-radius-sm);
     }
 
     .pending-file .file-name {
@@ -847,6 +886,15 @@ export class ScionChatComposer extends LitElement {
 
     .pending-file .remove-btn:hover {
       color: var(--scion-danger-600, #dc2626);
+    }
+
+    .attachment-visibility {
+      flex: 1 0 100%;
+      display: flex;
+      align-items: center;
+      gap: 0.25rem;
+      font-size: var(--chat-fs-xs);
+      color: var(--scion-text-muted);
     }
 
     .upload-failures {
@@ -880,6 +928,9 @@ export class ScionChatComposer extends LitElement {
     }
 
     .upload-progress {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
       font-size: var(--chat-fs-sm);
       color: var(--scion-text-muted, #64748b);
       padding: 0 0.25rem;
@@ -892,14 +943,38 @@ export class ScionChatComposer extends LitElement {
        same height whatever the frame, so the field's cap stays monotonic. */
     .reply-bar {
       display: flex;
-      align-items: center;
-      gap: 0.5rem;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 0.25rem;
       padding: calc(0.375rem - 0.25rem * var(--scion-chat-kb-open, 0)) 0.75rem;
       background: var(--scion-bg, #f8fafc);
       border-left: 3px solid var(--scion-primary-400, #60a5fa);
-      border-radius: 0 0.25rem 0.25rem 0;
+      border-radius: 0 var(--scion-radius-sm) var(--scion-radius-sm) 0;
       font-size: var(--chat-fs-base);
       color: var(--scion-text-secondary, #475569);
+    }
+
+    .reply-bar.has-warning {
+      border-left-color: var(--scion-warning-400, #fbbf24);
+    }
+
+    .reply-bar-main {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    .reply-warning {
+      display: flex;
+      align-items: center;
+      gap: 0.375rem;
+      font-size: var(--chat-fs-xs);
+      color: var(--scion-warning-600, #d97706);
+    }
+
+    .reply-warning sl-icon {
+      flex-shrink: 0;
+      font-size: var(--chat-fs-sm);
     }
 
     /* The sender and a one-line excerpt: on two lines normally, side by
@@ -950,7 +1025,7 @@ export class ScionChatComposer extends LitElement {
       padding: calc(0.375rem - 0.25rem * var(--scion-chat-kb-open, 0)) 0.75rem;
       background: var(--scion-warning-50, #fffbeb);
       border-left: 3px solid var(--scion-warning-400, #fbbf24);
-      border-radius: 0 0.25rem 0.25rem 0;
+      border-radius: 0 var(--scion-radius-sm) var(--scion-radius-sm) 0;
       font-size: var(--chat-fs-base);
       color: var(--scion-neutral-600, #475569);
     }
@@ -978,9 +1053,9 @@ export class ScionChatComposer extends LitElement {
       display: flex;
       align-items: center;
       justify-content: center;
-      background: rgba(59, 130, 246, 0.08);
+      background: color-mix(in srgb, var(--scion-primary, #3b82f6) 8%, transparent);
       border: 2px dashed var(--scion-primary, #3b82f6);
-      border-radius: 0.75rem;
+      border-radius: var(--scion-radius-lg);
       pointer-events: none;
     }
 
@@ -1052,6 +1127,11 @@ export class ScionChatComposer extends LitElement {
         flex: none;
       }
 
+      .attachment-visibility {
+        flex: 0 0 auto;
+        white-space: nowrap;
+      }
+
       /* A reply or edit bar's cancel button is a 44px square target with
          the icon at its usual size. The bar (always the first row) is at
          least 44px less the space above it in the wrapper (the composer's
@@ -1103,6 +1183,7 @@ export class ScionChatComposer extends LitElement {
 
   override disconnectedCallback(): void {
     super.disconnectedCallback();
+    this.abortAllUploads();
     // Flush any pending draft so it is not lost when the component unmounts.
     this.flushDraft(this.conversationKey);
   }
@@ -1242,6 +1323,11 @@ export class ScionChatComposer extends LitElement {
                 `
               : nothing}
             <div class="textarea-wrapper">
+              <scion-mention-autocomplete
+                .agents=${this.agents}
+                .members=${this.members}
+                @mention-accept=${this.handleMentionAccept}
+              ></scion-mention-autocomplete>
               <sl-textarea
                 enterkeyhint="enter"
                 placeholder=${inEditMode ? 'Edit your message...' : 'Send a message...'}
@@ -1254,14 +1340,6 @@ export class ScionChatComposer extends LitElement {
                 @paste=${this.handlePaste}
                 ?disabled=${this.disabled}
               ></sl-textarea>
-              <scion-mention-autocomplete
-                .agents=${this.agents}
-                .members=${this.members}
-                @mention-accept=${this.handleMentionAccept}
-              ></scion-mention-autocomplete>
-              <scion-slash-autocomplete
-                @slash-command=${this.handleSlashCommand}
-              ></scion-slash-autocomplete>
             </div>
             <div class="send-container">
               <sl-button
@@ -1291,6 +1369,7 @@ export class ScionChatComposer extends LitElement {
               ${this.scheduleSendEnabled
                 ? html`<scion-chat-schedule-dialog
                     .open=${this.showScheduleDialog}
+                    .wakeAvailable=${this.wakeAvailable}
                     @schedule-confirm=${this.handleScheduleConfirm}
                     @schedule-cancel=${this.handleScheduleCancel}
                   ></scion-chat-schedule-dialog>`
@@ -1345,7 +1424,29 @@ export class ScionChatComposer extends LitElement {
           ${this.pendingArtifacts.length > 0 ? this.renderPendingArtifacts() : nothing}
           ${this.pendingFiles.length > 0 ? this.renderPendingFiles() : nothing}
           ${this.uploadFailures.length > 0 ? this.renderUploadFailures() : nothing}
-          ${this.uploading ? html`<div class="upload-progress">Uploading...</div>` : nothing}
+          ${this._uploadBatches.map(
+            (batch) =>
+              html`<div class="upload-progress" role="status" data-upload-batch=${batch.id}>
+                <span
+                  >${this._uploadBatches.length > 1
+                    ? `Uploading ${batch.label}... ${batch.percent}%`
+                    : `Uploading... ${batch.percent}%`}</span
+                >
+                <sl-button
+                  size="small"
+                  variant="text"
+                  class="upload-cancel-btn"
+                  data-upload-batch=${batch.id}
+                  @click=${() => this.cancelUpload(batch.id)}
+                  >Cancel</sl-button
+                >
+              </div>`
+          )}
+          ${this._legacyUploadIds.length > 0
+            ? html`<div class="upload-progress" role="status">
+                <span>Uploading...</span>
+              </div>`
+            : nothing}
         </div>
       </div>
     `;
@@ -1357,16 +1458,26 @@ export class ScionChatComposer extends LitElement {
   private renderReplyBar() {
     if (!this.replyTo) return nothing;
     return html`
-      <div class="reply-bar">
-        <div class="reply-info">
-          <span class="reply-sender">${this.replyTo.senderName}</span>
-          <span class="reply-content">${this.replyTo.content}</span>
+      <div class="reply-bar${this.replyTargetWarning ? ' has-warning' : ''}">
+        <div class="reply-bar-main">
+          <div class="reply-info">
+            <span class="reply-sender">${this.replyTo.senderName}</span>
+            <span class="reply-content">${this.replyTo.content}</span>
+          </div>
+          <sl-icon-button
+            name="x-lg"
+            label="Cancel reply"
+            @click=${this.cancelReply}
+          ></sl-icon-button>
         </div>
-        <sl-icon-button
-          name="x-lg"
-          label="Cancel reply"
-          @click=${this.cancelReply}
-        ></sl-icon-button>
+        ${this.replyTargetWarning
+          ? html`
+              <div class="reply-warning" role="status">
+                <sl-icon name="exclamation-triangle"></sl-icon>
+                <span>${this.replyTargetWarning}</span>
+              </div>
+            `
+          : nothing}
       </div>
     `;
   }
@@ -1467,14 +1578,14 @@ export class ScionChatComposer extends LitElement {
         >
         ${agentMembers.map(
           (m) => html`
-            <sl-menu-item value=${m.name} ?checked=${current === m}>
+            <sl-menu-item type="checkbox" value=${m.name} ?checked=${current === m}>
               <span slot="prefix" style="font-size: 1.1em;">🤖</span>
               ${m.name}
             </sl-menu-item>
           `
         )}
         <sl-divider></sl-divider>
-        <sl-menu-item value="__clear__" ?checked=${!this.defaultAgent}>
+        <sl-menu-item type="checkbox" value="__clear__" ?checked=${!this.defaultAgent}>
           <sl-icon slot="prefix" name="x-circle"></sl-icon>
           No agent
         </sl-menu-item>
@@ -1484,10 +1595,12 @@ export class ScionChatComposer extends LitElement {
 
   /** Handle agent selection from the dropdown menu. */
   private handleAgentMenuSelect(e: Event): void {
-    const detail = (e as CustomEvent<{ item?: HTMLElement }>).detail;
+    const detail = (e as CustomEvent<{ item?: SlCheckboxMenuItem }>).detail;
     const item = detail?.item;
     const value = item?.getAttribute('value') || '';
     const newDefault = value === '__clear__' ? '' : value;
+    const currentValue = this.defaultAgentMember()?.name ?? (this.defaultAgent ? '' : '__clear__');
+    syncSingleSelectMenuChecked(item, value === currentValue);
 
     if (newDefault === this.defaultAgent) return;
     // Picking the agent that is already the default (stored by ID or slug)
@@ -1520,9 +1633,8 @@ export class ScionChatComposer extends LitElement {
       this.dispatchEvent(new CustomEvent('chat-typing', { bubbles: true, composed: true }));
     }
 
-    // Feed the autocomplete components.
+    // Feed the mention autocomplete component.
     this.notifyMentionAutocompleteOfTextChange();
-    this.notifySlashAutocompleteOfTextChange();
   }
 
   /** Tell the mention-autocomplete component about the current text/cursor. */
@@ -1533,17 +1645,6 @@ export class ScionChatComposer extends LitElement {
     const textarea = this.getTextareaElement();
     if (autocomplete && textarea) {
       autocomplete.handleInput(this.text, textarea.selectionStart ?? this.text.length, textarea);
-    }
-  }
-
-  /** Tell the slash-autocomplete component about the current text/cursor. */
-  private notifySlashAutocompleteOfTextChange(): void {
-    const slashAutocomplete = this.shadowRoot?.querySelector('scion-slash-autocomplete') as
-      | import('./slash-autocomplete.js').ScionSlashAutocomplete
-      | null;
-    if (slashAutocomplete) {
-      const cursorPos = this.getTextareaElement()?.selectionStart ?? this.text.length;
-      slashAutocomplete.handleInput(this.text, cursorPos);
     }
   }
 
@@ -1611,21 +1712,13 @@ export class ScionChatComposer extends LitElement {
 
   private handleKeydown(e: KeyboardEvent): void {
     // Backspace/Delete right at the edge of an accepted mention removes the
-    // whole token atomically, ahead of the slash/mention autocomplete's own
-    // key handling (neither of which claims these keys).
+    // whole token atomically, ahead of the mention autocomplete's own key
+    // handling (which does not claim these keys).
     if ((e.key === 'Backspace' || e.key === 'Delete') && this.tryAtomicMentionDelete(e)) {
       return;
     }
 
-    // Let slash command autocomplete handle keys first.
-    const slashAutocomplete = this.shadowRoot?.querySelector('scion-slash-autocomplete') as
-      | import('./slash-autocomplete.js').ScionSlashAutocomplete
-      | null;
-    if (slashAutocomplete?.handleKeydown(e)) {
-      return; // consumed by slash autocomplete
-    }
-
-    // Then let the mention autocomplete handle keys.
+    // Let the mention autocomplete handle keys first.
     const autocomplete = this.shadowRoot?.querySelector('scion-mention-autocomplete') as
       | import('./mention-autocomplete.js').ScionMentionAutocomplete
       | null;
@@ -1702,37 +1795,13 @@ export class ScionChatComposer extends LitElement {
       if (ta) {
         ta.setSelectionRange(cursorPos, cursorPos);
       }
-      // An atomic delete bypasses the native input event both autocomplete
-      // components normally listen to. Tell them directly so their own
-      // bookkeeping (e.g. a dismissed-trigger position) doesn't go stale
-      // relative to the new text, and each stays closed rather than
-      // reopening on stale state (#1912).
+      // An atomic delete bypasses the native input event the mention
+      // autocomplete component normally listens to. Tell it directly so its
+      // own bookkeeping (e.g. a dismissed-trigger position) doesn't go stale
+      // relative to the new text, and it stays closed rather than reopening on
+      // stale state (#1912).
       this.notifyMentionAutocompleteOfTextChange();
-      this.notifySlashAutocompleteOfTextChange();
     });
-  }
-
-  private handleSlashCommand(e: CustomEvent<SlashCommandDetail>): void {
-    const { command } = e.detail;
-    // Extract args from the current text: `/command arg1 arg2`
-    const text = this.text.trim();
-    const spaceIdx = text.indexOf(' ');
-    const args = spaceIdx >= 0 ? text.slice(spaceIdx + 1).trim() : '';
-
-    this.dispatchEvent(
-      new CustomEvent('chat-slash-command', {
-        detail: { command, args },
-        bubbles: true,
-        composed: true,
-      })
-    );
-
-    // Clear the text input after dispatching.
-    this.text = '';
-    this.runeCount = 0;
-    this.resetMentionTracking();
-    this.clearDraft();
-    this.focusTextarea();
   }
 
   private handleMentionAccept(e: CustomEvent<MentionAcceptDetail>): void {
@@ -1867,6 +1936,20 @@ export class ScionChatComposer extends LitElement {
     `;
   }
 
+  /** Visibility notice shown under pending attachment chips (ptone/scion#4598, #4599). */
+  private attachmentVisibilityText(): string {
+    if (this.isDirectMessage()) {
+      return this.peerName
+        ? `Visible to you and ${this.peerName}`
+        : 'Visible to you and the other participant';
+    }
+    const project = this.projectName || this.projectId;
+    if (project) {
+      return `Visible to everyone in ${project}`;
+    }
+    return 'Visible to members of this conversation';
+  }
+
   /** Render the pending uploaded files as previews/chips. */
   private renderPendingFiles() {
     return html`
@@ -1884,6 +1967,9 @@ export class ScionChatComposer extends LitElement {
             </div>
           `
         )}
+        ${isFeatureEnabled(ATTACHMENT_ARTIFACTS_FLAG)
+          ? html`<div class="attachment-visibility">${this.attachmentVisibilityText()}</div>`
+          : nothing}
       </div>
     `;
   }
@@ -1942,6 +2028,43 @@ export class ScionChatComposer extends LitElement {
     await this.uploadFiles(Array.from(files));
   }
 
+  private syncUploadingState(): void {
+    this.uploading = this._uploadBatches.length > 0 || this._legacyUploadIds.length > 0;
+  }
+
+  private recordUploadFailures(newFailures: UploadFailure[]): void {
+    if (newFailures.length === 0) return;
+    this.uploadFailures = [...this.uploadFailures, ...newFailures];
+  }
+
+  private abortAllUploads(): void {
+    for (const batch of this._uploadBatches) {
+      batch.controller.abort();
+    }
+    this._uploadBatches = [];
+    this._legacyUploadIds = [];
+    this._inFlightUploadNames.clear();
+    this.uploading = false;
+  }
+
+  /** Names already queued or currently uploading in this composer. */
+  private getOccupiedAttachmentNames(): string[] {
+    const names = this.pendingFiles.map((f) => f.name);
+    for (const batchNames of this._inFlightUploadNames.values()) {
+      names.push(...batchNames);
+    }
+    return names;
+  }
+
+  /** Cancel an in-progress large attachment upload batch (by ID, or latest if omitted). */
+  private cancelUpload(batchId?: number): void {
+    if (batchId !== undefined) {
+      this._uploadBatches.find((b) => b.id === batchId)?.controller.abort();
+      return;
+    }
+    this._uploadBatches[this._uploadBatches.length - 1]?.controller.abort();
+  }
+
   /**
    * Upload one or more files to the attachment endpoint.
    * Shared by the file picker, paste handler, and drag-and-drop handler.
@@ -1967,8 +2090,131 @@ export class ScionChatComposer extends LitElement {
     const uploadKey = this.conversationKey;
     const switchedAway = (): boolean => this.conversationKey !== uploadKey;
 
-    this.uploading = true;
+    // Clear stale failures from a previous completed upload when no other
+    // batch is currently in flight; overlapping batches append instead of
+    // replacing each other's failures.
+    if (this._uploadBatches.length === 0 && this._legacyUploadIds.length === 0) {
+      this.uploadFailures = [];
+    }
+
+    // Give colliding files unique names before upload (case-insensitively and
+    // after the hub's delivered-name reduction) so repeated clipboard pastes
+    // like Windows' `image.png` are not rejected at send time (#10709).
+    const dedupedFiles = deduplicateAttachmentFiles(files, this.getOccupiedAttachmentNames());
+    const batchId = ++this._nextUploadBatchId;
+    this._inFlightUploadNames.set(
+      batchId,
+      dedupedFiles.map((f) => f.name)
+    );
+
+    if (isFeatureEnabled('hub.large_uploads')) {
+      const controller = new AbortController();
+      const label =
+        dedupedFiles.length === 1 ? dedupedFiles[0].name : `${dedupedFiles.length} files`;
+      this._uploadBatches = [
+        ...this._uploadBatches,
+        { id: batchId, label, percent: 0, controller },
+      ];
+      this.syncUploadingState();
+      try {
+        const [{ uploadChatAttachments }, { getUploadLimits, formatUploadSize }] =
+          await Promise.all([
+            import('../../../client/chunked-upload.js'),
+            import('../../../client/upload-limits.js'),
+          ]);
+        const limits = await getUploadLimits();
+        if (switchedAway()) return;
+
+        // Pre-send check against the hub's effective chat attachment limit
+        // (the chunked / artifact limit, not the 100 MiB legacy clamp).
+        const failures: UploadFailure[] = [];
+        const accepted: File[] = [];
+        for (const file of dedupedFiles) {
+          if (file.size > limits.maxAttachmentSize) {
+            failures.push({
+              name: file.name,
+              error: `exceeds the maximum size of ${formatUploadSize(limits.maxAttachmentSize)}`,
+            });
+          } else {
+            accepted.push(file);
+          }
+        }
+
+        if (accepted.length === 0) {
+          this.recordUploadFailures(failures);
+          return;
+        }
+
+        const result = await uploadChatAttachments(accepted, {
+          ...(!this.isDirectMessage() ? { projectId: this.projectId } : {}),
+          legacyMaxFileSize: limits.maxAttachmentSize,
+          onProgress: (sent, total) => {
+            if (switchedAway()) return;
+            const pct = total > 0 ? Math.min(100, Math.round((sent / total) * 100)) : 100;
+            this._uploadBatches = this._uploadBatches.map((b) =>
+              b.id === batchId ? { ...b, percent: pct } : b
+            );
+          },
+          signal: controller.signal,
+        });
+        if (switchedAway()) return;
+
+        this.recordUploadFailures([...failures, ...result.failures]);
+        if (result.attachments.length > 0) {
+          this.pendingFiles = [...this.pendingFiles, ...result.attachments];
+        }
+      } catch (err) {
+        if (switchedAway()) return;
+        if (err instanceof Error && err.name === 'UploadCancelledError') {
+          return;
+        }
+        this.dispatchEvent(
+          new CustomEvent('composer-error', {
+            detail: { message: err instanceof Error ? err.message : 'Upload failed' },
+            bubbles: true,
+            composed: true,
+          })
+        );
+      } finally {
+        this._inFlightUploadNames.delete(batchId);
+        this._uploadBatches = this._uploadBatches.filter((b) => b.id !== batchId);
+        if (!switchedAway()) {
+          this.syncUploadingState();
+        }
+      }
+      return;
+    }
+
+    const legacyId = batchId;
+    this._legacyUploadIds = [...this._legacyUploadIds, legacyId];
+    this.syncUploadingState();
     try {
+      const { apiFetch } = await import('../../../client/api.js');
+      const { getUploadLimits, formatUploadSize } =
+        await import('../../../client/upload-limits.js');
+      const limits = await getUploadLimits();
+      if (switchedAway()) return;
+
+      // A file over the hub's per-file limit is named with that limit here,
+      // before anything is sent.
+      const failures: UploadFailure[] = [];
+      const accepted: File[] = [];
+      for (const file of dedupedFiles) {
+        if (file.size > limits.maxAttachmentSize) {
+          failures.push({
+            name: file.name,
+            error: `exceeds the maximum size of ${formatUploadSize(limits.maxAttachmentSize)}`,
+          });
+        } else {
+          accepted.push(file);
+        }
+      }
+
+      if (accepted.length === 0) {
+        this.recordUploadFailures(failures);
+        return;
+      }
+
       const formData = new FormData();
       // A DM belongs to no project, and the hub accepts only project-less
       // uploads there. The composer can still hold a projectId in a DM (an
@@ -1977,11 +2223,10 @@ export class ScionChatComposer extends LitElement {
       if (!this.isDirectMessage()) {
         formData.append('project_id', this.projectId);
       }
-      for (const file of files) {
+      for (const file of accepted) {
         formData.append('files', file);
       }
 
-      const { apiFetch } = await import('../../../client/api.js');
       const res = await apiFetch('/api/v1/chat/attachments', {
         method: 'POST',
         body: formData,
@@ -2001,13 +2246,14 @@ export class ScionChatComposer extends LitElement {
       // The server reports per file: some may be stored while others are
       // refused. Anything it did take is attached, and the refusals are named
       // rather than collapsed into one "upload failed".
-      this.uploadFailures = data.failures ?? [];
+      const batchFailures = [...failures, ...(data.failures ?? [])];
+      this.recordUploadFailures(batchFailures);
       if (data.attachments?.length) {
         this.pendingFiles = [...this.pendingFiles, ...data.attachments];
       }
 
       // A failure with no per-file detail is about the request itself.
-      if (!res.ok && this.uploadFailures.length === 0) {
+      if (!res.ok && batchFailures.length === 0) {
         this.dispatchEvent(
           new CustomEvent('composer-error', {
             detail: { message: data.error?.message || data.message || 'Upload failed' },
@@ -2026,9 +2272,11 @@ export class ScionChatComposer extends LitElement {
         })
       );
     } finally {
-      // After a switch the indicator belongs to the new conversation, which
-      // the switch already reset; an upload started there may be running.
-      if (!switchedAway()) this.uploading = false;
+      // Remove only this upload's own ID so a settle from an earlier
+      // conversation cannot corrupt an active upload in the current one.
+      this._inFlightUploadNames.delete(batchId);
+      this._legacyUploadIds = this._legacyUploadIds.filter((id) => id !== legacyId);
+      if (!switchedAway()) this.syncUploadingState();
     }
   }
 
@@ -2155,7 +2403,6 @@ export class ScionChatComposer extends LitElement {
     // Phase-3: Build detail with optional replyToId.
     const detail: ChatSendDetail = {
       text: trimmed,
-      plain: false,
       interrupt,
       mentions,
       attachmentIds,
@@ -2481,14 +2728,14 @@ export class ScionChatComposer extends LitElement {
 
   private readonly handleScheduleConfirm = (e: CustomEvent<ScheduleConfirmDetail>): void => {
     this.showScheduleDialog = false;
-    this.doSchedule(e.detail.fireAt);
+    this.doSchedule(e.detail.fireAt, e.detail.wake);
   };
 
   /**
    * Schedule the current text for `fireAt`: clears the composer like a send
    * and dispatches `chat-schedule`; the parent restores it via onError.
    */
-  private doSchedule(fireAt: string): void {
+  private doSchedule(fireAt: string, wake?: boolean): void {
     if (this.editMessage || this.pendingFiles.length > 0 || this.pendingArtifacts.length > 0)
       return;
     const trimmed = this.text.trim();
@@ -2508,6 +2755,9 @@ export class ScionChatComposer extends LitElement {
     };
     if (this.replyTo) {
       detail.replyToId = this.replyTo.messageId;
+    }
+    if (wake) {
+      detail.wake = true;
     }
 
     this.text = '';
@@ -2541,6 +2791,120 @@ export class ScionChatComposer extends LitElement {
     this.runeCount = countRunes(this.text);
     this.saveDraft();
     return true;
+  }
+
+  /**
+   * Pre-fill resolved `@slug ` tokens at the start of the draft (e.g. from
+   * "Reply all"), registering each in `mentionRanges` + `acceptedMentions`
+   * while preserving existing draft text and any already-present mentions.
+   *
+   * When `opts.leadIn` is supplied (e.g. `'cc '` for agent-authored replies so
+   * the message does not start with a leading `@mention`), the prefix starts
+   * with `leadIn` without including `leadIn` in `mentionRanges`. If the draft
+   * already begins with `leadIn`, it is not repeated.
+   */
+  seedMentions(slugs: readonly string[], opts: { leadIn?: string } = {}): void {
+    const leadIn = opts.leadIn ?? '';
+    const uniqueSlugs: string[] = [];
+    const seenLower = new Set<string>();
+    for (const raw of slugs) {
+      const slug = raw.trim();
+      if (!slug) continue;
+      const lower = slug.toLowerCase();
+      if (seenLower.has(lower)) continue;
+      seenLower.add(lower);
+      uniqueSlugs.push(slug);
+    }
+    if (uniqueSlugs.length === 0) {
+      this.focusTextareaCaretEnd();
+      return;
+    }
+
+    const missingSlugs: string[] = [];
+    for (const slug of uniqueSlugs) {
+      this.acceptedMentions.add(slug);
+      if (!hasStandaloneMentionToken(this.text, slug)) {
+        missingSlugs.push(slug);
+      }
+    }
+
+    if (missingSlugs.length > 0) {
+      const mentionText = missingSlugs.map((s) => `@${s} `).join('');
+      const hasLeadIn = leadIn !== '' && this.text.startsWith(leadIn);
+
+      if (hasLeadIn) {
+        let insertAt = leadIn.length;
+        for (;;) {
+          const nextRange = this.mentionRanges.find((r) => r.start === insertAt);
+          if (!nextRange) break;
+          insertAt = nextRange.end;
+        }
+        this.text = this.text.slice(0, insertAt) + mentionText + this.text.slice(insertAt);
+
+        const shifted = this.mentionRanges.map((r) =>
+          r.start >= insertAt
+            ? { ...r, start: r.start + mentionText.length, end: r.end + mentionText.length }
+            : r
+        );
+        const insertedRanges: MentionRange[] = [];
+        let offset = insertAt;
+        for (const slug of missingSlugs) {
+          const tokenLen = slug.length + 2; // `@${slug} `
+          insertedRanges.push({ start: offset, end: offset + tokenLen, slug });
+          offset += tokenLen;
+        }
+        this.mentionRanges = [...shifted, ...insertedRanges];
+      } else {
+        const prefix = `${leadIn}${mentionText}`;
+        this.text = `${prefix}${this.text}`;
+        const shifted = this.mentionRanges.map((r) => ({
+          ...r,
+          start: r.start + prefix.length,
+          end: r.end + prefix.length,
+        }));
+        const insertedRanges: MentionRange[] = [];
+        let offset = leadIn.length;
+        for (const slug of missingSlugs) {
+          const tokenLen = slug.length + 2; // `@${slug} `
+          insertedRanges.push({ start: offset, end: offset + tokenLen, slug });
+          offset += tokenLen;
+        }
+        this.mentionRanges = [...insertedRanges, ...shifted];
+      }
+
+      this.runeCount = countRunes(this.text);
+      this.saveDraft();
+    } else if (
+      leadIn !== '' &&
+      !this.text.startsWith(leadIn) &&
+      this.text.trimStart().startsWith('@')
+    ) {
+      // Prepend `leadIn` even when every slug is already present so a leading `@mention` does not override the reply-target agent on the hub.
+      this.text = `${leadIn}${this.text}`;
+      this.mentionRanges = this.mentionRanges.map((r) => ({
+        ...r,
+        start: r.start + leadIn.length,
+        end: r.end + leadIn.length,
+      }));
+      this.runeCount = countRunes(this.text);
+      this.saveDraft();
+    }
+
+    void this.updateComplete.then(async () => {
+      const slTextarea = this.shadowRoot?.querySelector('sl-textarea') as {
+        updateComplete?: Promise<unknown>;
+      } | null;
+      if (slTextarea?.updateComplete) {
+        await slTextarea.updateComplete;
+      }
+      const ta = this.getTextareaElement();
+      if (ta) {
+        const end = ta.value.length;
+        ta.setSelectionRange(end, end);
+      }
+      this.notifyMentionAutocompleteOfTextChange();
+    });
+    this.focusTextareaCaretEnd();
   }
 
   /**

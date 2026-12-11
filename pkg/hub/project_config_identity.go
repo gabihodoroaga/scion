@@ -30,6 +30,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/projectkeys"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/util/rootopen"
 )
 
 // Project configuration identity on shared backends: the hub itself ensures that every project's
@@ -147,10 +148,10 @@ func readRootProjectID(root *os.Root) (string, error) {
 	return readRootSmallFile(root, projectkeys.ProjectIDFile)
 }
 
-// readRootSmallFile reads a one-line file in root (bounded), trimmed. A
-// symbolic link leading out of root is refused by os.Root.
+// readRootSmallFile reads a one-line regular file in root (bounded), trimmed,
+// without following symlinks or blocking on special files.
 func readRootSmallFile(root *os.Root, name string) (string, error) {
-	f, err := root.Open(name)
+	f, _, err := rootopen.OpenRegularForRead(root, name, nil)
 	if err != nil {
 		return "", err
 	}
@@ -168,16 +169,16 @@ func (s *Server) startProjectConfigIdentityEnsure(ctx context.Context) {
 	if !s.workspaceBackendShared() {
 		return
 	}
-	go func() {
+	s.startupStorageWork.goTracked(ctx, func(runCtx context.Context) {
 		defer func() {
 			if r := recover(); r != nil {
-				slog.Error("project configuration identity: recovered from panic", "panic", fmt.Sprint(r))
+				slog.Error("project configuration identity: recovered from panic", "panic_type", fmt.Sprintf("%T", r))
 			}
 		}()
-		ctx, cancel := context.WithTimeout(ctx, projectConfigIdentityTimeout)
+		runCtx, cancel := context.WithTimeout(runCtx, projectConfigIdentityTimeout)
 		defer cancel()
-		s.ensureProjectConfigIdentities(ctx)
-	}()
+		s.ensureProjectConfigIdentities(runCtx)
+	})
 }
 
 // projectConfigIdentityCounts summarizes one ensureProjectConfigIdentities pass.
@@ -264,6 +265,9 @@ func (s *Server) ensureProjectConfigIdentities(ctx context.Context) projectConfi
 // project get nothing (hubNativeWorkspaceProject).
 func (s *Server) backfillHubNativeWorkspace(ctx context.Context, project *store.Project) (bool, error) {
 	if !s.hubNativeWorkspaceProject(ctx, project) {
+		return false, nil
+	}
+	if err := s.checkWorkspaceMigrationClaim(ctx, project.ID); err != nil {
 		return false, nil
 	}
 	res, err := s.projectWorkspaceResolved(project)

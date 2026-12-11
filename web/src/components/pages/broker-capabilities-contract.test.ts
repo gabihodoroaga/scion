@@ -40,20 +40,33 @@ const WEB_KEYS = {
  */
 const UNDECLARED_ALLOWED: readonly string[] = [
   'agentMove',
+  'agentMoveBundle',
   'agentMoveRecreate',
+  'appSnapshots',
   'asyncLaunch',
   'asyncStart',
   'attachmentDelivery',
+  'captureHold',
   'changedFields',
   'clearedFields',
   'clearedResourceSubfields',
   'emptyPerAgentWorkspace',
+  'ephemeralPersistence',
+  'gitSshKey',
+  'githubTokenInstallationOnly',
+  'homeFiles',
+  'hubGhCredentialRef',
+  'limitCeilings',
   'nodeImageRegistry',
   'reprovision',
   'reprovisionEmptyPerAgent',
+  'reprovisionResetHomeRuntimes',
+  'restartingRuntimes',
+  'scmSkillProviders',
   'startsInFlight',
   'templateTiers',
   'unlimitedCountLimits',
+  'wiTargetsV1',
 ];
 
 const serverFields: readonly string[] = fixture.fields;

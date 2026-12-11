@@ -37,13 +37,20 @@ Fix the code first. If a line is genuinely not about protection, mark it `//wins
 
 ## Windows tests
 
-The `windows-latest` job runs only `.github/windows-test-packages.txt`: one package per line, no `./...`, optionally an anchored `-run=^(TestA|TestB)$` whose tests must all run and pass. A skipped test fails the job; link tests use `internal/testutil/wintest`. Windows-only tests go in `*_windows_test.go` as `TestWindows*`. Never list `./pkg/hub`, `./pkg/hub/...`, or any package whose test binary links pkg/hub (about 12 GiB to compile); `./pkg/hub/<sub>` packages that don't link it are fine.
+The `windows-latest` job runs only `.github/windows-test-packages.txt`: one package per line, no `./...`, optionally an anchored `-run=^(TestA|TestB)$` whose tests must all run and pass (when adding a new `TestWindows*` test in an anchored package, add it to that `-run=^(...)$` list or Windows CI will not run it). A skipped test fails the job; link tests use `internal/testutil/wintest`. Windows-only tests go in `*_windows_test.go` as `TestWindows*`. Never list `./pkg/hub`, `./pkg/hub/...`, or any package whose test binary links pkg/hub (about 12 GiB to compile); `./pkg/hub/<sub>` packages that don't link it are fine.
 
 ## Local check
 
+Only `./cmd/scion` and packages in its `GOOS=windows` import graph (`GOOS=windows go list -deps ./cmd/scion`) must build on Windows, and vet where their test files allow:
+
+- **Outside `./cmd/scion`'s Windows import graph (out of Windows vet scope):** `./cmd/sciontool`, `./cmd/scion-broker-repl`, container-only `pkg/sciontool` subpackages omitted by `go list -deps` (e.g. `supervisor`, `services`, `conduit/...`, `hooks/handlers`, `netcap`, `suppgroups`), and Unix-only migration packages such as `./pkg/projectfs/migrate/...` (`GOOS=windows go vet ./pkg/projectfs/migrate/...` exits 1 with `matched no packages`). Vet individual `./cmd/scion`-imported subpackages rather than `./pkg/sciontool/...` or `./cmd/...`.
+- **In `./cmd/scion`'s Windows import graph, with `GOOS=windows go vet` skipped due to pre-existing Unix-only test files/imports:** `./pkg/harness` (test-graph import pulls in `pkg/sciontool/supervisor`). The seams above and `hack/winsec-guard.sh` **do** apply to its non-test code; rely on the `./cmd/scion` Windows cross-build and `hack/winsec-guard.sh` for it instead of `GOOS=windows go vet`.
+- **`GOOS=windows go test -c`:** applies to any package listed in `.github/windows-test-packages.txt` (run it for **any** new or edited test in a listed package, not only `*_windows_test.go`, because CI compiles every test file in the package even when `-run` filters it) or with `*_windows_test.go`; unlisted test binaries may import Unix-only container packages.
+
 ```bash
 GOOS=windows GOARCH=amd64 go build -buildvcs=false -o /dev/null ./cmd/scion
-GOOS=windows GOARCH=amd64 go vet ./pkg/util/privatefs/... ./pkg/util/pathcanon/... ./pkg/util/filelock/... ./pkg/tunnelclient/... ./pkg/<yours>/...
+GOOS=darwin GOARCH=arm64 go build -buildvcs=false -o /dev/null ./cmd/scion   # required when editing *_unix.go syscall code
+GOOS=windows GOARCH=amd64 go vet -buildvcs=false ./pkg/util/privatefs/... ./pkg/util/pathcanon/... ./pkg/util/filelock/... ./pkg/tunnelclient/... ./pkg/hub/maintenance/... ./pkg/runtimebroker/... ./pkg/<yours>/...   # for cmd/, pass ./cmd ./cmd/scion (not ./cmd/...; ./cmd/sciontool is unix-only)
 bash hack/winsec-guard.sh
-GOOS=windows go test -c -o /dev/null ./pkg/<yours>   # compiles Windows-only tests
+GOOS=windows go test -buildvcs=false -c -o /dev/null ./pkg/<yours>   # required for any test edit in .github/windows-test-packages.txt or *_windows_test.go
 ```

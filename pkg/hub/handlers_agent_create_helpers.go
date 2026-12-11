@@ -31,25 +31,55 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/harness"
-	"github.com/GoogleCloudPlatform/scion/pkg/projectfs/provisioner"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
+// userIDFromIdentity returns the user's ID when identity is a non-nil
+// UserIdentity, and "" for agents, brokers, or nil identities.
+func userIDFromIdentity(identity Identity) string {
+	if isNilIdentity(identity) {
+		return ""
+	}
+	if u, ok := identity.(UserIdentity); ok {
+		return u.ID()
+	}
+	return ""
+}
+
 // resolveTemplate looks up a template by ID or name/slug.
-// It tries: 1) by ID, 2) by slug in project scope, 3) by slug in global scope.
+// It tries: 1) by ID, 2) by slug in project scope (when projectID != ""),
+// 3) by slug in user scope (when userID != ""), 4) by slug in global scope.
 // Returns nil if not found, or an error for actual failures.
-func (s *Server) resolveTemplate(ctx context.Context, templateRef, projectID string) (*store.Template, error) {
-	return resolveTemplateRef(ctx, s.store, templateRef, projectID)
+func (s *Server) resolveTemplate(ctx context.Context, templateRef, projectID, userID string) (*store.Template, error) {
+	return resolveTemplateRef(ctx, s.store, templateRef, projectID, userID)
+}
+
+// resolveTemplateForIdentity resolves templateRef for an authenticated caller
+// in the documented scope order (ID -> project -> user -> global), skipping
+// slug-resolved candidates the caller is not authorized to read (mirroring the
+// CLI's scopeNotVisible fallback in cmd/template_resolution.go). A candidate
+// matched by explicit ID is returned unfiltered so the caller's
+// authorizeResolvedTemplate gate turns an unauthorized cross-scope ID into
+// not-found rather than falling through to another template.
+func (s *Server) resolveTemplateForIdentity(ctx context.Context, identity Identity, templateRef, projectID string) (*store.Template, error) {
+	return resolveTemplateRefWithFilter(ctx, s.store, templateRef, projectID, userIDFromIdentity(identity), func(tmpl *store.Template) bool {
+		return s.authorizeResolvedTemplate(ctx, identity, tmpl)
+	})
 }
 
 // resolveTemplateRef resolves templateRef by ID, then by slug in the
-// project's scope, then by slug in the global scope. It returns nil and no
-// error when nothing matches.
-func resolveTemplateRef(ctx context.Context, st store.Store, templateRef, projectID string) (*store.Template, error) {
+// project's scope (when projectID != ""), then by slug in the user's scope
+// (when userID != ""), then by slug in the global scope. It returns nil and
+// no error when nothing matches.
+func resolveTemplateRef(ctx context.Context, st store.Store, templateRef, projectID, userID string) (*store.Template, error) {
+	return resolveTemplateRefWithFilter(ctx, st, templateRef, projectID, userID, nil)
+}
+
+func resolveTemplateRefWithFilter(ctx context.Context, st store.Store, templateRef, projectID, userID string, allowSlug func(*store.Template) bool) (*store.Template, error) {
 	// Try looking up by ID first (the CLI typically resolves names to IDs)
 	template, err := st.GetTemplate(ctx, templateRef)
-	if err != nil && err != store.ErrNotFound {
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return nil, err
 	}
 	if template != nil {
@@ -57,20 +87,36 @@ func resolveTemplateRef(ctx context.Context, st store.Store, templateRef, projec
 	}
 
 	// Try by slug/name within project scope
-	template, err = st.GetTemplateBySlug(ctx, templateRef, "project", projectID)
-	if err != nil && err != store.ErrNotFound {
-		return nil, err
+	if projectID != "" {
+		template, err = st.GetTemplateBySlug(ctx, templateRef, store.TemplateScopeProject, projectID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return nil, err
+		}
+		if template != nil && (allowSlug == nil || allowSlug(template)) {
+			return template, nil
+		}
 	}
-	if template != nil {
-		return template, nil
+
+	// Try by slug/name within user scope
+	if userID != "" {
+		template, err = st.GetTemplateBySlug(ctx, templateRef, store.TemplateScopeUser, userID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return nil, err
+		}
+		if template != nil && (allowSlug == nil || allowSlug(template)) {
+			return template, nil
+		}
 	}
 
 	// Try global scope
-	template, err = st.GetTemplateBySlug(ctx, templateRef, "global", "")
-	if err != nil && err != store.ErrNotFound {
+	template, err = st.GetTemplateBySlug(ctx, templateRef, store.TemplateScopeGlobal, "")
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return nil, err
 	}
-	return template, nil
+	if template != nil && (allowSlug == nil || allowSlug(template)) {
+		return template, nil
+	}
+	return nil, nil
 }
 
 // authorizeResolvedTemplate reports whether identity may read the resolved
@@ -210,9 +256,16 @@ func (s *Server) buildAppliedConfig(req CreateAgentRequest, creatorName string, 
 		ac.Model = req.Config.Model
 		ac.ThinkingLevel = req.Config.ThinkingLevel
 
-		// Extract ScionConfig-specific fields
-		if req.Config.HarnessConfig != "" {
-			ac.HarnessConfig = req.Config.HarnessConfig
+		// Extract ScionConfig-specific fields. Explicit top-level CLI flags
+		// (req.HarnessConfig) outrank inline --config values; within the inline
+		// config, default_harness_config wins over harness_config to match
+		// config.ResolveHarnessConfigName (ptone/scion#11241).
+		if ac.HarnessConfig == "" {
+			if req.Config.DefaultHarnessConfig != "" {
+				ac.HarnessConfig = req.Config.DefaultHarnessConfig
+			} else if req.Config.HarnessConfig != "" {
+				ac.HarnessConfig = req.Config.HarnessConfig
+			}
 		}
 		if req.Config.AuthSelectedType != "" {
 			ac.HarnessAuth = req.Config.AuthSelectedType
@@ -352,7 +405,11 @@ func (s *Server) populateAgentConfig(ctx context.Context, agent *store.Agent, pr
 				// co-located broker given this path finds it. The hub
 				// used to create its own copy at project create.
 				if resolved.Backend.Shared() {
-					if _, leafErr := (provisioner.Provisioner{}).EnsureLeaf(resolved); leafErr != nil {
+					p, leafErr := s.leafProvisioner(resolved)
+					if leafErr == nil {
+						_, leafErr = p.EnsureLeaf(resolved)
+					}
+					if leafErr != nil {
 						s.projectsLogger().Warn("failed to create the project workspace on shared storage",
 							"project_id", project.ID, "error", leafErr)
 						return fmt.Errorf("project workspace: %w", errWorkspaceStorageUnavailable)
@@ -373,7 +430,9 @@ func (s *Server) populateAgentConfig(ctx context.Context, agent *store.Agent, pr
 		agent.AppliedConfig.Branch = defaultBranch
 	}
 
-	s.resolveDerivedConfig(ctx, agent, project, resolvedTemplate)
+	if err := s.resolveDerivedConfig(ctx, agent, project, resolvedTemplate); err != nil {
+		return err
+	}
 	if guard := noAuthFallbackGuardFrom(ctx); guard != nil && guard.refused {
 		return errNoAuthFallbackRefused
 	}
@@ -384,6 +443,21 @@ func (s *Server) populateAgentConfig(ctx context.Context, agent *store.Agent, pr
 // have fallen back to no credentials (NoAuth) while the caller forbade that
 // fallback (withNoAuthFallbackForbidden).
 var errNoAuthFallbackRefused = errors.New("the agent has no credentials for its harness, and the no-auth fallback is not allowed for this create")
+
+type managedAgentCreateKey struct{}
+
+// withManagedAgentCreate marks ctx as a hub-direct managed-agent create so
+// config derivation (deriveAgentConfig, profileDefaultSAUnlessPinned) never
+// stamps a Runtime Broker default profile onto the agent before agent.Runtime
+// is recorded by managedAgentCreate.
+func withManagedAgentCreate(ctx context.Context) context.Context {
+	return context.WithValue(ctx, managedAgentCreateKey{}, true)
+}
+
+func managedAgentCreateFrom(ctx context.Context) bool {
+	v, _ := ctx.Value(managedAgentCreateKey{}).(bool)
+	return v
+}
 
 type noAuthFallbackGuardKey struct{}
 
@@ -521,10 +595,14 @@ func (s *Server) deriveAgentConfig(ctx context.Context, agent *store.Agent, proj
 	// is not a harness-config name, so a project default the rung above
 	// dropped stays dropped.
 	// A pinned (flat) agent takes no default Runtime Broker Profile: the
-	// project active profile is dropped with a dispatch warning.
+	// project active profile is dropped with a dispatch warning. A hub-direct
+	// managed agent has no Runtime Broker at all and silently ignores any
+	// project active profile without emitting a flat-broker warning.
 	priorProfile := agent.AppliedConfig.Profile
 	applyProjectDefaults(agent.AppliedConfig, project)
-	if agent.IsPinned() && agent.AppliedConfig.Profile != priorProfile {
+	if managedAgentCreateFrom(ctx) || isManagedAgentRuntime(agent.Runtime) {
+		agent.AppliedConfig.Profile = priorProfile
+	} else if agent.IsPinned() && agent.AppliedConfig.Profile != priorProfile {
 		dropped := agent.AppliedConfig.Profile
 		agent.AppliedConfig.Profile = priorProfile
 		addDispatchWarnings(ctx, flatDefaultProfileDroppedWarning(dropped, agent.PinnedRuntimeBrokerID))
@@ -594,7 +672,7 @@ func (s *Server) deriveAgentConfig(ctx context.Context, agent *store.Agent, proj
 // The fresh config must also carry AppliedConfig.GCPIdentity (a kept field,
 // copied from the outgoing generation) before deriveAgentConfig runs: the
 // auto-no-auth fallback below reads it, through
-// hasRequiredAuthCredentials -> agentHasGCPIdentityAssigned, and a config
+// hasRequiredAuthCredentials -> agentGCPCredentialsAvailable, and a config
 // missing it can flip NoAuth/HarnessAuth where create did not.
 //
 // For context, not as a substitute for reusing deriveAgentConfig: the
@@ -670,12 +748,14 @@ func (s *Server) deriveAgentConfig(ctx context.Context, agent *store.Agent, proj
 // GitClone, Workspace, and Branch (kept verbatim across a reincarnation per
 // design §3.3) — those are populated by populateAgentConfig above this call,
 // before AppliedConfig is handed here.
-func (s *Server) resolveDerivedConfig(ctx context.Context, agent *store.Agent, project *store.Project, resolvedTemplate *store.Template) {
+func (s *Server) resolveDerivedConfig(ctx context.Context, agent *store.Agent, project *store.Project, resolvedTemplate *store.Template) error {
 	// Populate template ID and hash if template was resolved. The agent role
 	// determines hub access scopes; a template sets none (ptone/scion#4224).
 	if resolvedTemplate != nil {
 		agent.AppliedConfig.TemplateID = resolvedTemplate.ID
 		agent.AppliedConfig.TemplateHash = resolvedTemplate.ContentHash
+		agent.AppliedConfig.TemplateSourceURL = resolvedTemplate.SourceURL
+		agent.AppliedConfig.TemplateSourceCommit = resolvedTemplate.SourceCommit
 
 		// The template's job keys are not copied here. Its model is filled
 		// by deriveAgentConfig's template rung, from the AgentConfig
@@ -732,19 +812,19 @@ func (s *Server) resolveDerivedConfig(ctx context.Context, agent *store.Agent, p
 	// timezone capture at the end of this function reads its env.
 	var resolvedHC *store.HarnessConfig
 	if hcName != "" && agent.AppliedConfig.HarnessConfigID == "" {
-		var hc *store.HarnessConfig
+		projectID := ""
 		if project != nil {
-			var err error
-			hc, err = s.store.GetHarnessConfigBySlug(ctx, hcName, store.HarnessConfigScopeProject, project.ID)
-			if err != nil && !errors.Is(err, store.ErrNotFound) {
-				s.agentLifecycleLog.Warn("failed to get project harness config by slug", "slug", hcName, "project_id", project.ID, "error", err)
-			}
+			projectID = project.ID
 		}
-		if hc == nil {
-			var err error
-			hc, err = s.store.GetHarnessConfigBySlug(ctx, hcName, store.HarnessConfigScopeGlobal, "")
-			if err != nil && !errors.Is(err, store.ErrNotFound) {
-				s.agentLifecycleLog.Warn("failed to get global harness config by slug", "slug", hcName, "error", err)
+		// A non-active match refuses the create/reincarnate instead of falling
+		// through to broker-local resolution. Any other lookup error is logged
+		// by the resolver and the create goes on as for a name the hub does not
+		// know.
+		hc, err := s.resolveActiveHarnessConfigBySlug(ctx, projectID, hcName)
+		if err != nil {
+			var notActive *harnessConfigNotActiveError
+			if errors.As(err, &notActive) {
+				return err
 			}
 		}
 		if hc != nil {
@@ -846,7 +926,14 @@ func (s *Server) resolveDerivedConfig(ctx context.Context, agent *store.Agent, p
 	// is ambiguous: the project may well have an override we simply failed to
 	// read, and silently staging the hub script in that case would run the
 	// wrong code. On an ambiguous error we log and stage nothing.
-	if project != nil && agent.AppliedConfig.ProjectPreStartHookID == "" {
+	if isShellAgent(agent) {
+		// Shell execution containers never run project or hub pre-start hooks
+		// (security audit H3 / ptone/scion#8812 I1).
+		if agent.AppliedConfig != nil {
+			agent.AppliedConfig.ProjectPreStartHookID = ""
+			agent.AppliedConfig.ProjectPreStartHookScript = ""
+		}
+	} else if project != nil && agent.AppliedConfig != nil && agent.AppliedConfig.ProjectPreStartHookID == "" {
 		hook, hookErr := s.store.GetActiveProjectPreStartHook(ctx, project.ID)
 		switch {
 		case hookErr == nil:
@@ -889,16 +976,25 @@ func (s *Server) resolveDerivedConfig(ctx context.Context, agent *store.Agent, p
 
 	// Resolve model size aliases (e.g. "extra-large" → "fable") so that
 	// AppliedConfig.Model and InlineConfig.Model carry the concrete model
-	// name. This prevents raw aliases from leaking into SCION_MODEL env var
-	// (set by httpdispatcher) and --model CLI flag (set by run.go).
+	// name, and record any alias-declared thinking level on
+	// AppliedConfig.ModelThinkingLevel for P2 precedence at dispatch.
+	// When no rung set a model (decision D2), check the harness config's
+	// default `model:` alias for its thinking level while leaving
+	// AppliedConfig.Model empty so the broker resolves the model as today.
 	if agent.AppliedConfig.Model != "" {
-		resolved := s.resolveModelAliasForAgent(ctx, agent, agent.AppliedConfig.Model)
-		if resolved != agent.AppliedConfig.Model {
-			agent.AppliedConfig.Model = resolved
+		resolved := s.resolveModelAliasWithLevelForAgent(ctx, agent, agent.AppliedConfig.Model)
+		agent.AppliedConfig.ModelThinkingLevel = resolved.ThinkingLevel
+		if resolved.Model != agent.AppliedConfig.Model {
+			agent.AppliedConfig.Model = resolved.Model
 			if agent.AppliedConfig.InlineConfig != nil && agent.AppliedConfig.InlineConfig.Model != "" {
-				agent.AppliedConfig.InlineConfig.Model = resolved
+				agent.AppliedConfig.InlineConfig.Model = resolved.Model
 			}
 		}
+	} else if defaultModel := s.defaultHarnessModelForAgent(ctx, agent, resolvedHC); config.ModelSizeAlias(defaultModel) != "" {
+		resolved := s.resolveModelAliasWithLevelForAgent(ctx, agent, defaultModel)
+		agent.AppliedConfig.ModelThinkingLevel = resolved.ThinkingLevel
+	} else {
+		agent.AppliedConfig.ModelThinkingLevel = nil
 	}
 
 	// Telemetry is not written here (ptone/scion#4222). The hub telemetry
@@ -924,6 +1020,7 @@ func (s *Server) resolveDerivedConfig(ctx context.Context, agent *store.Agent, p
 	// leaves the env records. Every create entry point (HTTP create,
 	// scheduled spawn and reincarnate) reaches this via deriveAgentConfig.
 	s.captureCreateTimezone(ctx, agent, resolvedHC)
+	return nil
 }
 
 // resolveAutoExposeEnv resolves SCION_AUTO_EXPOSE_PORTS into ac.Env by the
@@ -995,6 +1092,14 @@ func explicitEnvOf(ac *store.AgentAppliedConfig) map[string]string {
 // agent.AppliedConfig.InlineConfig.Skills. Fetches are best-effort: errors are
 // logged and that scope's skills are omitted for this provisioning.
 func (s *Server) mergeInjectedSkills(ctx context.Context, agent *store.Agent, project *store.Project) {
+	if isShellAgent(agent) {
+		// Shell execution containers have no LLM harness and do not consume
+		// skills; skip hub/user/project skill injection and clear any refs.
+		if agent.AppliedConfig != nil && agent.AppliedConfig.InlineConfig != nil {
+			agent.AppliedConfig.InlineConfig.Skills = nil
+		}
+		return
+	}
 	if agent.AppliedConfig.InlineConfig == nil {
 		agent.AppliedConfig.InlineConfig = &api.ScionConfig{}
 	}
@@ -1199,7 +1304,7 @@ func newNotifySubscription(projectID, notifySubscriberType, notifySubscriberID, 
 		SubscriberType:    notifySubscriberType,
 		SubscriberID:      notifySubscriberID,
 		ProjectID:         projectID,
-		TriggerActivities: []string{"COMPLETED", "WAITING_FOR_INPUT", "LIMITS_EXCEEDED", "STALLED", "ERROR", NotificationStatusHalted},
+		TriggerActivities: []string{"COMPLETED", "IDLE", "WAITING_FOR_INPUT", "LIMITS_EXCEEDED", "STALLED", "ERROR", NotificationStatusHarnessError, NotificationStatusQuotaExhausted, NotificationStatusDegenerateOutput, NotificationStatusHalted, "SUSPENDED", "STOPPED", NotificationStatusResumed},
 		CreatedAt:         time.Now(),
 		CreatedBy:         createdBy,
 	}
@@ -1247,13 +1352,15 @@ const (
 // read-only. Both read the agent's effective resting phase
 // (store.EffectiveRestingPhase, ptone/scion#4669), never its stored phase:
 // an error row that remembers the phase a failed asynchronous start began
-// from takes the branch that phase would take. The CLI's mirror of this
-// tree (cmd/common.go) must follow the same rule.
+// from takes the branch that phase would take.
 func classifyExistingAgent(a *store.Agent, req CreateAgentRequest) existingAgentBranch {
 	rest := store.EffectiveRestingPhase(a)
 	switch {
-	case !req.ProvisionOnly && rest == string(state.PhaseSuspended):
-		return existingBranchStart
+	case !req.ProvisionOnly && (rest == string(state.PhaseSuspended) || a.IdleSuspendClaimActive):
+		if req.Resume {
+			return existingBranchStart
+		}
+		return existingBranchNone
 	case !req.ProvisionOnly && (rest == string(state.PhaseRunning) || rest == string(state.PhaseStopped) || rest == string(state.PhaseError) || rest == string(state.PhaseHalted)):
 		if inPlace, _ := resumeInPlaceDecision(rest, req.Resume, req.ForceResume); inPlace {
 			return existingBranchStart
@@ -1265,6 +1372,37 @@ func classifyExistingAgent(a *store.Agent, req CreateAgentRequest) existingAgent
 		return existingBranchStart
 	}
 	return existingBranchNone
+}
+
+// isResumableExistingAgent reports whether an existing agent is in a resting
+// phase that can be resumed or restarted in place only with an explicit Resume
+// request (suspended, stopped, halted, or an active idle-suspend claim).
+func isResumableExistingAgent(a *store.Agent, rest string) bool {
+	return rest == string(state.PhaseSuspended) ||
+		rest == string(state.PhaseStopped) ||
+		rest == string(state.PhaseHalted) ||
+		a.IdleSuspendClaimActive
+}
+
+// writeAgentExistsResumable writes a 409 agent_exists_resumable response naming
+// the agent's phase and hinting scion resume, delete, or using another name.
+func writeAgentExistsResumable(w http.ResponseWriter, slug, storedPhase, rest string, idleSuspendClaimActive bool) {
+	phaseDesc := rest
+	details := map[string]interface{}{
+		"agent": slug,
+		"phase": storedPhase,
+	}
+	switch {
+	case idleSuspendClaimActive && rest != string(state.PhaseSuspended):
+		phaseDesc = fmt.Sprintf("%s (suspending)", storedPhase)
+		details["restingPhase"] = string(state.PhaseSuspended)
+	case rest != storedPhase && storedPhase != "":
+		phaseDesc = fmt.Sprintf("%s, resumes as %s", storedPhase, rest)
+		details["resumePhase"] = rest
+	}
+	msg := fmt.Sprintf("agent %q already exists (phase: %s); run 'scion resume %s' to resume it, delete it, or use another name",
+		slug, phaseDesc, slug)
+	writeError(w, http.StatusConflict, ErrCodeAgentExistsResumable, msg, details)
 }
 
 // existingAgentFlatChecks applies the flat Runtime Broker checks for the
@@ -1353,17 +1491,27 @@ func (s *Server) existingAgentFlatChecks(ctx context.Context, w http.ResponseWri
 //     returned as it is (200, request not applied) → existingAgentStarted;
 //     any other start-gate refusal is written → existingAgentErrored.
 //
-// Branches (all but env-gather are skipped for req.ProvisionOnly):
-//  1. Suspended: restart in place, preserving harness state. Re-reserves
-//     quota, records run intent, dispatches start with the harness resume
-//     flag set, marks the agent running → existingAgentStarted.
-//  2. Running/stopped/error: resumeInPlaceDecision decides. A stopped agent
-//     with req.Resume restarts in place with a fresh harness session; an
-//     errored agent with req.Resume and req.ForceResume is force-resumed
-//     (crash recovery), continuing the interrupted session. Either path
-//     re-reserves quota and dispatches start → existingAgentStarted.
-//     Anything else, including every running agent, is a duplicate →
-//     existingAgentConflict. Existing agents are never deleted here.
+// Branches (all but branch 0 and env-gather are skipped for req.ProvisionOnly):
+//  0. Resumable without req.Resume (suspended, stopped, halted, or an active
+//     idle-suspend claim): refuse immediately with 409 agent_exists_resumable
+//     naming the phase and hinting `scion resume <name>`, delete, or another
+//     name → existingAgentErrored (no dispatch, no idle-suspend wait).
+//  1. Suspended (with req.Resume): restart in place, preserving harness state.
+//     Re-reserves quota, records run intent, dispatches start with the harness
+//     resume flag set, marks the agent running → existingAgentStarted.
+//  2. Running/stopped/error/halted: resumeInPlaceDecision decides. A stopped or
+//     halted agent with req.Resume restarts in place with a fresh harness
+//     session; an errored agent with req.Resume and req.ForceResume is
+//     force-resumed (crash recovery), continuing the interrupted session.
+//     Either path re-reserves quota and dispatches start → existingAgentStarted.
+//     When req.Resume is set and resumeInPlaceDecision returns false:
+//     - running: idempotent 200 OK with AlreadyRunning=true (unless
+//     createSecrets or ForceResume is set, which returns 409) →
+//     existingAgentStarted / existingAgentErrored.
+//     - error (without ForceResume): 409 explaining the error phase and
+//     suggesting --force or checking logs → existingAgentErrored.
+//     Non-resume requests against running/error agents remain duplicate-name
+//     conflicts → existingAgentConflict. Existing agents are never deleted here.
 //  3. Env-gather re-provisioning (provisioning + req.GatherEnv): record run
 //     intent stopped, dispatch a broker delete when both a dispatcher and a
 //     runtime broker are set (skipped otherwise; a delete failure aborts
@@ -1399,6 +1547,114 @@ func (s *Server) existingAgentFlatChecks(ctx context.Context, w http.ResponseWri
 // when a delete holds the row (409 delete_in_progress).
 // existingAgentNone is returned only when existingAgent is nil, and the
 // caller proceeds with a normal create.
+// adoptExistingAgentBroker assigns runtimeBrokerID to a brokerless existing
+// agent when resuming or starting it. For a shell execution container (L4,
+// ptone/scion#8818), choosing its first broker placement is launch-shaping and
+// requires owner-human ActionAttach via authorizeAgentTargetAction; on denial
+// it writes the error response and returns false.
+func (s *Server) adoptExistingAgentBroker(ctx context.Context, w http.ResponseWriter, existingAgent *store.Agent, runtimeBrokerID string) bool {
+	if existingAgent.RuntimeBrokerID != "" || runtimeBrokerID == "" {
+		return true
+	}
+	if isShellAgent(existingAgent) {
+		identity := GetIdentityFromContext(ctx)
+		if denial := s.authorizeAgentTargetAction(ctx, identity, existingAgent, ActionAttach); denial != nil {
+			writeAgentTargetDenial(w, nil, identity, existingAgent, ActionAttach, denial)
+			return false
+		}
+	}
+	existingAgent.RuntimeBrokerID = runtimeBrokerID
+	return true
+}
+
+// persistExistingAgentAfterStart records the post-start runtime status of a
+// create-on-existing start/resume via UpdateAgentStatus (no whole-row
+// StateVersion CAS, matching writeStartedStatus in start_claim.go) so
+// concurrent metadata PATCHes or held config edits while the broker dispatch
+// is in flight never cause a version conflict that drops the status update or
+// clobbers those concurrent edits (ptone/scion#5725).
+//
+// Only when handleExistingAgent itself mutated RuntimeBrokerID (broker
+// adoption on a brokerless row) or AppliedConfig.Task/Attach (req.Task != "")
+// does it follow up with a targeted re-read-and-merge UpdateAgent retry for
+// those specific fields alone.
+func (s *Server) persistExistingAgentAfterStart(
+	ctx context.Context,
+	existingAgent *store.Agent,
+	op string,
+	adoptedBrokerID string,
+	task string,
+	attach bool,
+) error {
+	// Clear any exit reason/code and prior-generation remnants in memory before
+	// writing status and before serializing the HTTP response. Leaving Activity
+	// empty preserves any live activity (e.g. idle) the resumed container
+	// already reported before afterStart ran (ptone/scion#9859).
+	existingAgent.ExitReason = ""
+	existingAgent.ExitCode = nil
+	existingAgent.Activity = ""
+	existingAgent.ToolName = ""
+	existingAgent.Message = ""
+	existingAgent.StalledFromActivity = ""
+
+	if err := s.persistDispatchedStatus(ctx, existingAgent, false); err != nil {
+		s.agentLifecycleLog.Warn("Failed to update agent status after "+op, "agent_id", existingAgent.ID, "error", err)
+		return err
+	}
+	if adoptedBrokerID == "" && task == "" {
+		return nil
+	}
+	if err := s.persistExistingAgentStartMetadata(ctx, existingAgent.ID, adoptedBrokerID, task, attach); err != nil {
+		s.agentLifecycleLog.Warn("Failed to update agent start metadata after "+op, "agent_id", existingAgent.ID, "error", err)
+		return err
+	}
+	return nil
+}
+
+func (s *Server) persistExistingAgentStartMetadata(
+	ctx context.Context,
+	agentID string,
+	adoptedBrokerID string,
+	task string,
+	attach bool,
+) error {
+	const maxAttempts = 3
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		latest, err := s.store.GetAgent(ctx, agentID)
+		if err != nil {
+			return err
+		}
+		if !latest.DeletedAt.IsZero() {
+			// Soft-deleted while dispatch was in flight: leave the row to the delete.
+			return nil
+		}
+		changed := false
+		if adoptedBrokerID != "" && latest.RuntimeBrokerID == "" {
+			latest.RuntimeBrokerID = adoptedBrokerID
+			changed = true
+		}
+		if task != "" {
+			cfg := cloneAppliedConfig(latest.AppliedConfig)
+			if cfg == nil {
+				cfg = &store.AgentAppliedConfig{}
+			}
+			cfg.Task = task
+			cfg.Attach = attach
+			latest.AppliedConfig = cfg
+			changed = true
+		}
+		if !changed {
+			return nil
+		}
+		lastErr = s.store.UpdateAgent(ctx, latest)
+		if lastErr == nil || !errors.Is(lastErr, store.ErrVersionConflict) {
+			return lastErr
+		}
+	}
+	return lastErr
+}
+
 func (s *Server) handleExistingAgent(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -1407,6 +1663,8 @@ func (s *Server) handleExistingAgent(
 	runtimeBrokerID string,
 	req CreateAgentRequest,
 	notifySubscriberType, notifySubscriberID, createdBy string,
+	carriedSecrets *[]*secret.SecretWithValue,
+	createSecrets []validatedAgentSecret,
 ) existingAgentResult {
 	if existingAgent == nil {
 		return existingAgentNone
@@ -1431,6 +1689,29 @@ func (s *Server) handleExistingAgent(
 		return existingAgentConflict
 	}
 
+	// Changing suspendPolicy on an existing agent requires PATCH with audit.
+	// Refuse a mismatched non-empty suspendPolicy with 409 before startGate or
+	// existingAgentFlatChecks can answer 200 (in-flight create) or persist a
+	// broker pin; empty or matching values pass through.
+	// Exception: the env-gather recreate branch (existingBranchRecreate)
+	// hard-deletes the existing row and creates a fresh agent from req, so it
+	// honors req.SuspendPolicy like any other create-time field.
+	if req.SuspendPolicy != "" && classifyExistingAgent(existingAgent, req) != existingBranchRecreate {
+		existingPolicy := existingAgent.SuspendPolicy
+		if existingPolicy == "" {
+			existingPolicy = store.SuspendPolicyAuto
+		}
+		if req.SuspendPolicy != existingPolicy {
+			writeError(w, http.StatusConflict, ErrCodeSuspendPolicyCreateOnly,
+				"suspendPolicy cannot be changed through create/start on an existing agent; use PATCH /api/v1/agents/{id} to update it",
+				map[string]interface{}{
+					"current":   existingPolicy,
+					"requested": req.SuspendPolicy,
+				})
+			return existingAgentErrored
+		}
+	}
+
 	// Start gate (design ptone/scion#2483 §2.1): every branch below
 	// starts, resumes, restarts or recreates existingAgent, so the shared
 	// start gate runs first, after the lifecycle authz above. An agent whose
@@ -1438,10 +1719,29 @@ func (s *Server) handleExistingAgent(
 	// request.
 	if ref := s.startGate(ctx, existingAgent, startEntryCreateExisting); ref.refuses() {
 		if ref.InFlight {
+			if len(createSecrets) > 0 {
+				Conflict(w, "agent start is already in flight; cannot apply secrets until the agent stops")
+				return existingAgentErrored
+			}
 			s.writeExistingAgentLaunching(ctx, w, existingAgent, project, req)
 			return existingAgentStarted
 		}
 		ref.write(w)
+		return existingAgentErrored
+	}
+
+	// Managed and container execution modes never cross-adopt or cross-start a
+	// pre-existing agent row with the same slug: a managed create colliding
+	// with a container row, or a container create colliding with a managed row,
+	// returns 409 Conflict before any broker/pin mutation runs.
+	if req.ManagedAgent != isManagedAgentRuntime(existingAgent.Runtime) {
+		return existingAgentConflict
+	}
+
+	// Shell execution containers never accept an initial task (ptone/scion#8812 §3.2).
+	if isShellAgent(existingAgent) && strings.TrimSpace(req.Task) != "" {
+		writeError(w, http.StatusBadRequest, ErrCodeTaskNotSupported,
+			"execution containers do not support an initial task", nil)
 		return existingAgentErrored
 	}
 
@@ -1458,6 +1758,9 @@ func (s *Server) handleExistingAgent(
 	// which the whole-row post-start writes would persist. storedPhase is
 	// the stored phase, for the post-start "did the broker set a phase"
 	// checks.
+	if !req.ProvisionOnly && req.Resume && existingAgent.IdleSuspendClaimActive {
+		s.waitForIdleSuspendBeforeUserStart(ctx, existingAgent)
+	}
 	rest := store.EffectiveRestingPhase(existingAgent)
 	storedPhase := existingAgent.Phase
 
@@ -1474,10 +1777,24 @@ func (s *Server) handleExistingAgent(
 		cleanupMode = "strict"
 	}
 
-	// Branch 1: Suspended agents are restarted in-place (not deleted), preserving harness state.
-	if !req.ProvisionOnly && rest == string(state.PhaseSuspended) {
-		if existingAgent.RuntimeBrokerID == "" && runtimeBrokerID != "" {
-			existingAgent.RuntimeBrokerID = runtimeBrokerID
+	// Resumable resting phases (suspended, stopped, halted, or an active
+	// idle-suspend claim) are never reused implicitly: require req.Resume and
+	// refuse with 409 agent_exists_resumable plus a hint.
+	if !req.Resume && isResumableExistingAgent(existingAgent, rest) {
+		writeAgentExistsResumable(w, existingAgent.Slug, storedPhase, rest, existingAgent.IdleSuspendClaimActive)
+		return existingAgentErrored
+	}
+
+	// Branch 1: Suspended agents (or agents mid-idle-suspend claim that have not yet settled)
+	// with Resume=true are restarted in-place (not deleted), preserving harness state.
+	if !req.ProvisionOnly && req.Resume && (rest == string(state.PhaseSuspended) || existingAgent.IdleSuspendClaimActive) {
+		prevBrokerID := existingAgent.RuntimeBrokerID
+		if !s.adoptExistingAgentBroker(ctx, w, existingAgent, runtimeBrokerID) {
+			return existingAgentErrored
+		}
+		adoptedBrokerID := ""
+		if prevBrokerID == "" && existingAgent.RuntimeBrokerID != "" {
+			adoptedBrokerID = existingAgent.RuntimeBrokerID
 		}
 
 		dispatcher := s.GetDispatcher()
@@ -1490,6 +1807,12 @@ func (s *Server) handleExistingAgent(
 		// Fail fast on a GCP identity the token-mint gate would refuse,
 		// before any quota reservation or run-intent write.
 		if s.gcpIdentityStartRefusal(ctx, w, existingAgent, "resume") {
+			return existingAgentErrored
+		}
+
+		// Upsert create-time secrets onto the existing agent (requires agent.update)
+		// before starting/resuming so delivery picks them up (design §4.5).
+		if !s.upsertExistingAgentSecrets(ctx, w, existingAgent, createSecrets, createdBy) {
 			return existingAgentErrored
 		}
 
@@ -1511,7 +1834,7 @@ func (s *Server) handleExistingAgent(
 		extendWriteDeadlineForSyncDispatch(ctx, w, s.config.WriteTimeout)
 		// This branch only runs for suspended agents, so resume the harness
 		// session (Claude --continue) rather than starting fresh.
-		resume := rest == string(state.PhaseSuspended)
+		resume := rest == string(state.PhaseSuspended) || existingAgent.IdleSuspendClaimActive
 		// The post-start write runs inside the start claim, before it is
 		// released, so it never overwrites a newer start's status.
 		var afterErr error // a post-start write error, answered after the start
@@ -1523,23 +1846,15 @@ func (s *Server) handleExistingAgent(
 				answered = true
 				return nil
 			}
-			if existingAgent.Phase == string(state.PhaseSuspended) || existingAgent.Phase == storedPhase {
+			if existingAgent.ContainerStatus == "created" {
+				if existingAgent.Phase == "" || existingAgent.Phase == string(state.PhaseSuspended) || existingAgent.Phase == storedPhase {
+					existingAgent.Phase = string(state.PhaseCreated)
+				}
+			} else if existingAgent.Phase == "" || existingAgent.Phase == string(state.PhaseSuspended) || existingAgent.Phase == storedPhase {
 				existingAgent.Phase = string(state.PhaseRunning)
 			}
-			// Clear any exit reason/code left from the prior generation —
-			// including a disruption reason recorded while the agent was still
-			// running (state.ExitReasonPreempted/ExitReasonEvicted) ahead of its
-			// pod actually stopping, which describes the old pod, not this one.
-			existingAgent.ExitReason = ""
-			existingAgent.ExitCode = nil
-			// The row read starting during the dispatch (beginStartDispatch),
-			// so clear the rest of the prior generation's remnants here, as
-			// ClearTerminalRemnants does for a status write.
-			existingAgent.Message = ""
-			existingAgent.StalledFromActivity = ""
-			if err := s.store.UpdateAgent(ctx, existingAgent); err != nil {
+			if err := s.persistExistingAgentAfterStart(ctx, existingAgent, "resume", adoptedBrokerID, req.Task, req.Attach); err != nil {
 				afterErr = err
-				s.agentLifecycleLog.Warn("Failed to update agent status after resume", "agent_id", existingAgent.ID, "error", err)
 			}
 			return nil
 		}
@@ -1553,6 +1868,12 @@ func (s *Server) handleExistingAgent(
 		if err := s.startAgentCore(ctx, existingAgent, StartOpts{Kind: store.StartClaimUser, Task: req.Task, Resume: resume, AfterStart: afterStart, SyncDispatchBound: true,
 			AcceptAsyncLaunch: req.AcceptAsyncLaunch, OnLaunchAccepted: func(context.Context, *store.Agent) { launchAccepted = true }}); answered || err != nil {
 			if answered {
+				return existingAgentErrored
+			}
+			if writeTokenBudgetAdmissionError(w, err) {
+				return existingAgentErrored
+			}
+			if writeBrokerPolicyErrorCtx(ctx, w, nil, err) {
 				return existingAgentErrored
 			}
 			if writeAgentTokenRecordError(w, err) {
@@ -1574,7 +1895,7 @@ func (s *Server) handleExistingAgent(
 				// Response written.
 			case writeSecretResolutionError(w, err):
 				// 503: the agent's secrets or stored env settings could not be read; nothing was sent.
-			case writeEmptyPerAgentCapabilityError(w, err):
+			case writeWorkspaceModeCapabilityError(w, err):
 				// 412 already written (design #2703 D3).
 			case relayDispatchRefusal(w, err):
 				// Required-skill resolution failure relayed with the broker's status.
@@ -1613,8 +1934,9 @@ func (s *Server) handleExistingAgent(
 
 		s.enrichAgent(ctx, existingAgent, project, nil)
 		writeJSON(w, http.StatusOK, CreateAgentResponse{
-			Agent:    redactedAgentCopy(ctx, s, existingAgent),
-			Warnings: dispatchWarningsFromContext(ctx),
+			Agent:             redactedAgentCopy(ctx, s, existingAgent),
+			Warnings:          dispatchWarningsFromContext(ctx),
+			TrajectoryCapture: s.trajectoryCaptureStatusForProject(ctx, project),
 		})
 		return existingAgentStarted
 	}
@@ -1629,8 +1951,13 @@ func (s *Server) handleExistingAgent(
 
 		resumeInPlace, forcedRecovery := resumeInPlaceDecision(rest, req.Resume, req.ForceResume)
 		if resumeInPlace {
-			if existingAgent.RuntimeBrokerID == "" && runtimeBrokerID != "" {
-				existingAgent.RuntimeBrokerID = runtimeBrokerID
+			prevBrokerID := existingAgent.RuntimeBrokerID
+			if !s.adoptExistingAgentBroker(ctx, w, existingAgent, runtimeBrokerID) {
+				return existingAgentErrored
+			}
+			adoptedBrokerID := ""
+			if prevBrokerID == "" && existingAgent.RuntimeBrokerID != "" {
+				adoptedBrokerID = existingAgent.RuntimeBrokerID
 			}
 
 			dispatcher := s.GetDispatcher()
@@ -1643,6 +1970,12 @@ func (s *Server) handleExistingAgent(
 			// Fail fast on a GCP identity the token-mint gate would refuse,
 			// before any quota reservation or run-intent write.
 			if s.gcpIdentityStartRefusal(ctx, w, existingAgent, "resume") {
+				return existingAgentErrored
+			}
+
+			// Upsert create-time secrets onto the existing agent (requires agent.update)
+			// before starting/resuming so delivery picks them up (design §4.5).
+			if !s.upsertExistingAgentSecrets(ctx, w, existingAgent, createSecrets, createdBy) {
 				return existingAgentErrored
 			}
 
@@ -1683,23 +2016,17 @@ func (s *Server) handleExistingAgent(
 					answered = true
 					return nil
 				}
-				existingAgent.Phase = string(state.PhaseRunning)
-				// Clear any exit reason/code left from the prior generation —
-				// including a disruption reason recorded while the agent was
-				// still running (state.ExitReasonPreempted/ExitReasonEvicted)
-				// ahead of its pod actually stopping, which describes the old
-				// pod, not this one.
-				existingAgent.ExitReason = ""
-				existingAgent.ExitCode = nil
-				// The row read starting during the dispatch
-				// (beginStartDispatch), so clear the rest of the prior
-				// generation's remnants here, as ClearTerminalRemnants does
-				// for a status write.
-				existingAgent.Message = ""
-				existingAgent.StalledFromActivity = ""
-				if err := s.updateAgentAfterDispatch(ctx, existingAgent); err != nil {
+				if existingAgent.ContainerStatus == "created" {
+					if existingAgent.Phase == "" || existingAgent.Phase == string(state.PhaseRunning) ||
+						existingAgent.Phase == string(state.PhaseStopped) || existingAgent.Phase == string(state.PhaseError) ||
+						existingAgent.Phase == string(state.PhaseHalted) || existingAgent.Phase == string(state.PhaseStarting) {
+						existingAgent.Phase = string(state.PhaseCreated)
+					}
+				} else {
+					existingAgent.Phase = string(state.PhaseRunning)
+				}
+				if err := s.persistExistingAgentAfterStart(ctx, existingAgent, "resume", adoptedBrokerID, req.Task, req.Attach); err != nil {
 					afterErr = err
-					s.agentLifecycleLog.Warn("Failed to update agent status after resume", "agent_id", existingAgent.ID, "error", err)
 				}
 				return nil
 			}
@@ -1713,6 +2040,12 @@ func (s *Server) handleExistingAgent(
 			if err := s.startAgentCore(ctx, existingAgent, StartOpts{Kind: store.StartClaimUser, Task: req.Task, Resume: forcedRecovery, AfterStart: afterStart, SyncDispatchBound: true,
 				AcceptAsyncLaunch: req.AcceptAsyncLaunch, OnLaunchAccepted: func(context.Context, *store.Agent) { launchAccepted = true }}); answered || err != nil {
 				if answered {
+					return existingAgentErrored
+				}
+				if writeTokenBudgetAdmissionError(w, err) {
+					return existingAgentErrored
+				}
+				if writeBrokerPolicyErrorCtx(ctx, w, nil, err) {
 					return existingAgentErrored
 				}
 				if writeAgentTokenRecordError(w, err) {
@@ -1734,7 +2067,7 @@ func (s *Server) handleExistingAgent(
 					// Response written.
 				case writeSecretResolutionError(w, err):
 					// 503: the agent's secrets or stored env settings could not be read; nothing was sent.
-				case writeEmptyPerAgentCapabilityError(w, err):
+				case writeWorkspaceModeCapabilityError(w, err):
 					// 412 already written (design #2703 D3).
 				case relayDispatchRefusal(w, err):
 					// Required-skill resolution failure relayed with the broker's status.
@@ -1773,10 +2106,51 @@ func (s *Server) handleExistingAgent(
 
 			s.enrichAgent(ctx, existingAgent, project, nil)
 			writeJSON(w, http.StatusOK, CreateAgentResponse{
-				Agent:    redactedAgentCopy(ctx, s, existingAgent),
-				Warnings: dispatchWarningsFromContext(ctx),
+				Agent:             redactedAgentCopy(ctx, s, existingAgent),
+				Warnings:          dispatchWarningsFromContext(ctx),
+				TrajectoryCapture: s.trajectoryCaptureStatusForProject(ctx, project),
 			})
 			return existingAgentStarted
+		}
+
+		if req.Resume {
+			details := map[string]interface{}{
+				"agent": existingAgent.Slug,
+				"phase": storedPhase,
+			}
+			switch rest {
+			case string(state.PhaseRunning):
+				if len(createSecrets) > 0 {
+					writeError(w, http.StatusConflict, ErrCodeConflict,
+						fmt.Sprintf("agent %q is already running; cannot apply secrets until the agent stops", existingAgent.Slug),
+						details)
+					return existingAgentErrored
+				}
+				if req.ForceResume {
+					writeError(w, http.StatusConflict, ErrCodeConflict,
+						fmt.Sprintf("agent %q is already running; --force only applies to agents in the error phase", existingAgent.Slug),
+						details)
+					return existingAgentErrored
+				}
+				var warnings []string
+				if strings.TrimSpace(req.Task) != "" {
+					warnings = append(warnings, "agent is already running; task was not applied (use 'scion message' to send a task to a running agent)")
+				}
+				s.enrichAgent(ctx, existingAgent, project, nil)
+				writeJSON(w, http.StatusOK, CreateAgentResponse{
+					Agent:             redactedAgentCopy(ctx, s, existingAgent),
+					AlreadyRunning:    true,
+					Warnings:          warnings,
+					TrajectoryCapture: s.trajectoryCaptureStatusForProject(ctx, project),
+				})
+				return existingAgentStarted
+			case string(state.PhaseError):
+				writeError(w, http.StatusConflict, ErrCodeConflict,
+					fmt.Sprintf("agent %q is in the error phase and cannot be resumed without --force; inspect its logs or run 'scion resume --force %s' to recover",
+						existingAgent.Slug, existingAgent.Slug),
+					details)
+				return existingAgentErrored
+			}
 		}
 
 		return existingAgentConflict
@@ -1784,6 +2158,35 @@ func (s *Server) handleExistingAgent(
 
 	// Branch 3: Env-gather re-provisioning — provisioning + GatherEnv requested.
 	if req.GatherEnv && rest == string(state.PhaseProvisioning) {
+		// Check raw-token budget exhaustion before tearing down the existing
+		// provisioning row or its secrets so a budget refusal does not lose them.
+		// Harness-dependent unmeasured policy is evaluated by the fall-through
+		// create path against the new request's resolved config.
+		if !req.ProvisionOnly {
+			if err := s.checkTokenBudgetExhaustionOnly(ctx, existingAgent, project); err != nil {
+				if !writeTokenBudgetAdmissionError(w, err) {
+					writeErrorFromErr(w, err, "")
+				}
+				return existingAgentErrored
+			}
+		}
+		// If the recreate flips auto -> never, check never-suspend headroom
+		// before tearing down the existing provisioning row so an over-cap
+		// request does not destroy the row and then fail at commitAgentCreate.
+		if req.SuspendPolicy == store.SuspendPolicyNever && existingAgent.SuspendPolicy != store.SuspendPolicyNever {
+			if err := s.checkNeverSuspendQuotaHeadroom(ctx, createdBy, existingAgent.ProjectID); err != nil {
+				writeQuotaReserveError(w, store.LimitMaxNeverSuspendAgentsPerProject, err)
+				return existingAgentErrored
+			}
+		}
+		// Snapshot any agent-scoped secrets before tearing down the existing
+		// provisioning agent so they survive recreate under the replacement
+		// agent's new ID. Fail closed on read error before deleting anything.
+		snap, err := s.snapshotAgentSecrets(ctx, existingAgent.ID)
+		if err != nil {
+			writeErrorFromErr(w, err, "")
+			return existingAgentErrored
+		}
 		// Flat placement pre-check on the agent being replaced, before its
 		// stop intent: the recreate deletes it on its Runtime Broker.
 		if _, err := s.pinnedPlacementBroker(ctx, existingAgent); err != nil {
@@ -1834,49 +2237,60 @@ func (s *Server) handleExistingAgent(
 		}
 		// This removes existingAgent unless a delete holds it, the same way
 		// the main delete handler does, just reached via env-gather
-		// re-provisioning rather than an explicit DELETE — so it must revoke
-		// with the same reason too (ptone/scion#1956), before the row is gone
-		// and before the fall-through create below mints a credential for the
-		// new agent row's own (distinct) ID.
+		// re-provisioning rather than an explicit DELETE — so it revokes with
+		// the same reason first (ptone/scion#1956), including when a concurrent
+		// delete holds the row below after the broker teardown above ran.
 		revokeAgentCredentialsBestEffort(ctx, s.store, existingAgent.ID, agentCredentialRevokeReasonDeleted)
 		// The row is removed the way a create rollback removes its row
 		// (compensateAgentCreate): conditionally, in one transaction that
 		// reads the row (locked where supported), removes it, checks that no
-		// delete holds it (createRowHeldCheck) and then deactivates the
-		// agent's delegation edges, runs the hard-delete hooks and writes the
-		// agent_hard_delete audit record (hardDeleteAgentTx). A delete can
-		// claim the row after the start gate, while the broker delete above
-		// runs; when a delete holds the row, or the row is already gone or
-		// soft-deleted, the refused check rolls everything back and the row
-		// and its quotas are left to that delete: nothing is created and the
-		// answer is 409 delete_in_progress, as the start gate answers. A
-		// failed delete, or a deleting row whose lease lapsed, does not hold
-		// the row, so it is removed as before.
+		// delete holds it (createRowHeldCheck) and then revokes any remaining
+		// active credentials with reason agent_deleted, deactivates its
+		// delegation edges and service-account assignments, runs the
+		// hard-delete hooks and writes the agent_hard_delete audit record
+		// (hardDeleteAgentTx). Revoking inside the transaction ensures that a
+		// revoke failure rolls the row delete back before the fall-through
+		// create below can mint a credential for the new agent row's distinct
+		// ID. A delete can claim the row after the start gate, while the
+		// broker delete above runs; when a delete holds the row, or the row is
+		// already gone or soft-deleted, the refused check rolls everything
+		// back and the row and its quotas are left to that delete: nothing is
+		// created and the answer is 409 delete_in_progress, as the start gate
+		// answers. A failed delete, or a deleting row whose lease lapsed, does
+		// not hold the row, so it is removed as before.
 		actor := auditActorFromContext(ctx)
-		n, err := s.store.FinalizeAgentDeletion(lifecycleCreateRollback(ctx, "env_gather_recreate"), existingAgent.ID, createRowCompensable(), store.DeletionFinalizeHard, store.DeletionFields{},
-			createRowHeldCheck(func(tx store.Store) error {
-				return s.hardDeleteAgentTx(ctx, tx, existingAgent, actor)
-			}))
+		rbCtx := lifecycleCreateRollback(ctx, "env_gather_recreate")
+		n, err := s.withAgentSecretCleanup(rbCtx, existingAgent.ID, func(txCtx context.Context) (int, error) {
+			return s.store.FinalizeAgentDeletion(txCtx, existingAgent.ID, createRowCompensable(), store.DeletionFinalizeHard, store.DeletionFields{},
+				createRowHeldCheck(func(tx store.Store) error {
+					return s.hardDeleteAgentTx(txCtx, tx, existingAgent, actor)
+				}))
+		})
 		if errors.Is(err, errCreateRowDeleteHeld) || (err == nil && n == 0) {
 			deleteInProgressRefusal(existingAgent.ID).write(w)
 			return existingAgentErrored
 		}
 		if err != nil {
+			// If the hard-delete commit actually landed before reporting an
+			// error, release the absent row's quotas atomically; if any row
+			// still exists (tx rolled back, or a live/delete-held row),
+			// OnlyIfAgentAbsent refuses and keeps the slot (ptone/scion#4121).
+			s.releaseAgentQuotasIf(ctx, existingAgent, existingAgent.RuntimeBrokerID, store.AgentReleaseCond{
+				OnlyIfAgentAbsent: true,
+			})
 			writeErrorFromErr(w, err, "")
 			return existingAgentErrored
 		}
+		if carriedSecrets != nil && len(snap) > 0 {
+			*carriedSecrets = snap
+		}
 		// Reached only when this path removed the row; a row a delete holds
-		// keeps its quotas for that delete.
-		// ptone/scion#1963 delete-path audit: this hard-deletes a
-		// provisioning-phase agent, which counts against
-		// max_agents_per_broker (isBrokerQuotaCountedPhase). Release both
-		// limits via releaseAgentQuotas, matching the main delete handler
-		// (handlers_agents_core.go). releaseAgentQuotas detaches from ctx
-		// (ptone/scion#2087): the row is already gone, so a release that
-		// failed on a canceled request would strand the per-project
-		// reservation for good — the stale-reservation reconcile only
-		// reclaims max_agents_per_broker.
-		s.releaseAgentQuotas(ctx, existingAgent.ID, existingAgent.RuntimeBrokerID)
+		// keeps its quotas for that delete. Conditional release inside the
+		// store transaction guarantees we never release a live row's slot
+		// (ptone/scion#1963, ptone/scion#2087, ptone/scion#4121).
+		s.releaseAgentQuotasIf(ctx, existingAgent, existingAgent.RuntimeBrokerID, store.AgentReleaseCond{
+			OnlyIfAgentAbsent: true,
+		})
 		return existingAgentDeleted
 	}
 
@@ -1886,8 +2300,13 @@ func (s *Server) handleExistingAgent(
 			rest == string(state.PhaseProvisioning)) {
 
 		// Recover RuntimeBrokerID from the freshly-resolved value if the stored one is empty.
-		if existingAgent.RuntimeBrokerID == "" && runtimeBrokerID != "" {
-			existingAgent.RuntimeBrokerID = runtimeBrokerID
+		prevBrokerID := existingAgent.RuntimeBrokerID
+		if !s.adoptExistingAgentBroker(ctx, w, existingAgent, runtimeBrokerID) {
+			return existingAgentErrored
+		}
+		adoptedBrokerID := ""
+		if prevBrokerID == "" && existingAgent.RuntimeBrokerID != "" {
+			adoptedBrokerID = existingAgent.RuntimeBrokerID
 		}
 
 		dispatcher := s.GetDispatcher()
@@ -1900,6 +2319,12 @@ func (s *Server) handleExistingAgent(
 		// Fail fast on a GCP identity the token-mint gate would refuse,
 		// before any quota reservation or run-intent write.
 		if s.gcpIdentityStartRefusal(ctx, w, existingAgent, "start") {
+			return existingAgentErrored
+		}
+
+		// Upsert create-time secrets onto the existing agent (requires agent.update)
+		// before starting so delivery picks them up (design §4.5).
+		if !s.upsertExistingAgentSecrets(ctx, w, existingAgent, createSecrets, createdBy) {
 			return existingAgentErrored
 		}
 
@@ -1941,20 +2366,19 @@ func (s *Server) handleExistingAgent(
 				answered = true
 				return nil
 			}
-			// If the broker didn't set a running phase, default to running.
-			if existingAgent.Phase == string(state.PhaseCreated) ||
+			if existingAgent.ContainerStatus == "created" {
+				if existingAgent.Phase == "" {
+					existingAgent.Phase = string(state.PhaseCreated)
+				}
+			} else if existingAgent.Phase == "" ||
+				existingAgent.Phase == string(state.PhaseCreated) ||
 				existingAgent.Phase == string(state.PhaseProvisioning) ||
 				existingAgent.Phase == storedPhase {
 				existingAgent.Phase = string(state.PhaseRunning)
 			}
-			// Clear any exit reason/code left from the prior generation — see
-			// the equivalent clear in the resume branches above.
-			existingAgent.ExitReason = ""
-			existingAgent.ExitCode = nil
-			if err := s.store.UpdateAgent(ctx, existingAgent); err != nil {
-				// Log but continue — agent was started.
+			if err := s.persistExistingAgentAfterStart(ctx, existingAgent, "start", adoptedBrokerID, req.Task, req.Attach); err != nil {
+				// Log (inside helper) and continue — agent was started.
 				afterErr = err
-				s.agentLifecycleLog.Warn("Failed to update agent status after start", "agent_id", existingAgent.ID, "error", err)
 			}
 			return nil
 		}
@@ -1967,6 +2391,12 @@ func (s *Server) handleExistingAgent(
 		if err := s.startAgentCore(ctx, existingAgent, StartOpts{Kind: store.StartClaimUser, Task: req.Task, Resume: false, AfterStart: afterStart, SyncDispatchBound: true,
 			AcceptAsyncLaunch: req.AcceptAsyncLaunch, OnLaunchAccepted: func(context.Context, *store.Agent) { launchAccepted = true }}); answered || err != nil {
 			if answered {
+				return existingAgentErrored
+			}
+			if writeTokenBudgetAdmissionError(w, err) {
+				return existingAgentErrored
+			}
+			if writeBrokerPolicyErrorCtx(ctx, w, nil, err) {
 				return existingAgentErrored
 			}
 			if writeAgentTokenRecordError(w, err) {
@@ -1988,7 +2418,7 @@ func (s *Server) handleExistingAgent(
 				// Response written.
 			case writeSecretResolutionError(w, err):
 				// 503: the agent's secrets or stored env settings could not be read; nothing was sent.
-			case writeEmptyPerAgentCapabilityError(w, err):
+			case writeWorkspaceModeCapabilityError(w, err):
 				// 412 already written (design #2703 D3).
 			case relayDispatchRefusal(w, err):
 				// Required-skill resolution failure relayed with the broker's status.
@@ -2029,10 +2459,32 @@ func (s *Server) handleExistingAgent(
 		// Enrich and return the existing agent.
 		s.enrichAgent(ctx, existingAgent, project, nil)
 		writeJSON(w, http.StatusOK, CreateAgentResponse{
-			Agent:    redactedAgentCopy(ctx, s, existingAgent),
-			Warnings: dispatchWarningsFromContext(ctx),
+			Agent:             redactedAgentCopy(ctx, s, existingAgent),
+			Warnings:          dispatchWarningsFromContext(ctx),
+			TrajectoryCapture: s.trajectoryCaptureStatusForProject(ctx, project),
 		})
 		return existingAgentStarted
+	}
+
+	if !req.ProvisionOnly && req.Resume {
+		details := map[string]interface{}{
+			"agent": existingAgent.Slug,
+			"phase": storedPhase,
+		}
+		switch rest {
+		case string(state.PhaseStopping):
+			writeError(w, http.StatusConflict, ErrCodeConflict,
+				fmt.Sprintf("agent %q is currently stopping; wait for it to finish stopping and retry 'scion resume %s'",
+					existingAgent.Slug, existingAgent.Slug),
+				details)
+			return existingAgentErrored
+		case string(state.PhaseStarting), string(state.PhaseCloning):
+			writeError(w, http.StatusConflict, ErrCodeConflict,
+				fmt.Sprintf("agent %q is currently %s; wait for the transition to complete before resuming",
+					existingAgent.Slug, rest),
+				details)
+			return existingAgentErrored
+		}
 	}
 
 	return existingAgentConflict
@@ -2121,33 +2573,13 @@ func (s *Server) resolveRuntimeBroker(ctx context.Context, w http.ResponseWriter
 		}
 
 		// Check if the requested broker is a provider to this project. Match
-		// the ID exactly and the name/slug case-insensitively, the same way
-		// findBrokerByIDOrSlug does, so a case variant of an existing
+		// the ID exactly and the live broker record's name/slug
+		// case-insensitively (p.BrokerName is a denormalized copy from link
+		// time and can be stale after a rename, ptone/scion#2910), the same
+		// way findBrokerByIDOrSlug does, so a case variant of an existing
 		// provider never falls through to the auto-link path below (which
 		// would rewrite the provider row).
-		matchedID := ""
-		for _, p := range allProviders {
-			if p.BrokerID == requestedBrokerID || strings.EqualFold(p.BrokerName, requestedBrokerID) {
-				matchedID = p.BrokerID
-				break
-			}
-		}
-		var matched *store.RuntimeBroker
-		var matchedErr error
-		if matchedID != "" {
-			matched, matchedErr = s.store.GetRuntimeBroker(ctx, matchedID)
-		} else {
-			// Slug lives on the broker record, so fetch per provider only
-			// when ID and name did not match.
-			for _, p := range allProviders {
-				b, err := s.store.GetRuntimeBroker(ctx, p.BrokerID)
-				if err == nil && b.Slug != "" && strings.EqualFold(b.Slug, requestedBrokerID) {
-					matchedID, matched = b.ID, b
-					break
-				}
-			}
-		}
-		if matchedID != "" {
+		if matchedID, matched, matchedErr, ok := s.matchProjectProviderBroker(ctx, allProviders, requestedBrokerID); ok {
 			if matchedErr != nil {
 				matched = nil
 			}
@@ -2159,10 +2591,26 @@ func (s *Server) resolveRuntimeBroker(ctx context.Context, w http.ResponseWriter
 		// to the project as a provider. This is common for hub-managed projects where
 		// providers aren't established via CLI registration.
 		broker, err := s.findBrokerByIDOrSlug(ctx, requestedBrokerID)
+		if errors.Is(err, store.ErrNotFound) {
+			// Exact ID, name, and slug all missed — check for a unique prefix
+			// match on Name or Slug among brokers the caller may use for this
+			// project (ptone/scion#8453). Hidden/unusable brokers and message-
+			// broker plugins are excluded so prefix resolution never acts as an
+			// existence oracle.
+			var candidates []store.RuntimeBroker
+			broker, candidates, err = s.findBrokerByPrefix(ctx, requestedBrokerID, project)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				writeErrorFromErr(w, err, "")
+				return "", err
+			}
+			if len(candidates) > 1 {
+				writeRuntimeBrokerPrefixAmbiguous(w, requestedBrokerID, candidates, project.DefaultRuntimeBrokerID)
+				return "", store.ErrNotFound
+			}
+		}
 		if err == nil && broker != nil {
 			// The lookup can find a broker that already is a provider even
-			// though the passes above missed it, e.g. by its current name
-			// after a rename (provider rows keep the name from link time).
+			// though the passes above missed it, e.g. by a prefix match.
 			// Treat that as the provider match: never re-link (the upsert
 			// would rewrite the provider row) or require project update.
 			for _, p := range allProviders {
@@ -2187,6 +2635,10 @@ func (s *Server) resolveRuntimeBroker(ctx context.Context, w http.ResponseWriter
 			// canDispatchToBroker. The difference admits no additional
 			// caller.
 			if broker.IsFlat() {
+				if s.brokerPolicyRefuses(broker) {
+					writeBrokerPolicyDenialCtx(ctx, w, nil, brokerPolicyOpDispatch, broker, "", nil)
+					return "", store.ErrNotFound
+				}
 				if !s.canDispatchToBroker(ctx, broker) {
 					writeBrokerDispatchForbidden(w)
 					return "", store.ErrNotFound
@@ -2274,28 +2726,92 @@ func (s *Server) resolveRuntimeBroker(ctx context.Context, w http.ResponseWriter
 		return "", store.ErrNotFound
 	}
 
-	// Case 2: Use project's default runtime broker (must be online and dispatchable)
+	// Cases 2-4: no explicit broker. selectProjectRuntimeBroker is shared
+	// with scheduled dispatch (ptone/scion#7868), so both paths pick the same
+	// broker.
+	brokerID, refusal, policyErr := s.selectProjectRuntimeBrokerInternal(ctx, project, allProviders, availableBrokers)
+	if policyErr != nil {
+		writeBrokerPolicyErrorCtx(ctx, w, nil, policyErr)
+		return "", store.ErrNotFound
+	}
+	if refusal != "" {
+		NoRuntimeBroker(w, refusal, usableBrokers())
+		return "", store.ErrNotFound
+	}
+	return brokerID, nil
+}
+
+// selectProjectRuntimeBroker picks the runtime broker for an agent created in
+// project when no broker was requested. It writes no HTTP response and is
+// used by both interactive create (resolveRuntimeBroker) and scheduled
+// dispatch (dispatchAgentEventHandler). Every broker it returns has passed
+// canUseBrokerForProject for the identity in ctx. Priority order:
+//  1. Project's default runtime broker - must be online and usable; when it
+//     is not, there is no fallback
+//  2. Hub-level default broker - used only if it is a provider of the
+//     project and is online and usable; otherwise fall through
+//  3. Single provider (any status) - used if its broker is present and usable
+//  4. Multiple providers - the single online, usable one; none or several is
+//     a refusal
+//
+// allProviders is every provider of the project; availableBrokers is the
+// subset returned by getAvailableBrokersForProject. On refusal it returns ""
+// and a non-empty message for the caller to report.
+func (s *Server) selectProjectRuntimeBroker(ctx context.Context, project *store.Project, allProviders []store.ProjectProvider, availableBrokers []store.RuntimeBroker) (brokerID, refusal string) {
+	brokerID, refusal, _ = s.selectProjectRuntimeBrokerInternal(ctx, project, allProviders, availableBrokers)
+	return brokerID, refusal
+}
+
+func selectionBrokerPolicyError(b *store.RuntimeBroker) *brokerPolicyError {
+	remedy := "0 eligible brokers available. " + brokerPolicyRemedy(brokerPolicyOpDispatch, b)
+	return &brokerPolicyError{
+		Operation:    brokerPolicyOpDispatch,
+		Broker:       b,
+		Remedy:       remedy,
+		ExtraDetails: map[string]interface{}{"eligibleBrokers": 0},
+	}
+}
+
+func (s *Server) selectProjectRuntimeBrokerInternal(ctx context.Context, project *store.Project, allProviders []store.ProjectProvider, availableBrokers []store.RuntimeBroker) (brokerID, refusal string, policyErr *brokerPolicyError) {
+	// anyUsable reports whether an online provider passes
+	// canUseBrokerForProject. Computed only on refusal paths: it costs a
+	// dispatch check per online provider.
+	anyUsable := func() bool {
+		for i := range availableBrokers {
+			if s.canUseBrokerForProject(ctx, &availableBrokers[i], project) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Case 1: Use project's default runtime broker (must be online and dispatchable)
 	if project.DefaultRuntimeBrokerID != "" {
 		// Check if the default broker is still available
-		for _, h := range availableBrokers {
-			if h.ID == project.DefaultRuntimeBrokerID {
+		var defaultBroker *store.RuntimeBroker
+		for i := range availableBrokers {
+			if availableBrokers[i].ID == project.DefaultRuntimeBrokerID {
+				h := availableBrokers[i]
 				if s.canUseBrokerForProject(ctx, &h, project) {
-					return project.DefaultRuntimeBrokerID, nil
+					return project.DefaultRuntimeBrokerID, "", nil
 				}
+				defaultBroker = &h
 				// Default broker exists but user can't dispatch to it — fall through
 				break
 			}
 		}
 		// Default broker is not available or not dispatchable
-		if usable := usableBrokers(); len(usable) > 0 {
-			NoRuntimeBroker(w, "Default runtime broker is unavailable; specify an alternative", usable)
-		} else {
-			NoRuntimeBroker(w, "Default runtime broker is unavailable and no alternatives found", usable)
+		if anyUsable() {
+			return "", "Default runtime broker is unavailable; specify an alternative", nil
 		}
-		return "", store.ErrNotFound
+		if defaultBroker != nil && s.brokerRejectedOnlyByPolicy(ctx, defaultBroker, project) {
+			pe := selectionBrokerPolicyError(defaultBroker)
+			return "", pe.Error(), pe
+		}
+		return "", "Default runtime broker is unavailable and no alternatives found", nil
 	}
 
-	// Case 2.5: Hub-level default broker (from hub operational agent_defaults).
+	// Case 2: Hub-level default broker (from hub operational agent_defaults).
 	// Used when the project has no default broker set. The hub default must be a
 	// provider for this project and must be online and dispatchable.
 	if hubDefault := s.hubAgentDefaults().DefaultRuntimeBroker; hubDefault != "" {
@@ -2304,7 +2820,7 @@ func (s *Server) resolveRuntimeBroker(ctx context.Context, w http.ResponseWriter
 				if s.canUseBrokerForProject(ctx, &h, project) {
 					slog.Info("Using hub-level default runtime broker",
 						"broker", h.Name, "brokerID", h.ID, "project_id", project.ID)
-					return h.ID, nil
+					return h.ID, "", nil
 				}
 				break
 			}
@@ -2321,14 +2837,16 @@ func (s *Server) resolveRuntimeBroker(ctx context.Context, w http.ResponseWriter
 		broker, brokerErr := s.store.GetRuntimeBroker(ctx, allProviders[0].BrokerID)
 		present := brokerErr == nil && s.brokerPresence(ctx, broker).Connected
 		if present && s.canUseBrokerForProject(ctx, broker, project) {
-			return allProviders[0].BrokerID, nil
+			return allProviders[0].BrokerID, "", nil
 		}
 		if present {
-			NoRuntimeBroker(w, "No runtime brokers available for this project that you have permission to use", usableBrokers())
-		} else {
-			NoRuntimeBroker(w, "This project's only runtime broker is offline", usableBrokers())
+			if s.brokerRejectedOnlyByPolicy(ctx, broker, project) {
+				pe := selectionBrokerPolicyError(broker)
+				return "", pe.Error(), pe
+			}
+			return "", "No runtime brokers available for this project that you have permission to use", nil
 		}
-		return "", store.ErrNotFound
+		return "", "This project's only runtime broker is offline", nil
 	}
 
 	// Case 4: Multiple providers - filter to dispatchable brokers, then require selection
@@ -2342,20 +2860,34 @@ func (s *Server) resolveRuntimeBroker(ctx context.Context, w http.ResponseWriter
 	switch len(dispatchable) {
 	case 0:
 		if len(availableBrokers) > 0 {
-			// Online brokers exist, but none the caller may use.
-			NoRuntimeBroker(w, "No runtime brokers available for this project that you have permission to use", usableBrokers())
+			// Online brokers exist, but none the caller may use. When every
+			// online candidate was rejected only by broker_policy.admin_managed_only
+			// (design §4.3.C), surface the policy refusal with eligible count (0)
+			// and remedy. Mixed cases keep the generic permission message.
+			var policyRejected []store.RuntimeBroker
+			for i := range availableBrokers {
+				if s.brokerRejectedOnlyByPolicy(ctx, &availableBrokers[i], project) {
+					policyRejected = append(policyRejected, availableBrokers[i])
+				}
+			}
+			if len(policyRejected) == len(availableBrokers) {
+				var single *store.RuntimeBroker
+				if len(policyRejected) == 1 {
+					single = &policyRejected[0]
+				}
+				pe := selectionBrokerPolicyError(single)
+				return "", pe.Error(), pe
+			}
+			return "", "No runtime brokers available for this project that you have permission to use", nil
 		} else if len(allProviders) == 0 {
-			NoRuntimeBroker(w, "No runtime brokers available for this project; register a runtime broker first", usableBrokers())
-		} else {
-			NoRuntimeBroker(w, "None of this project's runtime brokers are online", usableBrokers())
+			return "", "No runtime brokers available for this project; register a runtime broker first", nil
 		}
-		return "", store.ErrNotFound
+		return "", "None of this project's runtime brokers are online", nil
 	case 1:
-		return dispatchable[0].ID, nil
+		return dispatchable[0].ID, "", nil
 	default:
 		// Multiple dispatchable brokers - require explicit selection
-		NoRuntimeBroker(w, "Multiple runtime brokers available for this project; specify runtimeBrokerId to select one", usableBrokers())
-		return "", store.ErrNotFound
+		return "", "Multiple runtime brokers available for this project; specify runtimeBrokerId to select one", nil
 	}
 }
 
@@ -2411,17 +2943,22 @@ func (s *Server) canDispatchToBroker(ctx context.Context, broker *store.RuntimeB
 // image on broker (the harness-config image operations with broker_id). It
 // writes no HTTP response.
 //
-// Dispatch authority is checked first: a user or dev caller holding
-// broker.dispatch on the broker passes. A user or dev caller whose
-// credential is not an interactive session or dev credential
-// (sessionCredentialAllowed) is then refused, so the broker's auto-provide
-// setting never admits a user access token or any other non-session
-// credential. Every other caller is decided by canDispatchToBroker, the
-// shared-broker rule agent creation uses. Agent creation itself keeps
-// canUseBrokerForProject.
+// When broker_policy.admin_managed_only is active, non-managed brokers are
+// refused first (before the broker.dispatch arm, with no super-admin
+// exemption; design ptone/scion#7829 §4.3.C). Dispatch authority is checked
+// next: a user or dev caller holding broker.dispatch on the broker passes. A
+// user or dev caller whose credential is not an interactive session or dev
+// credential (sessionCredentialAllowed) is then refused, so the broker's
+// auto-provide setting never admits a user access token or any other
+// non-session credential. Every other caller is decided by
+// canDispatchToBroker, the shared-broker rule agent creation uses. Agent
+// creation itself keeps canUseBrokerForProject.
 func (s *Server) canRunBrokerImageOps(ctx context.Context, broker *store.RuntimeBroker) bool {
 	identity := GetIdentityFromContext(ctx)
 	if isNilIdentity(identity) || broker == nil {
+		return false
+	}
+	if s.brokerPolicyRefuses(broker) {
 		return false
 	}
 	if user, ok := identity.(UserIdentity); ok && (identity.Type() == "user" || identity.Type() == "dev") {
@@ -2460,13 +2997,41 @@ func (s *Server) canUseBrokerForProject(ctx context.Context, broker *store.Runti
 	})
 }
 
+// brokerRejectedOnlyByPolicy reports whether broker is refused by
+// broker_policy.admin_managed_only and would otherwise be usable by the caller
+// in ctx for project.
+func (s *Server) brokerRejectedOnlyByPolicy(ctx context.Context, broker *store.RuntimeBroker, project *store.Project) bool {
+	if broker == nil || !s.brokerPolicyRefuses(broker) {
+		return false
+	}
+	if hasRuntimeTargetDescriptor(broker) {
+		return s.brokerDispatchAllowedWithoutPolicy(ctx, broker, func(user UserIdentity) bool {
+			return s.userHoldsBrokerDispatch(ctx, user, broker)
+		})
+	}
+	return s.brokerDispatchAllowedWithoutPolicy(ctx, broker, func(user UserIdentity) bool {
+		if project != nil && s.brokerProviderHasOwnerConsent(ctx, broker, project.ID) {
+			return true
+		}
+		return s.userHoldsBrokerDispatch(ctx, user, broker)
+	})
+}
+
 // brokerDispatchAllowed is the single identity switch behind
 // canDispatchToBroker and canUseBrokerForProject. An unauthenticated caller
-// is denied; an auto-provide broker is allowed for every authenticated
-// caller; a user or dev caller is decided by userAllowed; an agent caller
-// needs ScopeAgentCreate and a broker that serves its own project; every
-// other identity type is denied.
+// is denied; when broker_policy.admin_managed_only is active, non-managed
+// brokers are refused before the AutoProvide arm (no super-admin exemption);
+// an auto-provide broker is allowed for every authenticated caller; a user or
+// dev caller is decided by userAllowed; an agent caller needs ScopeAgentCreate
+// and a broker that serves its own project; every other identity type is denied.
 func (s *Server) brokerDispatchAllowed(ctx context.Context, broker *store.RuntimeBroker, userAllowed func(UserIdentity) bool) bool {
+	if broker != nil && s.brokerPolicyRefuses(broker) {
+		return false
+	}
+	return s.brokerDispatchAllowedWithoutPolicy(ctx, broker, userAllowed)
+}
+
+func (s *Server) brokerDispatchAllowedWithoutPolicy(ctx context.Context, broker *store.RuntimeBroker, userAllowed func(UserIdentity) bool) bool {
 	identity := GetIdentityFromContext(ctx)
 	if identity == nil || broker == nil {
 		// Unauthenticated. Note this branch is inverted from allow to deny, not
@@ -2541,7 +3106,7 @@ func (s *Server) brokerProviderHasOwnerConsent(ctx context.Context, broker *stor
 		return true
 	}
 	linker, err := s.store.GetUser(ctx, provider.LinkedBy)
-	if err != nil || linker == nil || linker.Status != store.UserStatusActive {
+	if err != nil || !userAccountActive(linker) {
 		return false
 	}
 	return s.authzService.IsSystemAdmin(ctx, provider.LinkedBy)
@@ -2591,6 +3156,44 @@ func (s *Server) usableBrokerSummaries(ctx context.Context, summaries []RuntimeB
 	return usable
 }
 
+// matchProjectProviderBroker matches ref against a project's providers by exact
+// BrokerID first, then by the live runtime broker record's Name and Slug
+// case-insensitively (p.BrokerName is a denormalized copy from link time and
+// can be stale after a rename; ptone/scion#2910, ptone/scion#10491).
+//
+// When ref matches a provider's BrokerID directly, it fetches that broker once
+// and returns (brokerID, broker, err, true) so callers can distinguish a
+// matched ID whose record could not be read from no match. When ID does not
+// match, it fetches each provider's live broker record at most once, preserving
+// Name-over-Slug precedence (matching findBrokerByIDOrSlug) and skipping
+// providers whose broker record cannot be read.
+func (s *Server) matchProjectProviderBroker(ctx context.Context, providers []store.ProjectProvider, ref string) (string, *store.RuntimeBroker, error, bool) {
+	for _, p := range providers {
+		if p.BrokerID == ref {
+			b, err := s.store.GetRuntimeBroker(ctx, p.BrokerID)
+			return p.BrokerID, b, err, true
+		}
+	}
+	var slugMatchedID string
+	var slugMatched *store.RuntimeBroker
+	for _, p := range providers {
+		b, err := s.store.GetRuntimeBroker(ctx, p.BrokerID)
+		if err != nil || b == nil {
+			continue
+		}
+		if strings.EqualFold(b.Name, ref) {
+			return b.ID, b, nil, true
+		}
+		if slugMatchedID == "" && b.Slug != "" && strings.EqualFold(b.Slug, ref) {
+			slugMatchedID, slugMatched = b.ID, b
+		}
+	}
+	if slugMatchedID != "" {
+		return slugMatchedID, slugMatched, nil, true
+	}
+	return "", nil, nil, false
+}
+
 // findBrokerByIDOrSlug looks up a runtime broker by ID, slug, or name.
 func (s *Server) findBrokerByIDOrSlug(ctx context.Context, identifier string) (*store.RuntimeBroker, error) {
 	// Try by ID first
@@ -2621,6 +3224,109 @@ func (s *Server) findBrokerByIDOrSlug(ctx context.Context, identifier string) (*
 	return nil, store.ErrNotFound
 }
 
+const brokerPrefixListPageSize = 200
+
+// findBrokerByPrefix resolves a runtime broker name or slug prefix (case-
+// insensitive) among non-plugin runtime brokers usable by the caller in
+// project. Returns:
+//   - (broker, nil, nil) when exactly one broker matches;
+//   - (nil, candidates, nil) when more than one broker matches, sorted by
+//     case-folded Name, Name, and ID;
+//   - (nil, nil, store.ErrNotFound) when nothing matches or prefix is blank.
+func (s *Server) findBrokerByPrefix(ctx context.Context, prefix string, project *store.Project) (*store.RuntimeBroker, []store.RuntimeBroker, error) {
+	if strings.TrimSpace(prefix) == "" {
+		return nil, nil, store.ErrNotFound
+	}
+	prefixLower := strings.ToLower(prefix)
+	var matches []store.RuntimeBroker
+	seenIDs := make(map[string]struct{})
+	seenCursors := make(map[string]struct{})
+	cursor := ""
+	for {
+		page, err := s.store.ListRuntimeBrokers(ctx, store.RuntimeBrokerFilter{},
+			store.ListOptions{Limit: brokerPrefixListPageSize, Cursor: cursor, SkipTotalCount: true})
+		if err != nil {
+			return nil, nil, err
+		}
+		if page == nil {
+			break
+		}
+		for i := range page.Items {
+			b := &page.Items[i]
+			if isPluginBroker(b) {
+				continue
+			}
+			if _, dup := seenIDs[b.ID]; dup {
+				continue
+			}
+			nameMatch := b.Name != "" && strings.HasPrefix(strings.ToLower(b.Name), prefixLower)
+			slugMatch := b.Slug != "" && strings.HasPrefix(strings.ToLower(b.Slug), prefixLower)
+			if (!nameMatch && !slugMatch) || !s.canUseBrokerForProject(ctx, b, project) {
+				continue
+			}
+			seenIDs[b.ID] = struct{}{}
+			matches = append(matches, *b)
+		}
+		if page.NextCursor == "" {
+			break
+		}
+		if _, dup := seenCursors[page.NextCursor]; dup {
+			return nil, nil, fmt.Errorf("listing runtime brokers for prefix match: pagination returned repeated cursor %q", page.NextCursor)
+		}
+		seenCursors[page.NextCursor] = struct{}{}
+		cursor = page.NextCursor
+	}
+	switch len(matches) {
+	case 0:
+		return nil, nil, store.ErrNotFound
+	case 1:
+		return &matches[0], nil, nil
+	default:
+		sort.Slice(matches, func(i, j int) bool {
+			li, lj := strings.ToLower(matches[i].Name), strings.ToLower(matches[j].Name)
+			if li != lj {
+				return li < lj
+			}
+			if matches[i].Name != matches[j].Name {
+				return matches[i].Name < matches[j].Name
+			}
+			return matches[i].ID < matches[j].ID
+		})
+		return nil, matches, nil
+	}
+}
+
+// writeRuntimeBrokerPrefixAmbiguous writes a 409 runtime_broker_ambiguous
+// response when a broker prefix matches multiple usable brokers, suggesting
+// their canonical names (and IDs when two candidates share a case-folded name).
+func writeRuntimeBrokerPrefixAmbiguous(w http.ResponseWriter, requested string, candidates []store.RuntimeBroker, defaultBrokerID string) {
+	nameCounts := make(map[string]int, len(candidates))
+	for _, b := range candidates {
+		nameCounts[strings.ToLower(b.Name)]++
+	}
+	labels := make([]string, 0, len(candidates))
+	summaries := make([]RuntimeBrokerSummary, 0, len(candidates))
+	for _, b := range candidates {
+		if nameCounts[strings.ToLower(b.Name)] > 1 {
+			labels = append(labels, fmt.Sprintf("%q (%s)", b.Name, b.ID))
+		} else {
+			labels = append(labels, fmt.Sprintf("%q", b.Name))
+		}
+		summaries = append(summaries, RuntimeBrokerSummary{
+			ID:        b.ID,
+			Name:      b.Name,
+			Status:    b.Status,
+			IsDefault: defaultBrokerID != "" && b.ID == defaultBrokerID,
+		})
+	}
+	message := fmt.Sprintf("Runtime broker prefix %q is ambiguous; matching brokers: %s",
+		requested, strings.Join(labels, ", "))
+	writeError(w, http.StatusConflict, ErrCodeRuntimeBrokerAmbiguous, message, map[string]interface{}{
+		"requestedBrokerId": requested,
+		"candidates":        summaries,
+	})
+}
+
 // agentHasGCPIdentityAssigned returns true when the agent's own GCPIdentity
 // config has MetadataMode set to assign or passthrough, mirroring the
 // broker's own preflight check (pkg/runtimebroker/handlers.go's
@@ -2647,14 +3353,108 @@ func agentHasGCPIdentityAssigned(agent *store.Agent) bool {
 	return mode == store.GCPMetadataModeAssign || mode == store.GCPMetadataModePassthrough
 }
 
+// agentGCPCredentialsAvailable reports whether the agent will have GCP
+// credentials from the metadata server at runtime, so file requirements marked
+// SkippedWhenGCPServiceAccountAssigned can be treated as satisfied.
+//
+// An agent whose GCPIdentity is explicitly block gets no metadata server, so
+// the project's verified service accounts do not count (ptone/scion#7733):
+// the broker auto-detects a non-GCP auth type for it, and the hub must agree
+// or it skips the no-auth fallback. On a flat Cloud Run Runtime Broker, unset
+// and confined passthrough dispatches downgrade to block_service_account with
+// SCION_METADATA_MODE=block, so only assign or unconfined passthrough gives
+// the container metadata credentials. Otherwise a verified project-scope
+// service account or the agent's own assign/passthrough identity counts. A nil
+// GCPIdentity on a non-flat-Cloud-Run target still counts the project SA,
+// since the hub cannot see whether the broker will default it to block or
+// passthrough (see agentHasGCPIdentityAssigned).
+func (s *Server) agentGCPCredentialsAvailable(ctx context.Context, agent *store.Agent) (bool, error) {
+	if agentGCPIdentityBlocked(agent) {
+		return false, nil
+	}
+	flatCR, err := s.agentTargetsFlatCloudRun(ctx, agent)
+	if err != nil {
+		return false, err
+	}
+	if flatCR {
+		if agent == nil || agent.AppliedConfig == nil || agent.AppliedConfig.GCPIdentity == nil {
+			return false, nil
+		}
+		gcp := agent.AppliedConfig.GCPIdentity
+		if gcp.MetadataMode == store.GCPMetadataModeAssign {
+			return true, nil
+		}
+		if gcp.MetadataMode == store.GCPMetadataModePassthrough && !gcp.RequireLocalRuntime {
+			return true, nil
+		}
+		return false, nil
+	}
+	if agentHasGCPIdentityAssigned(agent) {
+		return true, nil
+	}
+	return s.projectHasVerifiedGCPSA(ctx, agent.ProjectID)
+}
+
+// agentTargetsFlatCloudRun reports whether agent is pinned or assigned to a
+// flat Cloud Run Runtime Broker.
+func (s *Server) agentTargetsFlatCloudRun(ctx context.Context, agent *store.Agent) (bool, error) {
+	if agent == nil {
+		return false, nil
+	}
+	if agent.PinnedRuntimeTargetType == flatCloudRunTargetType {
+		return true, nil
+	}
+	brokerID := agent.RuntimeBrokerID
+	if brokerID == "" {
+		brokerID = agent.PinnedRuntimeBrokerID
+	}
+	if brokerID == "" || s.store == nil {
+		return false, nil
+	}
+	broker, err := s.store.GetRuntimeBroker(ctx, brokerID)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return flatCloudRunBroker(broker), nil
+}
+
+// pinResolvedCreateProfile records the Hub project's active runtime profile
+// onto an agent's AppliedConfig when the create request did not name a
+// profile. Called right after buildAppliedConfig — before GCP identity
+// resolution, passthrough translation, and deriveAgentConfig — so the stored
+// profile and every decision derived from it use the same profile and cannot
+// diverge, and so later starts, restarts and reincarnations keep the
+// create-time profile even if the project's active profile changes.
+func pinResolvedCreateProfile(agent *store.Agent, project *store.Project, broker *store.RuntimeBroker, managed bool) {
+	if agent == nil || agent.AppliedConfig == nil || agent.AppliedConfig.Profile != "" {
+		return
+	}
+	if managed || isManagedAgentRuntime(agent.Runtime) || agent.IsPinned() || (broker != nil && broker.IsFlat()) {
+		return
+	}
+	pinResolvedProfile(agent.AppliedConfig, effectiveRuntimeProfileName("", project))
+}
+
+// agentGCPIdentityBlocked returns true when the agent's own GCPIdentity
+// config explicitly sets MetadataMode to block.
+func agentGCPIdentityBlocked(agent *store.Agent) bool {
+	if agent == nil || agent.AppliedConfig == nil || agent.AppliedConfig.GCPIdentity == nil {
+		return false
+	}
+	return agent.AppliedConfig.GCPIdentity.MetadataMode == store.GCPMetadataModeBlock
+}
+
 // hasRequiredAuthCredentials checks whether the required auth environment
 // variables and file secrets for the given harness type are available in the
 // agent's env, or in the hub's env/secret stores (user and project scopes).
 //
 // When authMeta is non-nil (config-driven harness), file requirements from
 // required_files are also evaluated. Files marked with
-// SkippedWhenGCPServiceAccountAssigned are treated as satisfied when the
-// agent's project has at least one verified GCP service account.
+// SkippedWhenGCPServiceAccountAssigned are treated as satisfied when
+// agentGCPCredentialsAvailable reports GCP credentials for the agent.
 func (s *Server) hasRequiredAuthCredentials(ctx context.Context, agent *store.Agent, harnessType string, authMeta *config.HarnessAuthMetadata) (bool, error) {
 	// One owner material chain verdict for the whole probe: every hasAnyKey
 	// call below decides the agent's chain on it.
@@ -2664,12 +3464,9 @@ func (s *Server) hasRequiredAuthCredentials(ctx context.Context, agent *store.Ag
 	// satisfiable. This prevents the compiled default (api-key) from
 	// short-circuiting before config-driven types like vertex-ai are checked.
 	if authMeta != nil && agent.AppliedConfig.HarnessAuth == "" && len(authMeta.Types) > 0 {
-		gcpSAAssigned, err := s.projectHasVerifiedGCPSA(ctx, agent.ProjectID)
+		gcpSAAssigned, err := s.agentGCPCredentialsAvailable(ctx, agent)
 		if err != nil {
 			return false, err
-		}
-		if !gcpSAAssigned {
-			gcpSAAssigned = agentHasGCPIdentityAssigned(agent)
 		}
 		for authType := range authMeta.Types {
 			satisfied, err := s.isAuthTypeSatisfied(ctx, agent, authMeta, authType, gcpSAAssigned)
@@ -2700,12 +3497,9 @@ func (s *Server) hasRequiredAuthCredentials(ctx context.Context, agent *store.Ag
 
 	// Check config-driven file requirements (e.g. gcloud-adc for vertex-ai).
 	if authMeta != nil {
-		gcpSAAssigned, err := s.projectHasVerifiedGCPSA(ctx, agent.ProjectID)
+		gcpSAAssigned, err := s.agentGCPCredentialsAvailable(ctx, agent)
 		if err != nil {
 			return false, err
-		}
-		if !gcpSAAssigned {
-			gcpSAAssigned = agentHasGCPIdentityAssigned(agent)
 		}
 		fileSecrets := harness.RequiredAuthSecretsFromConfig(authMeta, agent.AppliedConfig.HarnessAuth, gcpSAAssigned)
 		for _, fs := range fileSecrets {
@@ -2824,17 +3618,20 @@ func (s *Server) projectHasVerifiedGCPSA(ctx context.Context, projectID string) 
 // read; deliverySelector.probe). Before that (the create-time probe)
 // there is no target to authorize against and the record counts by
 // existence, as the start still authorizes every item before delivery.
-// An owner's user-scope row not shared with progeny counts only when the
-// owner material chain rule would deliver it (start_owner_material_chain.go).
-// An owner's secret shared with progeny, and an ancestor's progeny secret,
-// count only when start delivers them too (ownerChainCheck.allowsSecretRow
-// and sharedChainWithheld).
+// Once the agent's own record exists (newProbeOwnerChainCheck), an owner's
+// user-scope row not shared with progeny counts only when the owner material
+// chain rule would deliver it (authz_owner_material_chain.go), and an
+// owner's secret shared with progeny or an ancestor's progeny secret counts
+// only when start delivers it too (ownerChainCheck.allowsSecretRow and
+// sharedChainWithheld). Before the agent is stored (the create-time probe)
+// the creating owner's rows count by existence, and start enforces the rule
+// once the agent and its delegation edge are stored.
 // A hub-scope secret counts only if secret.HubSecretDeliverable admits it,
 // at either time, since no other hub-scope secret is ever delivered.
 func (s *Server) hasAnyKey(ctx context.Context, agent *store.Agent, keys []string) (bool, error) {
 	var sel *deliverySelector
 	selReady := false
-	probe := func(kind MaterialKind, record materialRecordKind, id, key, scope, scopeID string) (bool, error) {
+	probe := func(kind MaterialKind, record MaterialRecordKind, id, key, scope, scopeID string) (bool, error) {
 		if !selReady {
 			var err error
 			sel, err = s.newProbeDeliverySelector(ctx, agent)
@@ -2846,8 +3643,22 @@ func (s *Server) hasAnyKey(ctx context.Context, agent *store.Agent, keys []strin
 		return sel.probe(ctx, kind, record, id, key, scope, scopeID)
 	}
 	// An owner's user row the owner material chain rule withholds at start
-	// does not count as present (decided without a report).
-	ownerRows := newOwnerChainCheck(s.authzService, agent)
+	// does not count as present (decided without a report). Before the agent
+	// record is stored (the create-time probe), newProbeOwnerChainCheck
+	// returns nil, mirroring newProbeDeliverySelector.
+	var ownerRows *ownerChainCheck
+	ownerRowsReady := false
+	ownerCheck := func() (*ownerChainCheck, error) {
+		if !ownerRowsReady {
+			var err error
+			ownerRows, err = s.newProbeOwnerChainCheck(ctx, agent)
+			if err != nil {
+				return nil, err
+			}
+			ownerRowsReady = true
+		}
+		return ownerRows, nil
+	}
 	for _, key := range keys {
 		if agent.AppliedConfig != nil && agent.AppliedConfig.Env != nil {
 			if _, ok := agent.AppliedConfig.Env[key]; ok {
@@ -2859,15 +3670,27 @@ func (s *Server) hasAnyKey(ctx context.Context, agent *store.Agent, keys []strin
 			if err != nil && !errors.Is(err, store.ErrNotFound) {
 				return false, err
 			}
-			if ev != nil && ownerRows.allowsRow(ctx, ev.AllowProgeny, ownerRowScope(ev.ScopeID, agent.OwnerID)) {
-				return true, nil
+			if ev != nil {
+				oc, err := ownerCheck()
+				if err != nil {
+					return false, err
+				}
+				if oc.AllowsRow(ctx, ev.AllowProgeny, ownerRowScope(ev.ScopeID, agent.OwnerID)) {
+					return true, nil
+				}
 			}
 			sec, err := s.store.GetSecret(ctx, key, "user", agent.OwnerID)
 			if err != nil && !errors.Is(err, store.ErrNotFound) {
 				return false, err
 			}
-			if sec != nil && ownerRows.allowsSecretRow(ctx, sec.AllowProgeny, ownerRowScope(sec.ScopeID, agent.OwnerID)) {
-				return true, nil
+			if sec != nil {
+				oc, err := ownerCheck()
+				if err != nil {
+					return false, err
+				}
+				if oc.AllowsSecretRow(ctx, sec.AllowProgeny, ownerRowScope(sec.ScopeID, agent.OwnerID)) {
+					return true, nil
+				}
 			}
 		}
 		for _, sc := range []struct{ scope, scopeID string }{
@@ -2882,7 +3705,7 @@ func (s *Server) hasAnyKey(ctx context.Context, agent *store.Agent, keys []strin
 				return false, err
 			}
 			if ev != nil {
-				ok, err := probe(envVarDeliveryKind(*ev), materialRecordEnvVar, ev.ID, ev.Key, sc.scope, sc.scopeID)
+				ok, err := probe(envVarDeliveryKind(*ev), MaterialRecordEnvVar, ev.ID, ev.Key, sc.scope, sc.scopeID)
 				if err != nil {
 					return false, err
 				}
@@ -2902,7 +3725,7 @@ func (s *Server) hasAnyKey(ctx context.Context, agent *store.Agent, keys []strin
 				}
 			}
 			if sec != nil {
-				ok, err := probe(MaterialKindSecret, materialRecordSecret, sec.ID, sec.Key, sc.scope, sc.scopeID)
+				ok, err := probe(MaterialKindSecret, MaterialRecordSecret, sec.ID, sec.Key, sc.scope, sc.scopeID)
 				if err != nil {
 					return false, err
 				}
@@ -2926,7 +3749,11 @@ func (s *Server) hasAnyKey(ctx context.Context, agent *store.Agent, keys []strin
 		// Start refuses every progeny secret to an agent whose chain is
 		// not recorded or cannot be evaluated (the runtime chain verdict;
 		// sharedChainWithheld), so none of them counts as present then.
-		if !ownerRows.sharedChainWithheld(ctx) {
+		oc, err := ownerCheck()
+		if err != nil {
+			return false, err
+		}
+		if !oc.SharedChainWithheld(ctx) {
 			progenySecrets, err := s.store.ListProgenySecrets(ctx, agent.Ancestry)
 			if err != nil {
 				return false, err
@@ -3004,4 +3831,84 @@ func (s *Server) existingAgentGoneAfterLanding(ctx context.Context, w http.Respo
 	}
 	writeDeleteWon(w, agentID, deletedWhileStartingMessage, dispatchWarningsFromContext(ctx))
 	return true
+}
+
+// harnessConfigNotActiveError reports that a harness config matched by slug
+// exists in the store, but its status is not active (for example "archived"
+// or "pending"). Returning a typed error rather than treating it as not-found
+// prevents callers from falling through to a lower scope or to broker-local
+// fallback resolution.
+type harnessConfigNotActiveError struct {
+	Name   string
+	Scope  string
+	Status string
+}
+
+func (e *harnessConfigNotActiveError) Error() string {
+	status := e.Status
+	if status == "" {
+		status = "inactive"
+	}
+	return fmt.Sprintf("harness config %q is not active (status: %s)", e.Name, status)
+}
+
+// writeHarnessConfigNotActive writes a 400 validation error for a
+// *harnessConfigNotActiveError in err and reports whether it did.
+func writeHarnessConfigNotActive(w http.ResponseWriter, err error) bool {
+	var notActive *harnessConfigNotActiveError
+	if !errors.As(err, &notActive) {
+		return false
+	}
+	details := map[string]interface{}{
+		"harnessConfig": notActive.Name,
+		"status":        notActive.Status,
+	}
+	if notActive.Scope != "" {
+		details["scope"] = notActive.Scope
+	}
+	ValidationError(w, notActive.Error(), details)
+	return true
+}
+
+// resolveHarnessConfigBySlug looks up the hub harness config named name in
+// the scopes harnessConfigLookupScopes gives: project then global on a
+// workstation hub, global then project on a hosted hub. It returns (nil, nil)
+// when no scope has one. A store failure other than not-found is logged; on
+// a workstation hub the next scope is still tried and the failure returned
+// with a nil config if none matches, while on a hosted hub a failed global
+// lookup is returned at once, so the project scope is never consulted
+// without knowing whether a global config of that slug exists.
+//
+// This lookup is status-agnostic so existing-agent readers (capabilities,
+// model-alias fallback, usage reads) continue to resolve configs that were
+// archived after the agent was created. Callers selecting a harness config
+// for a new generation (create or reincarnate) should use
+// resolveActiveHarnessConfigBySlug instead.
+func (s *Server) resolveHarnessConfigBySlug(ctx context.Context, projectID, name string) (*store.HarnessConfig, error) {
+	if s == nil || s.store == nil {
+		return nil, nil
+	}
+	return s.resolveHarnessConfigBySlugWith(projectID, name, func(slug, scope, scopeID string) (*store.HarnessConfig, error) {
+		return s.store.GetHarnessConfigBySlug(ctx, slug, scope, scopeID)
+	})
+}
+
+// resolveActiveHarnessConfigBySlug resolves name via resolveHarnessConfigBySlug
+// and enforces that the first matching row in scope order is active. Non-active
+// rows (e.g. archived or pending) return (nil, *harnessConfigNotActiveError)
+// immediately without falling through to a lower scope or broker-local
+// fallback.
+func (s *Server) resolveActiveHarnessConfigBySlug(ctx context.Context, projectID, name string) (*store.HarnessConfig, error) {
+	hc, err := s.resolveHarnessConfigBySlug(ctx, projectID, name)
+	if err != nil || hc == nil {
+		return nil, err
+	}
+	if hc.Status != store.HarnessConfigStatusActive {
+		return nil, &harnessConfigNotActiveError{
+			Name:   name,
+			Scope:  hc.Scope,
+			Status: hc.Status,
+		}
+	}
+	return hc, nil
 }

@@ -13,7 +13,9 @@
 mock_provider "google" {}
 mock_provider "kubernetes" {}
 mock_provider "helm" {}
+mock_provider "http" {}
 mock_provider "random" {}
+mock_provider "tls" {}
 
 variables {
   project_id        = "tfha-test-project"
@@ -137,6 +139,14 @@ override_data {
   }
 }
 
+override_data {
+  target = data.http.shared_health_check[0]
+  values = {
+    status_code   = 200
+    response_body = "{\"name\":\"tfha-allow-lb-hc\",\"disabled\":false,\"allowed\":[{\"IPProtocol\":\"tcp\",\"ports\":[\"8080\"]}]}"
+  }
+}
+
 run "fresh_gke_hub_plans_clean" {
   command = plan
 
@@ -184,10 +194,20 @@ run "fresh_gke_hub_plans_clean" {
     error_message = "hub-lb must read one NEG per neg_zones zone."
   }
 
-  # O1: the health-check firewall reaches only the cluster's pod range.
+  # Shared-infra owns the health-check firewall rule by default; hub-gke does
+  # not create a per-hub duplicate unless opted into, and verifies the shared
+  # rule exists at plan time before omitting its own.
   assert {
-    condition     = module.hub_lb.firewall_destination_ranges == toset(["10.64.0.0/14"])
-    error_message = "the health-check firewall's destination must be the cluster's pod range."
+    condition     = module.hub_lb.firewall_destination_ranges == null
+    error_message = "per-hub health-check firewall must be off by default (shared-infra owns <prefix>-allow-lb-hc)."
+  }
+
+  assert {
+    condition = (
+      length(data.http.shared_health_check) == 1 &&
+      data.http.shared_health_check[0].url == "https://compute.googleapis.com/compute/v1/projects/tfha-test-project/global/firewalls/tfha-allow-lb-hc"
+    )
+    error_message = "hub-gke must look up <shared_prefix>-allow-lb-hc at plan time when create_health_check_firewall is false."
   }
 
   # The hub release.
@@ -229,10 +249,11 @@ run "fresh_gke_hub_plans_clean" {
     condition = (
       output.chart_values.serviceAccount.name == "scion-hub" &&
       output.chart_values.runtime.namespace == "tfha-gke-h3" &&
+      output.chart_values.runtime.gke == false &&
       output.hub_namespace == "tfha-gke-h3-system" &&
       output.chart_values.agents.imageRegistry == "us-central1-docker.pkg.dev/tfha-test-project/tfha-scion"
     )
-    error_message = "KSA, namespaces and agent image registry are not as designed."
+    error_message = "KSA, namespaces, runtime.gke and agent image registry are not as designed."
   }
 
   # Workspace share: the hub mounts and advertises exactly the share
@@ -304,8 +325,8 @@ run "fresh_gke_hub_plans_clean" {
   }
 
   assert {
-    condition     = !contains(keys(output.chart_values.hub), "testIdentities")
-    error_message = "test_identities_enabled defaults to false and must leave hub.testIdentities out of the chart values."
+    condition     = !contains(keys(output.chart_values.hub), "testIdentities") && !contains(keys(output.chart_values.hub), "hubClass")
+    error_message = "test_identities_enabled defaults to false and must leave hub.testIdentities and hub.hubClass out of the chart values."
   }
 }
 
@@ -710,12 +731,279 @@ run "test_identities_enabled_reaches_the_chart" {
   }
 
   assert {
-    condition     = output.chart_values.hub.testIdentities.enabled == true
-    error_message = "test_identities_enabled = true must set the chart's hub.testIdentities.enabled."
+    condition     = output.chart_values.hub.hubClass == "test" && output.chart_values.hub.testIdentities.enabled == true
+    error_message = "test_identities_enabled = true must set the chart's hub.hubClass and hub.testIdentities.enabled."
   }
 
   assert {
     condition     = length(module.hub_test_runner) == 0
     error_message = "test identities alone must not create test-runner identities."
+  }
+}
+
+# --- Multi-replica HA + Separate Conduit Relay ---
+
+run "external_relay_ha_plans_clean_with_least_privilege_identity" {
+  command = plan
+
+  variables {
+    hub_replica_count    = 2
+    conduit_relay_mode   = "external"
+    relay_replica_count  = 2
+    enable_hub_pdb       = true
+    enable_relay_pdb     = true
+    enable_relay_db_user = true
+  }
+
+  assert {
+    condition = (
+      module.hub_identity.relay_workload_identity_member == "serviceAccount:tfha-test-project.svc.id.goog[tfha-gke-h3-system/scion-relay]" &&
+      length(module.hub_identity.relay_iam_grants) == 3 &&
+      module.cloudsql_database.relay_db_user == "tfha-gke-h3-relay" &&
+      output.chart_values.replicaCount == 2 &&
+      output.chart_values.hub.pdb.enabled == true &&
+      output.chart_values.conduit.relayMode == "external" &&
+      output.chart_values.conduit.peerAuth == "hmac" &&
+      output.chart_values.relay.enabled == true &&
+      output.chart_values.relay.replicaCount == 2 &&
+      output.chart_values.relay.pdb.enabled == true &&
+      output.chart_values.relay.database.user == "tfha-gke-h3-relay"
+    )
+    error_message = "external relay HA plan must create <hub>-relay GSA + SQL user and wire hub_replica_count, conduit_relay_mode=external, peerAuth=hmac and relay.database.user."
+  }
+}
+
+# Against the MOCK providers only (Terraform 1.9 has no override_during = plan,
+# so computed GSA emails resolve only at apply time; targeted to exclude
+# google_compute_global_address, whose prevent_destroy blocks test teardown).
+run "external_relay_ha_outputs_pass_through" {
+  command = apply
+
+  plan_options {
+    target = [
+      module.hub_identity,
+      module.cloudsql_database,
+      module.agent_runtime_k8s,
+      module.hub_gke,
+      module.hub_lb.google_compute_backend_service.this,
+    ]
+  }
+
+  variables {
+    hub_replica_count    = 2
+    conduit_relay_mode   = "external"
+    relay_replica_count  = 2
+    enable_hub_pdb       = true
+    enable_relay_pdb     = true
+    enable_relay_db_user = true
+  }
+
+  override_resource {
+    target = module.hub_identity.google_service_account.relay
+    values = {
+      name  = "projects/tfha-test-project/serviceAccounts/tfha-gke-h3-relay@tfha-test-project.iam.gserviceaccount.com"
+      email = "tfha-gke-h3-relay@tfha-test-project.iam.gserviceaccount.com"
+    }
+  }
+
+  assert {
+    condition = (
+      output.relay_sa_email == "tfha-gke-h3-relay@tfha-test-project.iam.gserviceaccount.com" &&
+      output.chart_values.relay.serviceAccount.gcpServiceAccount == "tfha-gke-h3-relay@tfha-test-project.iam.gserviceaccount.com" &&
+      output.chart_values.relay.serviceAccount.name == "scion-relay"
+    )
+    error_message = "external relay HA apply must pass the computed <hub>-relay GSA email through to output.relay_sa_email and relay.serviceAccount.gcpServiceAccount."
+  }
+}
+
+run "relay_db_user_without_external_mode_is_rejected" {
+  command = plan
+
+  variables {
+    conduit_relay_mode   = "in_process"
+    enable_relay_db_user = true
+  }
+
+  expect_failures = [var.enable_relay_db_user]
+}
+
+run "hub_pdb_with_single_replica_is_rejected" {
+  command = plan
+
+  variables {
+    hub_replica_count = 1
+    enable_hub_pdb    = true
+  }
+
+  expect_failures = [var.enable_hub_pdb]
+}
+
+run "relay_pdb_without_external_mode_is_rejected" {
+  command = plan
+
+  variables {
+    conduit_relay_mode = "in_process"
+    enable_relay_pdb   = true
+  }
+
+  expect_failures = [var.enable_relay_pdb]
+}
+
+run "per_hub_firewall_opt_in" {
+  command = plan
+
+  variables {
+    create_health_check_firewall = true
+  }
+
+  assert {
+    condition     = module.hub_lb.firewall_destination_ranges == toset(["10.64.0.0/14"])
+    error_message = "create_health_check_firewall = true must wire the cluster's pod range to the per-hub firewall rule."
+  }
+
+  assert {
+    condition     = length(data.http.shared_health_check) == 0
+    error_message = "create_health_check_firewall = true must skip the shared-infra firewall lookup."
+  }
+}
+
+run "shared_health_check_missing_fails_plan" {
+  command = plan
+
+  # Body would otherwise pass the enabled + tcp/8080 checks, proving that
+  # status_code == 200 is specifically what fails this run.
+  override_data {
+    target = data.http.shared_health_check[0]
+    values = {
+      status_code   = 404
+      response_body = "{\"name\":\"tfha-allow-lb-hc\",\"disabled\":false,\"allowed\":[{\"IPProtocol\":\"tcp\",\"ports\":[\"8080\"]}]}"
+    }
+  }
+
+  expect_failures = [data.http.shared_health_check[0]]
+}
+
+run "shared_health_check_disabled_fails_plan" {
+  command = plan
+
+  override_data {
+    target = data.http.shared_health_check[0]
+    values = {
+      status_code   = 200
+      response_body = "{\"name\":\"tfha-allow-lb-hc\",\"disabled\":true,\"allowed\":[{\"IPProtocol\":\"tcp\",\"ports\":[\"8080\"]}]}"
+    }
+  }
+
+  expect_failures = [data.http.shared_health_check[0]]
+}
+
+run "shared_health_check_wrong_port_fails_plan" {
+  command = plan
+
+  override_data {
+    target = data.http.shared_health_check[0]
+    values = {
+      status_code   = 200
+      response_body = "{\"name\":\"tfha-allow-lb-hc\",\"disabled\":false,\"allowed\":[{\"IPProtocol\":\"tcp\",\"ports\":[\"9090\"]}]}"
+    }
+  }
+
+  expect_failures = [data.http.shared_health_check[0]]
+}
+
+run "shared_health_check_tcp_all_ports_passes_plan" {
+  command = plan
+
+  override_data {
+    target = data.http.shared_health_check[0]
+    values = {
+      status_code   = 200
+      response_body = "{\"name\":\"tfha-allow-lb-hc\",\"disabled\":false,\"allowed\":[{\"IPProtocol\":\"tcp\"}]}"
+    }
+  }
+
+  assert {
+    condition     = length(data.http.shared_health_check) == 1
+    error_message = "An allowed TCP block with omitted ports allows all TCP ports and must pass the plan-time guard."
+  }
+}
+
+run "shared_health_check_protocol_all_passes_plan" {
+  command = plan
+
+  override_data {
+    target = data.http.shared_health_check[0]
+    values = {
+      status_code   = 200
+      response_body = "{\"name\":\"tfha-allow-lb-hc\",\"disabled\":false,\"allowed\":[{\"IPProtocol\":\"all\"}]}"
+    }
+  }
+
+  assert {
+    condition     = length(data.http.shared_health_check) == 1
+    error_message = "An allowed block with IPProtocol \"all\" covers tcp/8080 and must pass the plan-time guard."
+  }
+}
+
+run "shared_health_check_covering_port_range_passes_plan" {
+  command = plan
+
+  override_data {
+    target = data.http.shared_health_check[0]
+    values = {
+      status_code   = 200
+      response_body = "{\"name\":\"tfha-allow-lb-hc\",\"disabled\":false,\"allowed\":[{\"IPProtocol\":\"tcp\",\"ports\":[\"8000-9000\"]}]}"
+    }
+  }
+
+  assert {
+    condition     = length(data.http.shared_health_check) == 1
+    error_message = "An allowed TCP port range covering hub_port (8000-9000 covers 8080) must pass the plan-time guard."
+  }
+}
+
+run "shared_health_check_non_covering_port_range_fails_plan" {
+  command = plan
+
+  override_data {
+    target = data.http.shared_health_check[0]
+    values = {
+      status_code   = 200
+      response_body = "{\"name\":\"tfha-allow-lb-hc\",\"disabled\":false,\"allowed\":[{\"IPProtocol\":\"tcp\",\"ports\":[\"8000-8079\",\"8081-9000\"]}]}"
+    }
+  }
+
+  expect_failures = [data.http.shared_health_check[0]]
+}
+
+run "shared_health_check_non_tcp_protocol_fails_plan" {
+  command = plan
+
+  override_data {
+    target = data.http.shared_health_check[0]
+    values = {
+      status_code   = 200
+      response_body = "{\"name\":\"tfha-allow-lb-hc\",\"disabled\":false,\"allowed\":[{\"IPProtocol\":\"udp\",\"ports\":[\"8080\"]}]}"
+    }
+  }
+
+  expect_failures = [data.http.shared_health_check[0]]
+}
+
+run "public_ingress_hostname_passes_through" {
+  command = plan
+
+  variables {
+    public_ingress_hostname = "public.example.com"
+  }
+
+  assert {
+    condition = (
+      output.public_ingress_url == "https://public.example.com" &&
+      output.public_ingress_dns_record.name == "public.example.com" &&
+      output.public_ingress_dns_record.type == "A" &&
+      output.chart_values.hub.publicIngress.url == "https://public.example.com"
+    )
+    error_message = "public_ingress_hostname must wire through hub_lb and hub_gke to outputs and chart_values.hub.publicIngress.url."
   }
 }

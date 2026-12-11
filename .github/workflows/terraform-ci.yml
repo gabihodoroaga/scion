@@ -32,15 +32,26 @@ on:
     branches: [ main ]
     paths:
       - 'deploy/terraform/**'
-      # modules/hub-gke's terraform test compares chart_values with this fixture.
+      # modules/hub-gke's terraform test compares chart_values with these fixtures.
       - 'deploy/helm/scion-hub/ci/values-terraform-hub-gke.yaml'
+      - 'deploy/helm/scion-hub/ci/values-terraform-hub-gke-multi.yaml'
+      - 'deploy/helm/scion-hub/ci/values-terraform-hub-gke-external.yaml'
       - '.github/workflows/terraform-ci.yml'
   pull_request:
     paths:
       - 'deploy/terraform/**'
-      # modules/hub-gke's terraform test compares chart_values with this fixture.
+      # modules/hub-gke's terraform test compares chart_values with these fixtures.
       - 'deploy/helm/scion-hub/ci/values-terraform-hub-gke.yaml'
+      - 'deploy/helm/scion-hub/ci/values-terraform-hub-gke-multi.yaml'
+      - 'deploy/helm/scion-hub/ci/values-terraform-hub-gke-external.yaml'
       - '.github/workflows/terraform-ci.yml'
+
+# One run per PR: a new push cancels the superseded run. Outside pull_request the
+# group is the unique run_id, so main pushes, workflow_run and workflow_dispatch runs
+# (docs deploys) are never cancelled or dropped as pending (see ci.yml).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -247,5 +258,5 @@ jobs:
           terraform_version: ${{ env.TF_VERSION }}
           terraform_wrapper: false
 
-      - name: go test ./deploy/terraform/tools/settingscheck/...
-        run: go test -v -count=1 ./deploy/terraform/tools/settingscheck/...
+      - name: go test ./deploy/terraform/tools/settingscheck/... ./deploy/terraform/tools/bqschemacheck/...
+        run: go test -v -count=1 ./deploy/terraform/tools/settingscheck/... ./deploy/terraform/tools/bqschemacheck/...

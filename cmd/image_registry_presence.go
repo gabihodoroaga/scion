@@ -15,18 +15,13 @@
 package cmd
 
 import (
-	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"os"
-	"sort"
 	"strings"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
-	"github.com/GoogleCloudPlatform/scion/pkg/config/opsettings"
-	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	scionruntime "github.com/GoogleCloudPlatform/scion/pkg/runtime"
 )
 
 // maintenanceRegistryOnlyNote is appended to a missing-registry message when
@@ -34,22 +29,6 @@ import (
 // image registry (ptone/scion#3916).
 const maintenanceRegistryOnlyNote = config.EnvMaintenanceImageRegistry + " now applies only to maintenance builds; set " +
 	config.EnvImageRegistry + " or image_registry in settings.yaml"
-
-// imageRegistryConfiguredEnvOrFile reports whether the broker has an image
-// registry from its node env (SCION_IMAGE_REGISTRY) or its settings file
-// (resolved for projectPath, see config.LoadEffectiveSettings, for the
-// active profile). SCION_MAINTENANCE_IMAGE_REGISTRY is not a source.
-func imageRegistryConfiguredEnvOrFile(projectPath string) bool {
-	if config.ImageRegistryFromEnv() != "" {
-		return true
-	}
-	vs, _, err := config.LoadEffectiveSettings(projectPath)
-	if err != nil {
-		slog.Debug("Failed to load settings while checking image registry", "error", err)
-		return false
-	}
-	return vs != nil && vs.SettingsImageRegistry("") != ""
-}
 
 // maintenanceOnlyRegistrySet reports whether SCION_MAINTENANCE_IMAGE_REGISTRY
 // is set, so a missing-registry message names its replacement.
@@ -73,6 +52,7 @@ func brokerRegistryMissingError() error {
 		"            export " + config.EnvImageRegistry + "=<your-registry>; for a service, add\n" +
 		"            " + config.EnvImageRegistry + "=<your-registry> to its environment file\n" +
 		"            (such as hub.env for a hub run by systemd)\n\n" +
+		"For public release images, use " + defaultImageRegistrySuggestion + ".\n" +
 		"For images in this host's local image store, use localhost/scion.\n" +
 		"Then start or restart the server or broker.\n\n"
 	if maintenanceOnlyRegistrySet() {
@@ -85,106 +65,92 @@ func brokerRegistryMissingError() error {
 	return errors.New(msg)
 }
 
+// runtimeTypeRequiresImageRegistry reports whether a broker running runtimeType
+// needs image_registry configured at startup.
+//
+// Runtimes that pull short-form container images rewritten via
+// AgentManager.Start -> config.RewriteImageRegistry (docker, podman, container,
+// kubernetes, cloudrun, cloudrun-instances) require image_registry so pulls do
+// not fail with opaque 404s at dispatch time.
+//
+// Runtimes where registry rewriting does not apply skip the startup gate:
+//   - substrate: SubstrateRuntime.Run requires digest-pinned images (@sha256:...)
+//     where RewriteImageRegistry is a no-op for fully qualified references and
+//     tag rewriting cannot satisfy digest pinning.
+//   - cloudrun-sandbox: CloudRunSandboxRuntime runs the sandbox launcher's own
+//     omni-image (rootfs /) and never pulls cfg.Image.
+//
+// Unknown or empty runtime types fail closed (return true).
+func runtimeTypeRequiresImageRegistry(runtimeType string) bool {
+	switch strings.ToLower(strings.TrimSpace(runtimeType)) {
+	case "substrate", "cloudrun-sandbox":
+		return false
+	default:
+		return true
+	}
+}
+
+// brokerRuntimeRequiresImageRegistry reports whether the broker's configured
+// runtime(s) in vs require image_registry at startup, along with the resolved
+// runtime type(s) for logging.
+//
+// For a flat Runtime Broker host (server.broker.instances non-empty), the gate
+// applies if any configured instance uses a runtime that requires
+// image_registry. Otherwise it inspects the active profile's resolved runtime
+// (applying Cloud Run environment overrides when applicable).
+func brokerRuntimeRequiresImageRegistry(vs *config.VersionedSettings) (bool, string) {
+	if vs != nil && vs.Server != nil && vs.Server.Broker != nil && len(vs.Server.Broker.Instances) > 0 {
+		var skipped []string
+		for _, inst := range vs.Server.Broker.Instances {
+			rtType := ""
+			if inst.RuntimeTarget != nil {
+				rtType = inst.RuntimeTarget.Type
+			}
+			if runtimeTypeRequiresImageRegistry(rtType) {
+				return true, strings.ToLower(strings.TrimSpace(rtType))
+			}
+			skipped = append(skipped, strings.ToLower(strings.TrimSpace(rtType)))
+		}
+		return false, strings.Join(skipped, ",")
+	}
+
+	rtType := "auto"
+	if vs != nil {
+		if _, resolved, err := vs.ResolveRuntime(""); err == nil && resolved != "" {
+			rtType = resolved
+		}
+	}
+	if overridden, ok := scionruntime.CloudRunEnvOverride(rtType); ok {
+		if overridden == "cloudrun-instances" && scionruntime.SandboxLauncherAvailable() {
+			rtType = "cloudrun-sandbox"
+		} else {
+			rtType = overridden
+		}
+	}
+	norm := strings.ToLower(strings.TrimSpace(rtType))
+	return runtimeTypeRequiresImageRegistry(norm), norm
+}
+
 // requireImageRegistryForBrokerAt is requireImageRegistryForBroker with the
 // settings resolved for projectPath (see config.LoadEffectiveSettings)
 // instead of the project found from the working directory.
 func requireImageRegistryForBrokerAt(projectPath string) error {
-	if imageRegistryConfiguredEnvOrFile(projectPath) {
+	if config.ImageRegistryFromEnv() != "" {
+		return nil
+	}
+	vs, _, err := config.LoadEffectiveSettings(projectPath)
+	if err != nil {
+		slog.Debug("Failed to load settings while checking image registry", "error", err)
+		return brokerRegistryMissingError()
+	}
+	if vs != nil && vs.SettingsImageRegistry("") != "" {
+		return nil
+	}
+	if required, rt := brokerRuntimeRequiresImageRegistry(vs); !required {
+		slog.Info("Skipping image_registry startup check; runtime does not require registry rewriting", "runtime", rt)
 		return nil
 	}
 	return brokerRegistryMissingError()
-}
-
-// workstationRegistryDegradeWarning is the warning a workstation server logs
-// when it starts without its co-located broker for lack of a registry.
-func workstationRegistryDegradeWarning() string {
-	msg := "image_registry is not configured; starting without the runtime broker. Set the registry in the setup wizard or with 'scion config set --global image_registry <registry>', then run 'scion server restart'."
-	if maintenanceOnlyRegistrySet() {
-		msg += " " + maintenanceRegistryOnlyNote + "."
-	}
-	return msg
-}
-
-// disableWorkstationBrokerForRegistry starts a workstation server without
-// its co-located broker for lack of an image registry, and says so.
-func disableWorkstationBrokerForRegistry(cfg *config.GlobalConfig) {
-	slog.Warn(workstationRegistryDegradeWarning())
-	fmt.Fprintln(os.Stderr, "Warning: "+brokerSkippedNotice)
-	cfg.RuntimeBroker.Enabled = false
-}
-
-// managedImageRegistryConfigured reports whether the hub database holds a
-// saved image_registry the co-located broker resolves with: a managed
-// endpoints value, or a managed value of the broker's default profile
-// (config.EffectiveDefaultProfile over activeProfile and the stored
-// profile names). It runs before the settings sync that backfills row
-// origins, so managed-ness uses opsettings.EffectiveOrigin. A read error
-// counts as not configured.
-func managedImageRegistryConfigured(ctx context.Context, s store.HubSettingStore, activeProfile string) bool {
-	if s == nil {
-		return false
-	}
-	managed := func(section string) (json.RawMessage, bool) {
-		row, err := s.GetHubSetting(ctx, section)
-		if err != nil || row == nil {
-			return nil, false
-		}
-		updatedBy := row.UpdatedBy
-		if opsettings.EffectiveOrigin(section, row.Origin, &updatedBy) != opsettings.OriginManaged {
-			return nil, false
-		}
-		return row.Value, true
-	}
-	if doc, ok := managed("endpoints"); ok {
-		var ep struct {
-			ImageRegistry string `json:"image_registry"`
-		}
-		if json.Unmarshal(doc, &ep) == nil && strings.TrimSpace(ep.ImageRegistry) != "" {
-			return true
-		}
-	}
-	if doc, ok := managed("profiles"); ok {
-		var profiles map[string]struct {
-			ImageRegistry string `json:"image_registry"`
-		}
-		if json.Unmarshal(doc, &profiles) == nil && len(profiles) > 0 {
-			names := make([]string, 0, len(profiles))
-			for name := range profiles {
-				names = append(names, name)
-			}
-			sort.Strings(names)
-			p := config.EffectiveDefaultProfile(activeProfile, names)
-			if strings.TrimSpace(profiles[p].ImageRegistry) != "" {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// bootstrapImageRegistryConfigured reports whether the hub's file tier
-// (its bootstrap merge for configPath: defaults < SCION_SEED_* <
-// settings.yaml < SCION_SERVER_*) gives the co-located broker a registry:
-// the top-level value, or the value of activeProfile. The co-located
-// broker resolves with this tier through the settings overlay, so a
-// registry set only through SCION_SERVER_IMAGEREGISTRY or
-// SCION_SEED_IMAGEREGISTRY counts.
-func bootstrapImageRegistryConfigured(configPath, activeProfile string) bool {
-	tier := config.ImageRegistryFileTierFromKoanf(config.LoadBootstrapKoanfWithConfigPath(configPath))
-	return tier.Top != "" || (activeProfile != "" && tier.Profiles[activeProfile] != "")
-}
-
-// colocatedActiveProfile returns active_profile as the co-located broker
-// loads it for an agent with no project (the global settings file plus
-// SCION_ACTIVE_PROFILE; "" when the settings cannot be loaded). Like the
-// server's other startup loads it never merges a project found from the
-// working directory (ptone/scion#5362).
-func colocatedActiveProfile() string {
-	vs, _, err := loadServerEffectiveSettings()
-	if err != nil || vs == nil {
-		return ""
-	}
-	return vs.ActiveProfile
 }
 
 // flatInstanceImageRegistries returns the agent_defaults.image_registry of

@@ -30,6 +30,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,10 +38,12 @@ import (
 	"time"
 
 	state "github.com/GoogleCloudPlatform/scion/pkg/agent/state"
+	"github.com/GoogleCloudPlatform/scion/pkg/apiclient"
 	"github.com/GoogleCloudPlatform/scion/pkg/conduit/clock"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/backoff"
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/dirfd"
+	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/liveness"
 	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/log"
 	"github.com/GoogleCloudPlatform/scion/pkg/transportauth"
 	"github.com/GoogleCloudPlatform/scion/pkg/util"
@@ -77,6 +80,26 @@ const (
 	EnvLaunchID = "SCION_LAUNCH_ID"
 	// EnvAgentMode is the environment variable for the agent mode.
 	EnvAgentMode = "SCION_AGENT_MODE"
+	// EnvTokenHome overrides the home directory used to locate the token file
+	// (<dir>/.scion/scion-token) and sibling credential files. When unset,
+	// sciontool resolves the scion user's home directory (falling back to HOME,
+	// then /home/scion). Intended for sandboxing local tests so they do not
+	// read or overwrite a live agent's credentials.
+	EnvTokenHome = "SCION_TOKEN_HOME"
+	// EnvTokenPrecedence overrides token resolution order in NewClient.
+	// By default (unset, empty, "file", or any unrecognized value), the
+	// canonical token file takes precedence over SCION_AUTH_TOKEN. Set to
+	// "env" to prefer SCION_AUTH_TOKEN (falling back to the token file when
+	// SCION_AUTH_TOKEN is empty), or "env-only" to read only SCION_AUTH_TOKEN
+	// and never consult the token file.
+	EnvTokenPrecedence = "SCION_AUTH_TOKEN_PRECEDENCE"
+
+	// TokenPrecedenceFile is the default precedence: token file, then SCION_AUTH_TOKEN.
+	TokenPrecedenceFile = "file"
+	// TokenPrecedenceEnv prefers SCION_AUTH_TOKEN, falling back to the token file.
+	TokenPrecedenceEnv = "env"
+	// TokenPrecedenceEnvOnly reads only SCION_AUTH_TOKEN and ignores the token file.
+	TokenPrecedenceEnvOnly = "env-only"
 
 	// AgentModeHosted indicates the agent is running in hosted mode.
 	AgentModeHosted = "hosted"
@@ -153,6 +176,13 @@ type StatusUpdate struct {
 	TaskSummary string            `json:"taskSummary,omitempty"`
 	Heartbeat   bool              `json:"heartbeat,omitempty"`
 	Metadata    map[string]string `json:"metadata,omitempty"`
+	// LiveWork is the live work the heartbeat reports (ptone/scion#7855);
+	// nil when there is none, and the field is then omitted.
+	LiveWork *liveness.LiveWork `json:"liveWork,omitempty"`
+	// BackgroundWork is Tier 3 low-CPU background work (ptone/scion#9751).
+	// Carried in its own field (with LiveWork omitted) so older Hubs that do
+	// not enforce runtime-tiered caps ignore it as an unknown JSON field.
+	BackgroundWork *liveness.LiveWork `json:"backgroundWork,omitempty"`
 
 	// Limits tracking
 	CurrentTurns      *int   `json:"currentTurns,omitempty"`
@@ -257,11 +287,7 @@ func NewClient() *Client {
 		return nil
 	}
 
-	// Prefer the canonical token file; fall back to env var for bootstrap.
-	token := ReadTokenFile()
-	if token == "" {
-		token = os.Getenv(EnvHubToken)
-	}
+	token := resolveAuthToken()
 
 	if hubURL == "" || token == "" || agentID == "" {
 		return nil
@@ -275,13 +301,35 @@ func NewClient() *Client {
 		maxRetries:     DefaultMaxRetries,
 		retryBaseDelay: DefaultRetryBaseDelay,
 		retryMaxDelay:  DefaultRetryMaxDelay,
-		client: &http.Client{
+		client: apiclient.HubScopedHTTPClient(&http.Client{
 			Timeout: DefaultTimeout,
-		},
+		}, hubURL),
 	}
 	c.recordCredential(token)
 	c.configureOIDCTransport()
 	return c
+}
+
+// resolveAuthToken resolves the agent Hub auth token according to
+// EnvTokenPrecedence. Default (unset, empty, "file", or any unrecognized
+// value) preserves production precedence: canonical token file first, falling
+// back to SCION_AUTH_TOKEN for bootstrap.
+func resolveAuthToken() string {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(EnvTokenPrecedence))) {
+	case TokenPrecedenceEnv:
+		if token := os.Getenv(EnvHubToken); token != "" {
+			return token
+		}
+		return ReadTokenFile()
+	case TokenPrecedenceEnvOnly:
+		return os.Getenv(EnvHubToken)
+	default:
+		// Prefer the canonical token file; fall back to env var for bootstrap.
+		if token := ReadTokenFile(); token != "" {
+			return token
+		}
+		return os.Getenv(EnvHubToken)
+	}
 }
 
 // NewClientWithConfig creates a new Hub client with explicit configuration.
@@ -293,12 +341,19 @@ func NewClientWithConfig(hubURL, token, agentID string) *Client {
 		maxRetries:     DefaultMaxRetries,
 		retryBaseDelay: DefaultRetryBaseDelay,
 		retryMaxDelay:  DefaultRetryMaxDelay,
-		client: &http.Client{
+		client: apiclient.HubScopedHTTPClient(&http.Client{
 			Timeout: DefaultTimeout,
-		},
+		}, hubURL),
 	}
 	c.recordCredential(c.token)
 	return c
+}
+
+// do sends req with c.client scoped to c.hubURL so cross-origin redirect hops
+// never carry agent or transport credentials, even when a test or internal
+// caller constructs Client directly without NewClient.
+func (c *Client) do(req *http.Request) (*http.Response, error) {
+	return apiclient.HubScopedHTTPClient(c.client, c.hubURL).Do(req)
 }
 
 // IsConfigured returns true if the client is properly configured.
@@ -433,7 +488,7 @@ func (c *Client) postJSONWithRetryResult(ctx context.Context, endpoint string, b
 		req.Header.Set("Content-Type", "application/json")
 		c.setAgentAuth(req.Header, currentToken)
 
-		resp, err := c.client.Do(req)
+		resp, err := c.do(req)
 		if err != nil {
 			res.status, res.refusedBy = 0, RefusedByNone
 			// Check if context was cancelled - don't retry
@@ -490,9 +545,20 @@ func (c *Client) calculateBackoff(attempt int) time.Duration {
 // Its outcome is recorded in the client's credential state, including a
 // heartbeat that was not sent because status writes are paused.
 func (c *Client) Heartbeat(ctx context.Context) error {
-	res, err := c.updateStatus(ctx, StatusUpdate{
-		Heartbeat: true,
-	})
+	return c.heartbeat(ctx, nil)
+}
+
+// heartbeat sends a heartbeat carrying liveWork (nil for none). Tier 3
+// KindBackground is placed in BackgroundWork with LiveWork left nil so older
+// Hubs that cannot enforce runtime-tiered caps drop it (ptone/scion#9751).
+func (c *Client) heartbeat(ctx context.Context, liveWork *liveness.LiveWork) error {
+	su := StatusUpdate{Heartbeat: true}
+	if liveWork != nil && liveWork.Kind == liveness.KindBackground {
+		su.BackgroundWork = liveWork
+	} else {
+		su.LiveWork = liveWork
+	}
+	res, err := c.updateStatus(ctx, su)
 	if c != nil && c.IsConfigured() {
 		c.recordHeartbeat(res, err)
 	}
@@ -598,7 +664,7 @@ func (c *Client) RegisterPort(ctx context.Context, req RegisterPortRequest) (*Ex
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	c.setAgentAuth(httpReq.Header, c.AuthToken())
-	resp, err := c.client.Do(httpReq)
+	resp, err := c.do(httpReq)
 	if err != nil {
 		return nil, err
 	}
@@ -625,14 +691,18 @@ func (c *Client) ListPorts(ctx context.Context) ([]ExposedPort, error) {
 		return nil, err
 	}
 	c.setAgentAuth(httpReq.Header, c.AuthToken())
-	resp, err := c.client.Do(httpReq)
+	resp, err := c.do(httpReq)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	respBody, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		return nil, &StatusError{StatusCode: resp.StatusCode, Body: string(respBody)}
+		return nil, &StatusError{
+			StatusCode: resp.StatusCode,
+			Body:       string(respBody),
+			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
+		}
 	}
 	var out ListPortsResponse
 	if err := json.Unmarshal(respBody, &out); err != nil {
@@ -654,7 +724,7 @@ func (c *Client) DeletePort(ctx context.Context, port int) error {
 		return err
 	}
 	c.setAgentAuth(httpReq.Header, c.AuthToken())
-	resp, err := c.client.Do(httpReq)
+	resp, err := c.do(httpReq)
 	if err != nil {
 		return err
 	}
@@ -673,6 +743,7 @@ func (c *Client) DeletePort(ctx context.Context, port int) error {
 type StatusError struct {
 	StatusCode int
 	Body       string
+	RetryAfter time.Duration
 }
 
 func (e *StatusError) Error() string {
@@ -682,6 +753,10 @@ func (e *StatusError) Error() string {
 // HTTPStatusCode returns the hub's HTTP status. Packages that cannot import
 // this one (the metadata server) classify hub errors through it.
 func (e *StatusError) HTTPStatusCode() int { return e.StatusCode }
+
+// RetryAfterDuration returns the parsed Retry-After duration from the hub's
+// response header, or 0 if absent or unparseable.
+func (e *StatusError) RetryAfterDuration() time.Duration { return e.RetryAfter }
 
 // IsForbidden reports whether err carries an HTTP 403 from the hub, meaning
 // the hub refused the request for this agent.
@@ -697,6 +772,36 @@ func IsUnauthorized(err error) bool {
 	return errors.As(err, &se) && se.StatusCode == http.StatusUnauthorized
 }
 
+// IsTooManyRequests reports whether err carries an HTTP 429 from the hub,
+// meaning the agent exceeded the hub's rate limit.
+func IsTooManyRequests(err error) bool {
+	var se *StatusError
+	return errors.As(err, &se) && se.StatusCode == http.StatusTooManyRequests
+}
+
+// parseRetryAfter parses an HTTP Retry-After header (delta-seconds or
+// HTTP-date) into a positive duration, returning 0 if absent, invalid, or
+// non-positive.
+func parseRetryAfter(val string) time.Duration {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(val); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(val); err == nil {
+		d := time.Until(t)
+		if d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
 func (c *Client) absoluteURL(path string) string {
 	if path == "" || strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") {
 		return path
@@ -705,15 +810,15 @@ func (c *Client) absoluteURL(path string) string {
 }
 
 // SetSecret stores a secret via the Hub API.
-// The value should already be base64-encoded. Scope selects project (default)
-// or user; an empty scope is treated as "project".
+// The value should already be base64-encoded. Scope selects project (default),
+// user, or agent; an empty scope is treated as "project".
 func (c *Client) SetSecret(ctx context.Context, key, value, secretType, target, scope string, force bool, allowProgeny *bool) (*SetSecretResponse, error) {
 	if !c.IsConfigured() {
 		return nil, fmt.Errorf("hub client not configured (is SCION_HUB_ENDPOINT set?)")
 	}
 
 	endpoint := fmt.Sprintf("%s/api/v1/agents/%s/secrets/%s",
-		strings.TrimSuffix(c.hubURL, "/"), c.agentID, key)
+		strings.TrimSuffix(c.hubURL, "/"), c.agentID, url.PathEscape(key))
 
 	reqBody := SetSecretRequest{
 		Value:        value,
@@ -741,7 +846,7 @@ func (c *Client) SetSecret(ctx context.Context, key, value, secretType, target, 
 	req.Header.Set("Content-Type", "application/json")
 	c.setAgentAuth(req.Header, currentToken)
 
-	resp, err := c.client.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
@@ -773,8 +878,59 @@ func (c *Client) SetSecret(ctx context.Context, key, value, secretType, target, 
 				"approve or reject them before saving more (%s)", key, ErrCodeSecretPendingCap)
 		}
 		return nil, fmt.Errorf("hub returned error %d: %s", resp.StatusCode, string(respBody))
+	case http.StatusBadRequest:
+		if scope == "agent" && isAgentScopeUnavailableResponse(scope, respBody) {
+			return nil, fmt.Errorf("%w: %s", ErrAgentScopeUnavailable, string(respBody))
+		}
+		return nil, fmt.Errorf("hub returned error %d: %s", resp.StatusCode, string(respBody))
 	default:
 		return nil, fmt.Errorf("hub returned error %d: %s", resp.StatusCode, string(respBody))
+	}
+}
+
+// DeleteSecret deletes an agent-scoped secret via the Hub API.
+func (c *Client) DeleteSecret(ctx context.Context, key, scope string) error {
+	if !c.IsConfigured() {
+		return fmt.Errorf("hub client not configured (is SCION_HUB_ENDPOINT set?)")
+	}
+
+	endpoint := fmt.Sprintf("%s/api/v1/agents/%s/secrets/%s",
+		strings.TrimSuffix(c.hubURL, "/"), c.agentID, url.PathEscape(key))
+	if scope != "" {
+		endpoint += "?scope=" + url.QueryEscape(scope)
+	}
+
+	c.tokenMu.RLock()
+	currentToken := c.token
+	c.tokenMu.RUnlock()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil)
+	if err != nil {
+		return fmt.Errorf("failed to create request: %w", err)
+	}
+
+	c.setAgentAuth(req.Header, currentToken)
+
+	resp, err := c.do(req)
+	if err != nil {
+		return fmt.Errorf("failed to send request: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	respBody, _ := io.ReadAll(resp.Body)
+
+	switch resp.StatusCode {
+	case http.StatusNoContent, http.StatusOK:
+		return nil
+	case http.StatusNotFound:
+		return fmt.Errorf("secret %q not found", key)
+	case http.StatusBadRequest:
+		if scope == "agent" && isAgentScopeUnavailableResponse(scope, respBody) {
+			return fmt.Errorf("%w: %s", ErrAgentScopeUnavailable, string(respBody))
+		}
+		return fmt.Errorf("hub returned error %d: %s", resp.StatusCode, string(respBody))
+	default:
+		return fmt.Errorf("hub returned error %d: %s", resp.StatusCode, string(respBody))
 	}
 }
 
@@ -784,17 +940,28 @@ type GetSecretResponse struct {
 	Value  string `json:"value"` // base64-encoded
 	Type   string `json:"type"`
 	Target string `json:"target"`
+	Scope  string `json:"scope,omitempty"`
 }
 
-// GetSecret retrieves a project-scoped secret via the Hub API.
-// Returns the secret key, value (base64-encoded), type and target.
+// GetSecret retrieves a secret via the Hub API using the default scope
+// resolution (agent scope first when enabled, then project scope).
+// Returns the secret key, value (base64-encoded), type, target and scope.
 func (c *Client) GetSecret(ctx context.Context, key string) (*GetSecretResponse, error) {
+	return c.GetSecretWithScope(ctx, key, "")
+}
+
+// GetSecretWithScope retrieves a secret via the Hub API, optionally pinning
+// the lookup to a specific scope ("agent", "project", or "user").
+func (c *Client) GetSecretWithScope(ctx context.Context, key, scope string) (*GetSecretResponse, error) {
 	if !c.IsConfigured() {
 		return nil, fmt.Errorf("hub client not configured (is SCION_HUB_ENDPOINT set?)")
 	}
 
 	endpoint := fmt.Sprintf("%s/api/v1/agents/%s/secrets/%s",
-		strings.TrimSuffix(c.hubURL, "/"), c.agentID, key)
+		strings.TrimSuffix(c.hubURL, "/"), c.agentID, url.PathEscape(key))
+	if scope != "" {
+		endpoint += "?scope=" + url.QueryEscape(scope)
+	}
 
 	c.tokenMu.RLock()
 	currentToken := c.token
@@ -807,7 +974,7 @@ func (c *Client) GetSecret(ctx context.Context, key string) (*GetSecretResponse,
 
 	c.setAgentAuth(req.Header, currentToken)
 
-	resp, err := c.client.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
@@ -831,6 +998,7 @@ type ListSecretsSecretMeta struct {
 	Key    string `json:"key"`
 	Type   string `json:"type"`
 	Target string `json:"target"`
+	Scope  string `json:"scope,omitempty"`
 }
 
 // ListSecretsResponse is the response from the agent secret LIST endpoint.
@@ -838,14 +1006,28 @@ type ListSecretsResponse struct {
 	Secrets []ListSecretsSecretMeta `json:"secrets"`
 }
 
-// ListSecrets lists metadata for all project-scoped secrets via the Hub API.
+// ListSecrets lists metadata for all secrets accessible to the agent via the Hub API.
 func (c *Client) ListSecrets(ctx context.Context) (*ListSecretsResponse, error) {
+	return c.ListSecretsWithScope(ctx, "")
+}
+
+// ErrAgentScopeUnavailable is returned by ListSecretsWithScope when the Hub
+// rejects the requested scope with HTTP 400 (for example, when hub.agent_secrets
+// is not enabled on the Hub).
+var ErrAgentScopeUnavailable = errors.New("agent secret scope is not enabled on this hub")
+
+// ListSecretsWithScope lists metadata for secrets accessible to the agent,
+// optionally filtered by scope ("agent", "project", "user", or "all").
+func (c *Client) ListSecretsWithScope(ctx context.Context, scope string) (*ListSecretsResponse, error) {
 	if !c.IsConfigured() {
 		return nil, fmt.Errorf("hub client not configured (is SCION_HUB_ENDPOINT set?)")
 	}
 
 	endpoint := fmt.Sprintf("%s/api/v1/agents/%s/secrets",
 		strings.TrimSuffix(c.hubURL, "/"), c.agentID)
+	if scope != "" {
+		endpoint += "?scope=" + url.QueryEscape(scope)
+	}
 
 	c.tokenMu.RLock()
 	currentToken := c.token
@@ -858,7 +1040,7 @@ func (c *Client) ListSecrets(ctx context.Context) (*ListSecretsResponse, error) 
 
 	c.setAgentAuth(req.Header, currentToken)
 
-	resp, err := c.client.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
@@ -866,6 +1048,9 @@ func (c *Client) ListSecrets(ctx context.Context) (*ListSecretsResponse, error) 
 
 	respBody, _ := io.ReadAll(resp.Body)
 
+	if resp.StatusCode == http.StatusBadRequest && (scope == "agent" || scope == "all") && isAgentScopeUnavailableResponse(scope, respBody) {
+		return nil, fmt.Errorf("%w: %s", ErrAgentScopeUnavailable, string(respBody))
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("hub returned error %d: %s", resp.StatusCode, string(respBody))
 	}
@@ -875,6 +1060,29 @@ func (c *Client) ListSecrets(ctx context.Context) (*ListSecretsResponse, error) 
 		return nil, fmt.Errorf("failed to parse response: %w", err)
 	}
 	return &result, nil
+}
+
+// isAgentScopeUnavailableResponse reports whether a 400 response body from
+// /api/v1/agents/{id}/secrets is specifically the Hub's invalid-scope error
+// returned when hub.agent_secrets is disabled.
+func isAgentScopeUnavailableResponse(scope string, body []byte) bool {
+	var env struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		return false
+	}
+	switch scope {
+	case "all":
+		return env.Error.Code == "validation_error" && env.Error.Message == `scope must be "project" or "user"`
+	case "agent":
+		return env.Error.Code == "invalid_request" && env.Error.Message == "invalid scope: agent"
+	default:
+		return false
+	}
 }
 
 // RefreshTokenEntry represents a single token in the generalized refresh response.
@@ -932,7 +1140,7 @@ func (c *Client) RefreshToken(ctx context.Context) (string, time.Time, error) {
 
 	c.setAgentAuth(req.Header, currentToken)
 
-	resp, err := c.client.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("token refresh request failed: %w", err)
 	}
@@ -1102,7 +1310,7 @@ func (c *Client) ExchangeDelegation(ctx context.Context, grantID, audience strin
 	req.Header.Set("Content-Type", "application/json")
 	c.setAgentAuth(req.Header, c.AuthToken())
 
-	resp, err := c.client.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return nil, fmt.Errorf("delegation exchange request failed: %w", err)
 	}
@@ -1175,6 +1383,16 @@ func (c *Client) applyRefreshTokens(tokens []RefreshTokenEntry, uid, gid int) {
 			// app/scion_access is already handled via the legacy token field above
 		}
 	}
+}
+
+// HasHubProvidedTransport reports whether the client's transport source is
+// a hub-provided token (injected or file-backed), as opposed to none or a
+// self-refreshing metadata source.
+func (c *Client) HasHubProvidedTransport() bool {
+	if c == nil {
+		return false
+	}
+	return c.hasHubProvidedTransport()
 }
 
 // hasHubProvidedTransport reports whether the client's transport source is
@@ -1658,6 +1876,95 @@ type GitHubTokenRefreshResponse struct {
 	ExpiresAt string `json:"expires_at"`
 }
 
+// GitHubExtraReadTokenResponse is the response from the GitHub token refresh
+// endpoint when requesting an extra-read scoped token.
+type GitHubExtraReadTokenResponse struct {
+	Token     string   `json:"token"`
+	ExpiresAt string   `json:"expires_at"`
+	Purpose   string   `json:"purpose"`
+	Repos     []string `json:"repos"`
+}
+
+// ErrExtraReadFallback indicates that the Hub did not return an extra_read
+// token (for example 404 not_extra_repo, or an older Hub that omitted purpose),
+// so the credential helper should fall back to the primary token path.
+var ErrExtraReadFallback = errors.New("extra-read token unavailable; fall back to primary")
+
+// RefreshGitHubExtraReadToken calls the Hub refresh-token endpoint with
+// {"scope": {"purpose": "extra_read", "repo": repo}}. It accepts the response
+// only when the HTTP status is 200 and response.Purpose == "extra_read" with a
+// non-empty token. On any other outcome (404, missing/unexpected purpose from
+// an older Hub, or transport/server error) it discards the response and returns
+// an error without writing anything to disk, env, or logs.
+func (c *Client) RefreshGitHubExtraReadToken(ctx context.Context, repo string) (string, error) {
+	if !c.IsConfigured() {
+		return "", fmt.Errorf("hub client not configured")
+	}
+	repo = strings.TrimSpace(repo)
+	if repo == "" {
+		return "", fmt.Errorf("%w: empty repository", ErrExtraReadFallback)
+	}
+
+	endpoint := fmt.Sprintf("%s/api/v1/agents/%s/refresh-token",
+		strings.TrimSuffix(c.hubURL, "/"), c.agentID)
+
+	payload, err := json.Marshal(struct {
+		Scope struct {
+			Purpose string `json:"purpose"`
+			Repo    string `json:"repo"`
+		} `json:"scope"`
+	}{
+		Scope: struct {
+			Purpose string `json:"purpose"`
+			Repo    string `json:"repo"`
+		}{
+			Purpose: "extra_read",
+			Repo:    repo,
+		},
+	})
+	if err != nil {
+		return "", fmt.Errorf("failed to encode extra-read refresh request: %w", err)
+	}
+
+	// Read current Hub auth token under lock
+	c.tokenMu.RLock()
+	currentToken := c.token
+	c.tokenMu.RUnlock()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return "", fmt.Errorf("failed to create request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	c.setAgentAuth(req.Header, currentToken)
+
+	resp, err := c.do(req)
+	if err != nil {
+		return "", fmt.Errorf("GitHub extra-read token request failed: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	// Bounded read; never include response body in errors or logs so no token can leak.
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("%w: hub returned status %d", ErrExtraReadFallback, resp.StatusCode)
+	}
+
+	var result GitHubExtraReadTokenResponse
+	if err := json.Unmarshal(respBody, &result); err != nil {
+		return "", fmt.Errorf("%w: failed to parse response", ErrExtraReadFallback)
+	}
+
+	// An older Hub ignores the request body and returns the primary token
+	// without a "purpose" field. Require purpose == "extra_read" explicitly.
+	if result.Purpose != "extra_read" || result.Token == "" {
+		return "", fmt.Errorf("%w: unexpected purpose %q", ErrExtraReadFallback, result.Purpose)
+	}
+
+	return result.Token, nil
+}
+
 // RefreshGitHubToken calls the Hub to mint a fresh GitHub App installation token.
 // Returns the new token, its expiry time, and any error.
 func (c *Client) RefreshGitHubToken(ctx context.Context) (string, time.Time, error) {
@@ -1680,7 +1987,7 @@ func (c *Client) RefreshGitHubToken(ctx context.Context) (string, time.Time, err
 
 	c.setAgentAuth(req.Header, currentToken)
 
-	resp, err := c.client.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("GitHub token refresh request failed: %w", err)
 	}
@@ -1708,6 +2015,68 @@ func (c *Client) RefreshGitHubToken(ctx context.Context) (string, time.Time, err
 	}
 
 	return result.Token, expiresAt, nil
+}
+
+// JiraTokenResponse represents the response from POST /api/v1/agents/{id}/jira-token.
+type JiraTokenResponse struct {
+	Token     string `json:"token"`
+	ExpiresAt string `json:"expires_at"`
+	CloudID   string `json:"cloud_id"`
+	APIBase   string `json:"api_base"`
+}
+
+// RefreshJiraToken calls the Hub to mint a fresh Jira Cloud OAuth bearer token
+// for the calling agent's project. Returns the response payload, parsed expiry
+// time, and any error.
+func (c *Client) RefreshJiraToken(ctx context.Context) (*JiraTokenResponse, time.Time, error) {
+	if !c.IsConfigured() {
+		return nil, time.Time{}, fmt.Errorf("hub client not configured")
+	}
+
+	endpoint := fmt.Sprintf("%s/api/v1/agents/%s/jira-token",
+		strings.TrimSuffix(c.hubURL, "/"), c.agentID)
+
+	c.tokenMu.RLock()
+	currentToken := c.token
+	c.tokenMu.RUnlock()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("failed to create request: %w", err)
+	}
+
+	c.setAgentAuth(req.Header, currentToken)
+
+	resp, err := c.do(req)
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("jira token refresh request failed: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, time.Time{}, fmt.Errorf("jira token refresh failed with status %d: %s",
+			resp.StatusCode, strings.TrimSpace(string(respBody)))
+	}
+
+	var result JiraTokenResponse
+	if err := json.Unmarshal(respBody, &result); err != nil {
+		return nil, time.Time{}, fmt.Errorf("failed to parse Jira token refresh response: %w", err)
+	}
+	if strings.TrimSpace(result.Token) == "" {
+		return nil, time.Time{}, fmt.Errorf("jira token refresh returned empty token")
+	}
+
+	expiresAt, err := time.Parse(time.RFC3339, result.ExpiresAt)
+	if err != nil {
+		expiresAt, err = time.Parse("2006-01-02T15:04:05Z", result.ExpiresAt)
+		if err != nil {
+			return nil, time.Time{}, fmt.Errorf("failed to parse Jira token expiry: %w", err)
+		}
+	}
+
+	return &result, expiresAt, nil
 }
 
 // GitHubTokenRefreshConfig configures the GitHub token refresh loop.
@@ -2009,6 +2378,10 @@ type HeartbeatConfig struct {
 	OnError func(error)
 	// OnSuccess is called when a heartbeat succeeds. Optional.
 	OnSuccess func()
+	// LiveWork is called before each heartbeat for the container's live
+	// work (ptone/scion#7855); a non-nil result is sent as the heartbeat's
+	// liveWork. Optional.
+	LiveWork func() *liveness.LiveWork
 }
 
 // DefaultHeartbeatInterval is the default interval between heartbeats.
@@ -2026,13 +2399,21 @@ var (
 	resolveTokenHomeOnce sync.Once
 )
 
-// resolveTokenHome returns the home directory to use for the token file.
-// Inside agent containers, sciontool init runs as root (HOME=/root) while
-// child processes run as the scion user (HOME=/home/scion). Both must
-// resolve to the same token file path — the scion user's home.
+// tokenHomeEnvOverride returns the cleaned SCION_TOKEN_HOME override if set,
+// or "" when unset or whitespace-only.
+func tokenHomeEnvOverride() string {
+	v := strings.TrimSpace(os.Getenv(EnvTokenHome))
+	if v == "" {
+		return ""
+	}
+	return filepath.Clean(v)
+}
+
+// defaultTokenHome returns the default home directory for the token file:
+// the scion user's home, falling back to HOME, then /home/scion.
 // The result is cached because user.Lookup is expensive and the home
 // directory does not change at runtime.
-func resolveTokenHome() string {
+func defaultTokenHome() string {
 	resolveTokenHomeOnce.Do(func() {
 		if u, err := user.Lookup("scion"); err == nil && u.HomeDir != "" {
 			resolvedTokenHome = u.HomeDir
@@ -2044,6 +2425,36 @@ func resolveTokenHome() string {
 		}
 	})
 	return resolvedTokenHome
+}
+
+// resolveTokenHome returns the home directory to use for the token file.
+// Inside agent containers, sciontool init runs as root (HOME=/root) while
+// child processes run as the scion user (HOME=/home/scion). Both must
+// resolve to the same token file path — the scion user's home — unless
+// SCION_TOKEN_HOME is explicitly set to sandbox a local run.
+func resolveTokenHome() string {
+	if dir := tokenHomeEnvOverride(); dir != "" {
+		return dir
+	}
+	return defaultTokenHome()
+}
+
+// isTokenHomeIsolated reports whether token storage has been explicitly
+// redirected away from the default token home (either via SetTokenHome or via
+// SCION_TOKEN_HOME resolving to a different directory than defaultTokenHome).
+func isTokenHomeIsolated() bool {
+	if tokenHomeOverridden {
+		return true
+	}
+	if dir := tokenHomeEnvOverride(); dir != "" {
+		resolved, err1 := filepath.Abs(tokenHomeResolver())
+		def, err2 := filepath.Abs(defaultTokenHome())
+		if err1 != nil || err2 != nil {
+			return false
+		}
+		return filepath.Clean(resolved) != filepath.Clean(def)
+	}
+	return false
 }
 
 // hubTestSandboxed reports whether the calling test has explicitly declared
@@ -2070,56 +2481,101 @@ func SetHubTestSandboxed() func() {
 var tokenHomeOverridden bool
 
 // SetTokenHome overrides the token home directory for testing.
-// Returns a cleanup function that restores the original resolver.
+// Returns a cleanup function that restores the original resolver and token
+// store configuration.
 func SetTokenHome(dir string) func() {
 	orig := tokenHomeResolver
 	origOverridden := tokenHomeOverridden
+	tokenStoreMu.Lock()
+	origMode := tokenStoreMode
+	origRuntimePath := runtimeTokenPath
+	origRuntimeBase := runtimeTokenBase
+	origMem := memoryToken
+	origMemTransport := memoryTransportToken
+	origRuntimeOverridden := runtimeStoreOverridden
+	tokenStoreMu.Unlock()
+
 	tokenHomeResolver = func() string { return dir }
 	tokenHomeOverridden = true
 	return func() {
 		tokenHomeResolver = orig
 		tokenHomeOverridden = origOverridden
+		tokenStoreMu.Lock()
+		tokenStoreMode = origMode
+		runtimeTokenPath = origRuntimePath
+		runtimeTokenBase = origRuntimeBase
+		memoryToken = origMem
+		memoryTransportToken = origMemTransport
+		runtimeStoreOverridden = origRuntimeOverridden
+		tokenStoreMu.Unlock()
 	}
 }
 
 // TokenHomeIsolated reports whether the token home is safe to write under
-// `go test`: outside tests always, and in a test only after SetTokenHome.
+// `go test`: outside tests always, and in a test only after SetTokenHome or
+// when SCION_TOKEN_HOME points away from the default token home.
 // Code that creates files next to the token file (for example the
 // delegation socket) checks it, so a test never touches a live agent's
 // ~/.scion.
 func TokenHomeIsolated() bool {
-	return !testing.Testing() || tokenHomeOverridden
+	return !testing.Testing() || isTokenHomeIsolated()
 }
 
-// TokenFilePath returns the path to the canonical token file.
-// In agent containers it always resolves to the scion user's home
-// directory so that root (sciontool init) and scion (child processes)
-// agree on the same path.
+// TokenFilePath returns the path to the active agent token file.
+// In default TokenStoreHome mode it resolves to <scion home>/.scion/scion-token.
+// In TokenStoreRuntimeFile mode it resolves to the configured runtime path
+// (e.g. /run/sciontool/auth/scion-token). In TokenStoreMemory mode it returns "".
 func TokenFilePath() string {
-	return filepath.Join(tokenHomeResolver(), ".scion", TokenFile)
+	mode, rPath, _ := snapshotTokenStore()
+	switch mode {
+	case TokenStoreRuntimeFile:
+		return rPath
+	case TokenStoreMemory:
+		return ""
+	default:
+		return filepath.Join(tokenHomeResolver(), ".scion", TokenFile)
+	}
 }
 
 // tokenFileMode is the mode the agent token file is created with.
 const tokenFileMode = 0600
 
-// WriteTokenFile writes the agent token to the canonical token file. Called
+// WriteTokenFile writes the agent token to the active token store. Called
 // by sciontool init to seed the initial value and by the refresh loop to
-// persist updated tokens. When uid > 0, the final file is chowned to
-// uid:gid (the scion container user) via WriteFileNoFollowChown — an fchown
-// on the open file descriptor, before the rename, never a path-based chown
-// that a symlink swapped in afterwards could redirect. uid <= 0 leaves
-// ownership as the writing process, matching the zero-value "skip chown"
-// contract TokenRefreshConfig.ChownUID already documents.
+// persist updated tokens. In TokenStoreMemory mode it updates the in-memory
+// store and writes nothing to disk. In TokenStoreRuntimeFile mode it writes
+// to the runtime path (dir 0700, file 0600, atomic temp+rename). When uid > 0,
+// the final file is chowned to uid:gid via WriteFileNoFollowChown — an fchown
+// on the open file descriptor, before the rename. uid <= 0 leaves ownership as
+// the writing process.
 func WriteTokenFile(token string, uid, gid int) error {
+	mode, rPath, _ := snapshotTokenStore()
+	switch mode {
+	case TokenStoreMemory:
+		setMemoryToken(token)
+		return nil
+	case TokenStoreRuntimeFile:
+		checkRuntimeStoreTestGuard(rPath, "WriteTokenFile")
+		if err := ensureRuntimeTokenDir(rPath); err != nil {
+			return fmt.Errorf("failed to prepare runtime token directory: %w", err)
+		}
+		// Force owner 0:0 inside the runtime store regardless of caller uid/gid
+		// so no caller can ever chown the isolated runtime token to a workload UID.
+		if err := WriteFileNoFollowChown(rPath, []byte(token), tokenFileMode, 0, 0); err != nil {
+			return fmt.Errorf("failed to write runtime token file: %w", err)
+		}
+		return nil
+	}
+
 	// Guardrail: under `go test`, refuse to write the real token file unless a
 	// test has explicitly isolated it via SetTokenHome. resolveTokenHome
 	// resolves to the live scion user's home inside agent containers, so a test
 	// that forgets to isolate would silently overwrite a running agent's token
 	// (seen in the wild: a refresh test persisted the literal "refreshed-token",
 	// 401-ing the agent). Fail loudly instead of corrupting live state.
-	if testing.Testing() && !tokenHomeOverridden {
-		panic("scion/hub: WriteTokenFile called during a test without SetTokenHome(); " +
-			"call SetTokenHome(t.TempDir()) so tests never overwrite the real ~/.scion/scion-token")
+	if testing.Testing() && !isTokenHomeIsolated() {
+		panic("scion/hub: WriteTokenFile called during a test without SetTokenHome() or SCION_TOKEN_HOME; " +
+			"call SetTokenHome(t.TempDir()) or set SCION_TOKEN_HOME so tests never overwrite the real ~/.scion/scion-token")
 	}
 
 	path := TokenFilePath()
@@ -2144,28 +2600,65 @@ func WriteTokenFile(token string, uid, gid int) error {
 	return nil
 }
 
-// TransportTokenFilePath returns the path of the transport token file, a
-// sibling of the agent credential file. Like TokenFilePath it resolves to
-// the scion user's home so that root (sciontool init) and the scion user
-// (child processes) agree on the same path.
+// TransportTokenFilePath returns the path of the active transport token file,
+// a sibling of the active agent credential file. In default TokenStoreHome
+// mode it resolves to <scion home>/.scion/transport-token; in
+// TokenStoreRuntimeFile mode it resolves to <runtime dir>/transport-token
+// (e.g. /run/sciontool/auth/transport-token); in TokenStoreMemory mode it returns "".
 func TransportTokenFilePath() string {
-	return filepath.Join(tokenHomeResolver(), ".scion", transportauth.TransportTokenFileName)
+	mode, rPath, _ := snapshotTokenStore()
+	switch mode {
+	case TokenStoreRuntimeFile:
+		return filepath.Join(filepath.Dir(rPath), transportauth.TransportTokenFileName)
+	case TokenStoreMemory:
+		return ""
+	default:
+		return filepath.Join(tokenHomeResolver(), ".scion", transportauth.TransportTokenFileName)
+	}
 }
 
 // NewTransportTokenFileSource returns a file-backed transport source on
 // TransportTokenFilePath() that reads with the same guarded, no-follow
-// reader as the agent token file. It has no bootstrap value.
+// reader as the agent token file. In TokenStoreMemory mode it seeds the
+// source's in-memory bootstrap value from the memory transport store and
+// reads nothing from disk.
 func NewTransportTokenFileSource() *transportauth.FileSource {
-	return transportauth.NewFileSource(TransportTokenFilePath(), ReadTransportTokenFileGuarded)
+	src := transportauth.NewFileSource(TransportTokenFilePath(), ReadTransportTokenFileGuarded)
+	if CurrentTokenStoreMode() == TokenStoreMemory {
+		if memTok := getMemoryTransportToken(); memTok != "" {
+			src.SetBootstrap(memTok)
+		}
+	}
+	return src
 }
 
 // WriteTransportTokenFile persists the hub-provided transport token to the
-// transport token file, mode 0600, through the same fchown-then-rename
-// path WriteTokenFile uses. uid <= 0 skips the chown.
+// active transport token store. In TokenStoreMemory mode it stores the value
+// in memory only and writes nothing to disk. In TokenStoreRuntimeFile mode it
+// writes to the runtime path (dir 0700, file 0600, atomic temp+rename).
+// uid <= 0 skips the chown.
 func WriteTransportTokenFile(token string, uid, gid int) error {
-	if testing.Testing() && !tokenHomeOverridden {
-		panic("scion/hub: WriteTransportTokenFile called during a test without SetTokenHome(); " +
-			"call SetTokenHome(t.TempDir()) so tests never overwrite the real ~/.scion/transport-token")
+	mode, _, _ := snapshotTokenStore()
+	switch mode {
+	case TokenStoreMemory:
+		setMemoryTransportToken(token)
+		return nil
+	case TokenStoreRuntimeFile:
+		path := TransportTokenFilePath()
+		checkRuntimeStoreTestGuard(path, "WriteTransportTokenFile")
+		if err := ensureRuntimeTokenDir(path); err != nil {
+			return fmt.Errorf("failed to prepare runtime transport token directory: %w", err)
+		}
+		// Force owner 0:0 inside the runtime store regardless of caller uid/gid.
+		if err := WriteFileNoFollowChown(path, []byte(token), tokenFileMode, 0, 0); err != nil {
+			return fmt.Errorf("failed to write runtime transport token file: %w", err)
+		}
+		return nil
+	}
+
+	if testing.Testing() && !isTokenHomeIsolated() {
+		panic("scion/hub: WriteTransportTokenFile called during a test without SetTokenHome() or SCION_TOKEN_HOME; " +
+			"call SetTokenHome(t.TempDir()) or set SCION_TOKEN_HOME so tests never overwrite the real ~/.scion/transport-token")
 	}
 
 	path := TransportTokenFilePath()
@@ -2182,9 +2675,10 @@ func WriteTransportTokenFile(token string, uid, gid int) error {
 }
 
 // SeedTransportTokenFile writes the injected bootstrap transport token to
-// the transport token file unless the file already holds a token that
+// the active transport token store unless it already holds a token that
 // expires later (for example after an in-place container restart, where
-// the bootstrap value is older than the last refresh). Returns the path.
+// the bootstrap value is older than the last refresh). Returns the path
+// ("" in TokenStoreMemory mode).
 func SeedTransportTokenFile(token string, uid, gid int) (string, error) {
 	path := TransportTokenFilePath()
 	if existing, err := ReadTransportTokenFileGuarded(path); err == nil {
@@ -2204,7 +2698,11 @@ func SeedTransportTokenFile(token string, uid, gid int) (string, error) {
 // written from outside this process (reset-auth writes it through the
 // broker), rewrites it so its mode and ownership are 0600 and uid:gid
 // (uid <= 0 skips the chown), and hands the value to this client's
-// transport source. It returns false, with no error, when there is no
+// transport source. In isolated token-store mode it takes and unconditionally
+// unlinks the handoff file (<scion home>/.scion/transport-token), never
+// restores an unparseable candidate back to the handoff path, and persists an
+// adopted token only to the runtime store (/run/sciontool/auth/transport-token or
+// memory) with uid=gid=0. It returns false, with no error, when there is no
 // transport token file or the client does not use a hub-provided transport
 // token. A value whose expiry cannot be parsed is not adopted: the current
 // credential is kept, and an error is returned.
@@ -2212,7 +2710,16 @@ func (c *Client) AdoptTransportTokenFile(uid, gid int) (bool, error) {
 	if !c.hasHubProvidedTransport() {
 		return false, nil
 	}
-	tok, err := ReadTransportTokenFileGuarded(TransportTokenFilePath())
+	isolated := IsIsolatedTokenStore()
+	var (
+		tok string
+		err error
+	)
+	if isolated {
+		tok, err = TakeHandoffTransportToken()
+	} else {
+		tok, err = ReadTransportTokenFileGuarded(TransportTokenFilePath())
+	}
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return false, nil
@@ -2223,12 +2730,18 @@ func (c *Client) AdoptTransportTokenFile(uid, gid int) (bool, error) {
 	if tok == "" {
 		return false, nil
 	}
+	if isolated {
+		uid, gid = 0, 0
+	}
 	expiry, err := transportauth.ParseTokenExpiry(tok)
 	if err != nil {
-		// Not a usable credential: keep the current one in memory, restore
-		// the file from it so other processes keep using it, and record the
-		// reset as failed rather than successful.
-		c.restoreTransportTokenFile(uid, gid)
+		// Not a usable credential: keep the current one in memory. In
+		// non-isolated mode restore the shared file so other processes keep
+		// using it; in isolated mode the handoff file is already unlinked and
+		// the runtime store is untouched.
+		if !isolated {
+			c.restoreTransportTokenFile(uid, gid)
+		}
 		st := TransportRefreshStatus{
 			At:      time.Now().UTC(),
 			Outcome: TransportRefreshOutcomeFailed,
@@ -2285,20 +2798,32 @@ func (c *Client) restoreTransportTokenFile(uid, gid int) {
 	c.noteTransportFile(cur)
 }
 
-// RemoveTransportTokenFile removes the transport token file and its refresh
-// status file, resolving parent directories without following symlinks. A
-// missing file is not an error. It returns true if the token file was
-// removed.
+// RemoveTransportTokenFile removes the active transport token file and its
+// refresh status file, resolving parent directories without following
+// symlinks. In TokenStoreMemory mode it clears the in-memory transport token.
+// A missing file is not an error. It returns true if a file was removed.
 func RemoveTransportTokenFile() (bool, error) {
-	if testing.Testing() && !tokenHomeOverridden {
-		panic("scion/hub: RemoveTransportTokenFile called during a test without SetTokenHome()")
+	mode, _, _ := snapshotTokenStore()
+	switch mode {
+	case TokenStoreMemory:
+		had := getMemoryTransportToken() != ""
+		setMemoryTransportToken("")
+		return had, nil
+	case TokenStoreRuntimeFile:
+		checkRuntimeStoreTestGuard(TransportTokenFilePath(), "RemoveTransportTokenFile")
+	default:
+		if testing.Testing() && !isTokenHomeIsolated() {
+			panic("scion/hub: RemoveTransportTokenFile called during a test without SetTokenHome() or SCION_TOKEN_HOME")
+		}
 	}
 	removed, err := removeFileNoFollow(TransportTokenFilePath())
 	if err != nil {
 		return removed, err
 	}
-	if _, err := removeFileNoFollow(TransportRefreshStatusPath()); err != nil {
-		return removed, fmt.Errorf("failed to remove transport refresh status: %w", err)
+	if statusPath := TransportRefreshStatusPath(); statusPath != "" {
+		if _, err := removeFileNoFollow(statusPath); err != nil {
+			return removed, fmt.Errorf("failed to remove transport refresh status: %w", err)
+		}
 	}
 	return removed, nil
 }
@@ -2351,22 +2876,38 @@ type TransportRefreshStatus struct {
 }
 
 // TransportRefreshStatusPath returns the path of the transport refresh
-// status file.
+// status file ("" in TokenStoreMemory mode).
 func TransportRefreshStatusPath() string {
-	return filepath.Join(tokenHomeResolver(), ".scion", transportRefreshStatusFileName)
+	mode, rPath, _ := snapshotTokenStore()
+	switch mode {
+	case TokenStoreRuntimeFile:
+		return filepath.Join(filepath.Dir(rPath), transportRefreshStatusFileName)
+	case TokenStoreMemory:
+		return ""
+	default:
+		return filepath.Join(tokenHomeResolver(), ".scion", transportRefreshStatusFileName)
+	}
 }
 
 // WriteTransportRefreshStatus persists st to the transport refresh status
-// file (mode 0600, chowned to uid:gid when uid > 0).
+// file (mode 0600, chowned to uid:gid when uid > 0). In TokenStoreMemory mode
+// nothing is written to disk.
 func WriteTransportRefreshStatus(st TransportRefreshStatus, uid, gid int) error {
-	if testing.Testing() && !tokenHomeOverridden {
-		panic("scion/hub: WriteTransportRefreshStatus called during a test without SetTokenHome()")
+	mode, _, _ := snapshotTokenStore()
+	if mode == TokenStoreMemory {
+		return nil
+	}
+	path := TransportRefreshStatusPath()
+	if mode == TokenStoreRuntimeFile {
+		checkRuntimeStoreTestGuard(path, "WriteTransportRefreshStatus")
+		uid, gid = 0, 0
+	} else if testing.Testing() && !isTokenHomeIsolated() {
+		panic("scion/hub: WriteTransportRefreshStatus called during a test without SetTokenHome() or SCION_TOKEN_HOME")
 	}
 	data, err := json.Marshal(st)
 	if err != nil {
 		return err
 	}
-	path := TransportRefreshStatusPath()
 	d, err := dirfd.EnsureDirNoFollow(filepath.Dir(path), 0700)
 	if err != nil {
 		return fmt.Errorf("failed to create transport status directory: %w", err)
@@ -2379,7 +2920,11 @@ func WriteTransportRefreshStatus(st TransportRefreshStatus, uid, gid int) error 
 // ok is false when the file does not exist or cannot be parsed.
 func ReadTransportRefreshStatus() (TransportRefreshStatus, bool) {
 	var st TransportRefreshStatus
-	data, err := readTokenFileGuarded(TransportRefreshStatusPath())
+	path := TransportRefreshStatusPath()
+	if path == "" {
+		return st, false
+	}
+	data, err := readTokenFileGuarded(path)
 	if err != nil {
 		return st, false
 	}
@@ -2395,12 +2940,22 @@ func ReadTransportRefreshStatus() (TransportRefreshStatus, bool) {
 // It is a transportauth.FileReadFunc; pass it to
 // transportauth.FromEnvWithReader from processes that may run as root.
 //
+// In TokenStoreMemory mode when path is "", it returns the in-memory transport
+// token (or fs.ErrNotExist when unset).
+//
 // Under go test without SetTokenHome it refuses to read the default path,
 // because the token home resolves to the real agent user's home (not
 // $HOME) and tests must never pick up a live transport token.
 func ReadTransportTokenFileGuarded(path string) (string, error) {
-	if testing.Testing() && !tokenHomeOverridden && path == TransportTokenFilePath() {
-		return "", fmt.Errorf("scion/hub: refusing to read %s during a test without SetTokenHome()", path)
+	if path == "" && CurrentTokenStoreMode() == TokenStoreMemory {
+		tok := getMemoryTransportToken()
+		if tok == "" {
+			return "", fs.ErrNotExist
+		}
+		return tok, nil
+	}
+	if testing.Testing() && !isTokenHomeIsolated() && path == HandoffTransportTokenFilePath() {
+		return "", fmt.Errorf("scion/hub: refusing to read %s during a test without SetTokenHome() or SCION_TOKEN_HOME", path)
 	}
 	return readTokenFileGuarded(path)
 }
@@ -2427,6 +2982,10 @@ var warnTokenFile = log.Warn
 // to one) and have root read that file's contents back and forward them to
 // the Hub as if they were the agent's bearer token.
 func ReadTokenFile() string {
+	mode, _, memTok := snapshotTokenStore()
+	if mode == TokenStoreMemory {
+		return memTok
+	}
 	token, err := readTokenFileGuarded(TokenFilePath())
 	if err != nil {
 		if errors.Is(err, dirfd.ErrTooLarge) {
@@ -2525,7 +3084,7 @@ func (c *Client) SendSelfMessage(ctx context.Context, msg *messages.StructuredMe
 	req.Header.Set("Content-Type", "application/json")
 	c.setAgentAuth(req.Header, currentToken)
 
-	resp, err := c.client.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return fmt.Errorf("failed to send self message: %w", err)
 	}
@@ -2549,6 +3108,7 @@ func (c *Client) StartHeartbeat(ctx context.Context, config *HeartbeatConfig) <-
 	timeout := DefaultHeartbeatTimeout
 	var onError func(error)
 	var onSuccess func()
+	var liveWork func() *liveness.LiveWork
 
 	if config != nil {
 		if config.Interval > 0 {
@@ -2559,6 +3119,7 @@ func (c *Client) StartHeartbeat(ctx context.Context, config *HeartbeatConfig) <-
 		}
 		onError = config.OnError
 		onSuccess = config.OnSuccess
+		liveWork = config.LiveWork
 	}
 
 	go func() {
@@ -2572,8 +3133,12 @@ func (c *Client) StartHeartbeat(ctx context.Context, config *HeartbeatConfig) <-
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				var lw *liveness.LiveWork
+				if liveWork != nil {
+					lw = liveWork()
+				}
 				heartbeatCtx, cancel := context.WithTimeout(ctx, timeout)
-				if err := c.Heartbeat(heartbeatCtx); err != nil {
+				if err := c.heartbeat(heartbeatCtx, lw); err != nil {
 					if onError != nil {
 						onError(err)
 					}
@@ -2620,7 +3185,7 @@ func (c *Client) FetchGCPToken(ctx context.Context, scopes []string) (*GCPAccess
 	req.Header.Set("Content-Type", "application/json")
 	c.setAgentAuth(req.Header, currentToken)
 
-	resp, err := c.client.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return nil, fmt.Errorf("hub request: %w", err)
 	}
@@ -2628,7 +3193,11 @@ func (c *Client) FetchGCPToken(ctx context.Context, scopes []string) (*GCPAccess
 
 	respBody, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		return nil, &StatusError{StatusCode: resp.StatusCode, Body: string(respBody)}
+		return nil, &StatusError{
+			StatusCode: resp.StatusCode,
+			Body:       string(respBody),
+			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
+		}
 	}
 
 	var token GCPAccessTokenResponse
@@ -2664,7 +3233,7 @@ func (c *Client) FetchGCPIdentityToken(ctx context.Context, audience string) (st
 	req.Header.Set("Content-Type", "application/json")
 	c.setAgentAuth(req.Header, currentToken)
 
-	resp, err := c.client.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return "", fmt.Errorf("hub request: %w", err)
 	}
@@ -2672,7 +3241,11 @@ func (c *Client) FetchGCPIdentityToken(ctx context.Context, audience string) (st
 
 	respBody, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		return "", &StatusError{StatusCode: resp.StatusCode, Body: string(respBody)}
+		return "", &StatusError{
+			StatusCode: resp.StatusCode,
+			Body:       string(respBody),
+			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
+		}
 	}
 
 	var result struct {
@@ -2718,7 +3291,7 @@ func (c *Client) RequestIdentityToken(ctx context.Context, audience string) (*Id
 	req.Header.Set("Content-Type", "application/json")
 	c.setAgentAuth(req.Header, currentToken)
 
-	resp, err := c.client.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return nil, fmt.Errorf("hub request: %w", err)
 	}
@@ -2743,16 +3316,30 @@ func (c *Client) RequestIdentityToken(ctx context.Context, audience string) (*Id
 type AgentSelf struct {
 	Phase       string            `json:"phase,omitempty"`
 	Activity    string            `json:"activity,omitempty"`
+	Image       string            `json:"image,omitempty"`
+	Generation  int               `json:"generation,omitempty"`
 	Labels      map[string]string `json:"labels,omitempty"`
 	Annotations map[string]string `json:"annotations,omitempty"`
 	Ancestry    []string          `json:"ancestry,omitempty"`
 	TaskSummary string            `json:"taskSummary,omitempty"`
-	// MessageMode is the agent's effective message mode (none, lineage,
-	// branch, project, hub) as stored on the Hub.
+	// MessageMode is the agent's effective message mode (none, owner,
+	// direct, tree, project, hub) as stored on the Hub.
 	MessageMode string `json:"messageMode,omitempty"`
 	// CreatedBy is the ID of the principal (user or agent) that created
 	// this agent.
 	CreatedBy string `json:"createdBy,omitempty"`
+	// WithheldScopes lists ceiling-optional role scopes that the agent's role
+	// grants but its delegation chain ceiling currently withholds from minted
+	// tokens.
+	WithheldScopes []string `json:"withheldScopes,omitempty"`
+	// AppliedConfig carries the subset of appliedConfig fields used as
+	// fallbacks when top-level fields are absent.
+	AppliedConfig *AgentSelfAppliedConfig `json:"appliedConfig,omitempty"`
+}
+
+// AgentSelfAppliedConfig is the subset of appliedConfig fields decoded by GetSelf.
+type AgentSelfAppliedConfig struct {
+	Image string `json:"image,omitempty"`
 }
 
 // GetSelf fetches the current agent's metadata from the Hub API.
@@ -2778,7 +3365,7 @@ func (c *Client) GetSelf(ctx context.Context) (*AgentSelf, error) {
 
 	c.setAgentAuth(req.Header, currentToken)
 
-	resp, err := c.client.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
@@ -2821,7 +3408,7 @@ func (c *Client) GetExperiments(ctx context.Context) ([]string, error) {
 	}
 	c.setAgentAuth(req.Header, currentToken)
 
-	resp, err := c.client.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
@@ -2913,7 +3500,7 @@ func (c *Client) FetchSecrets(ctx context.Context, keys []string) (*SecretFetchR
 	req.Header.Set("Content-Type", "application/json")
 	c.setAgentAuth(req.Header, currentToken)
 
-	resp, err := c.client.Do(req)
+	resp, err := c.do(req)
 	if err != nil {
 		return nil, fmt.Errorf("hub request: %w", err)
 	}
@@ -2930,4 +3517,61 @@ func (c *Client) FetchSecrets(ctx context.Context, keys []string) (*SecretFetchR
 	}
 
 	return &result, nil
+}
+
+// ErrHubInfoUnsupported is returned by GetHubID when the Hub responds with
+// HTTP 404 to GET /api/v1/agent/hub, indicating an older Hub that does not
+// serve hub metadata on the agent-scoped API yet.
+var ErrHubInfoUnsupported = errors.New("hub does not support GET /api/v1/agent/hub")
+
+// GetHubID fetches the Hub's identifier (hub_id) from the agent-scoped
+// GET /api/v1/agent/hub endpoint using the agent's credential.
+// Returns an error wrapping ErrHubInfoUnsupported only when the Hub responds
+// with HTTP 404.
+func (c *Client) GetHubID(ctx context.Context) (string, error) {
+	if !c.IsConfigured() {
+		return "", fmt.Errorf("hub client not configured")
+	}
+
+	endpoint := strings.TrimSuffix(c.hubURL, "/") + "/api/v1/agent/hub"
+
+	c.tokenMu.RLock()
+	currentToken := c.token
+	c.tokenMu.RUnlock()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", fmt.Errorf("failed to create request: %w", err)
+	}
+	c.setAgentAuth(req.Header, currentToken)
+
+	resp, err := c.do(req)
+	if err != nil {
+		return "", fmt.Errorf("failed to send request: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return "", fmt.Errorf("failed to read response: %w", err)
+	}
+
+	if resp.StatusCode == http.StatusNotFound {
+		return "", fmt.Errorf("hub returned 404: %w", ErrHubInfoUnsupported)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("hub returned error %d: %s", resp.StatusCode, string(respBody))
+	}
+
+	var result struct {
+		HubID string `json:"hub_id"`
+	}
+	if err := json.Unmarshal(respBody, &result); err != nil {
+		return "", fmt.Errorf("failed to parse response: %w", err)
+	}
+	id := strings.TrimSpace(result.HubID)
+	if id == "" {
+		return "", fmt.Errorf("hub /api/v1/agent/hub response does not report hub_id")
+	}
+	return id, nil
 }

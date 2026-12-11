@@ -2791,6 +2791,22 @@ if [[ "$CLOUD_INIT_OK" != "true" ]]; then
 fi
 echo "  Cloud-init completed."
 
+# --- Check that scion service user is not in google-sudoers ---
+# On GCE, connecting via SSH or OS Login as a user named "scion" causes the
+# guest agent to add the "scion" Unix account to google-sudoers (passwordless
+# root), bypassing narrow sudoers rules. Warn loudly if detected.
+SCION_SUDOERS_CHECK="$(gcloud compute ssh "${INSTANCE_NAME}" \
+  --zone="${ZONE}" --project="${PROJECT_ID}" \
+  --command="id -nG scion 2>/dev/null | tr ' ' '\n' | grep -qx 'google-sudoers' && echo in-google-sudoers || true" \
+  2>/dev/null || true)"
+if [[ "$SCION_SUDOERS_CHECK" == *"in-google-sudoers"* ]]; then
+  warn "Hub service user 'scion' is in the 'google-sudoers' group on ${INSTANCE_NAME} (grants passwordless root)."
+  warn "  This happens when an SSH or OS Login user named 'scion' connects to the VM, or when project/instance SSH metadata includes a key for 'scion'."
+  warn "  Never use 'scion' as an SSH or OS Login username. To remediate on the VM, run:"
+  warn "    sudo gpasswd -d scion google-sudoers"
+  warn "  and remove any 'scion' SSH key from project or instance metadata."
+fi
+
 # --- Get VM internal IP ---
 info "Getting VM internal IP..."
 if [[ "$HYBRID_ENABLED" == "true" ]]; then
@@ -3123,6 +3139,26 @@ else
     "
 fi
 
+# --- Render server.plugins fragment for settings.yaml ---
+# Render once and splice into both settings.yaml writes (bootstrap below and
+# Phase 5 proxy-auth rewrite). initPluginManager returns early when
+# server.plugins is absent, so installing the binary into
+# /home/scion/.scion/plugins/broker is not enough on its own. When no chat
+# plugins are selected, CHAT_PLUGINS_YAML stays empty and no plugins: key is
+# emitted.
+CHAT_PLUGINS_YAML=""
+if [[ ${#CHAT_PLUGINS[@]} -gt 0 ]]; then
+  CHAT_PLUGINS_YAML=$'  plugins:\n    broker:'
+  _seen_chat_plugins=" "
+  for PLUGIN in "${CHAT_PLUGINS[@]}"; do
+    if [[ "$_seen_chat_plugins" != *" ${PLUGIN} "* ]]; then
+      _seen_chat_plugins="${_seen_chat_plugins}${PLUGIN} "
+      CHAT_PLUGINS_YAML="${CHAT_PLUGINS_YAML}"$'\n'"      ${PLUGIN}: {}"
+    fi
+  done
+  unset _seen_chat_plugins
+fi
+
 # --- Write settings.yaml (bootstrap config for initial startup) ---
 # auth.mode: dev here does not enable dev auth (that needs --dev-auth or
 # server.auth.dev_mode, and the server refuses dev auth on a non-loopback
@@ -3176,7 +3212,8 @@ ${ADMIN_EMAIL:+    admin_emails:
     local_path: /home/scion/.scion/workspace-storage
   secrets:
     backend: local
-  auth:
+${CHAT_PLUGINS_YAML:+${CHAT_PLUGINS_YAML}
+}  auth:
     mode: dev
 ${HYBRID_AUTH_TRANSPORT_YAML:+${HYBRID_AUTH_TRANSPORT_YAML}
 }${HYBRID_USER_ACCESS_YAML:+${HYBRID_USER_ACCESS_YAML}
@@ -3882,7 +3919,8 @@ ${ADMIN_EMAIL:+    admin_emails:
     local_path: /home/scion/.scion/workspace-storage
   secrets:
     backend: local
-  auth:
+${CHAT_PLUGINS_YAML:+${CHAT_PLUGINS_YAML}
+}  auth:
     mode: proxy
     proxy:
       provider: iap

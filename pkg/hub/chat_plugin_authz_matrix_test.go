@@ -135,7 +135,10 @@ func setupChatMatrixEnv(t *testing.T) *chatMatrixEnv {
 	}))
 
 	// Plugin credentials, obtained the way a hub-managed plugin gets them.
-	creds := srv.getPluginHubCreds(ctx, "chat-matrix-plugin")
+	// Use a built-in external surface plugin name ("slack") matching the
+	// inbound requests below; fail-closed broker inbound surface binding
+	// refuses plugins without a declared or built-in external surface.
+	creds := srv.getPluginHubCreds(ctx, "slack")
 	brokerID := creds["broker_id"]
 	require.NotEmpty(t, brokerID)
 	require.NotEmpty(t, creds["hmac_key"], "plugin credentials must include a key")
@@ -237,8 +240,7 @@ func TestChatPluginAuthzMatrix(t *testing.T) {
 	t.Run("project agent list", func(t *testing.T) {
 		t.Run("request without the linked user is denied", func(t *testing.T) {
 			w := env.do(t, http.MethodGet, agentsPath, noUser, nil)
-			resp := assertChatMatrixError(t, w, http.StatusForbidden, ErrCodeForbidden, "")
-			assertStructuredDenial(t, resp, "agent", "list")
+			assertChatMatrixError(t, w, http.StatusNotFound, ErrCodeNotFound, "Project not found")
 		})
 		t.Run("request with the linked owner lists agents", func(t *testing.T) {
 			w := env.do(t, http.MethodGet, agentsPath, env.ownerEmail, nil)
@@ -247,8 +249,7 @@ func TestChatPluginAuthzMatrix(t *testing.T) {
 		})
 		t.Run("request with a linked outsider is denied", func(t *testing.T) {
 			w := env.do(t, http.MethodGet, agentsPath, env.outsiderEmail, nil)
-			resp := assertChatMatrixError(t, w, http.StatusForbidden, ErrCodeForbidden, "")
-			assertStructuredDenial(t, resp, "agent", "list")
+			assertChatMatrixError(t, w, http.StatusNotFound, ErrCodeNotFound, "Project not found")
 		})
 	})
 
@@ -395,6 +396,15 @@ func TestChatPluginAuthzMatrix(t *testing.T) {
 			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 			assert.JSONEq(t, `{"status":"pending"}`, w.Body.String())
 		})
+		t.Run("slack link and link status", func(t *testing.T) {
+			w := env.do(t, http.MethodPost, "/api/v1/slack/link", noUser,
+				map[string]string{"code": "CHATMATRIX3", "slackUserId": "s-123"})
+			require.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+
+			w = env.do(t, http.MethodGet, "/api/v1/slack/link/status?slack_user_id=s-123", noUser, nil)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			assert.JSONEq(t, `{"status":"pending"}`, w.Body.String())
+		})
 	})
 
 	t.Run("request with an unknown linked user is denied", func(t *testing.T) {
@@ -411,7 +421,8 @@ func TestChatPluginAuthzMatrix(t *testing.T) {
 	t.Run("inbound message sender", func(t *testing.T) {
 		send := func(t *testing.T, sender string) *httptest.ResponseRecorder {
 			return env.do(t, http.MethodPost, "/api/v1/broker/inbound", noUser, inboundMessageRequest{
-				Topic: "scion.project." + env.projectID + ".agent." + env.agentSlug + ".messages",
+				Topic:   "scion.project." + env.projectID + ".agent." + env.agentSlug + ".messages",
+				Surface: "slack",
 				Message: &messages.StructuredMessage{
 					Version:   messages.Version,
 					Timestamp: time.Now().UTC().Format(time.RFC3339),
@@ -451,6 +462,7 @@ func TestChatPluginAuthzMatrix(t *testing.T) {
 			return env.do(t, http.MethodPost, "/api/v1/broker/inbound/routed", noUser, routedInboundRequest{
 				ProjectID:    env.projectID,
 				DefaultAgent: env.agentSlug,
+				Surface:      "slack",
 				Message: &messages.StructuredMessage{
 					Version:   messages.Version,
 					Timestamp: time.Now().UTC().Format(time.RFC3339),

@@ -368,6 +368,7 @@ func (s *Service) capabilities(w http.ResponseWriter, r *http.Request, b backend
 	resp.CanShare = authority != ""
 	resp.ShareAuthority = shareAuthorityOf(authority)
 	resp.CanRetire = s.retireAuthorityFrom(r.Context(), a, authority) != ""
+	resp.CanTransfer = s.canTransfer(r.Context(), a, authority)
 	access, err := s.canWriteErr(r.Context(), b, a)
 	if err != nil {
 		writeGrantsReadFailed(w, r, err)
@@ -581,13 +582,17 @@ func (s *Service) handleShared(w http.ResponseWriter, r *http.Request, segs []st
 		return
 	}
 	b, ok := s.backend()
-	if !ok || !b.viewKeys.configured() {
+	if !ok {
+		writeBackendUnavailable(w, b, "artifact sharing is not configured")
+		return
+	}
+	if !b.viewKeys.configured() {
 		writeError(w, http.StatusServiceUnavailable, "unavailable", "artifact sharing is not configured")
 		return
 	}
 	hash := LinkTokenHash(token)
 	ctx := r.Context()
-	now := time.Now()
+	now := s.now()
 	a, g, err := b.store.ResolveLink(ctx, hash, now)
 	if errors.Is(err, ErrNotFound) {
 		writeSharedNotFound(w)

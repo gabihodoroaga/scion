@@ -27,24 +27,38 @@
 # If someone adds a new module under extras/, this job picks it up
 # automatically. If the discovered count is zero, the job fails.
 #
-# TRIGGER: extras/** + root go.mod/go.sum on pull_request. The root
-# go.mod/go.sum paths cover the causal edge — root dep changes can
-# stale broker go.sum without touching any file under extras/.
+# TRIGGER:
+#   - pull_request on extras/**, root go.mod/go.sum, and this workflow file.
+#     Adding pkg/** and cmd/** to the PR paths would run the matrix on most
+#     PRs; root go.mod/go.sum covers direct dependency edits on PRs.
+#   - push to main (unfiltered) and a nightly schedule, so root .go
+#     import-graph or API changes that stale an extras module's go.sum or
+#     break an extras build/test without touching extras/** or root
+#     go.mod/go.sum are caught on main (ptone/scion#5863).
+#   - workflow_dispatch for manual runs (including on forks, where push and
+#     schedule jobs are skipped by the fork CI gate).
 
 name: Extras Modules CI
 
 on:
+  push:
+    branches: [ main ]
   pull_request:
     paths:
       - 'extras/**'
       - 'go.mod'
       - 'go.sum'
+      - '.github/workflows/extras-ci.yml'
+  # 06:37 UTC: off-peak, with an odd minute to avoid top-of-hour cron spikes.
+  schedule:
+    - cron: '37 6 * * *'
+  workflow_dispatch:
 
 # One run per PR: a new push to the same PR cancels the superseded run
 # (ptone/scion#2845). Cancelling is limited to pull_request events. Outside
-# pull_request the group is the unique run_id, not github.ref, so runs on
-# main (should a push trigger ever be added) never share a group and are
-# never cancelled, even while pending.
+# pull_request the group is the unique run_id, not github.ref, so main,
+# scheduled and manual runs never share a group and are never cancelled,
+# even while pending.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -52,10 +66,14 @@ concurrency:
 permissions:
   contents: read
 
+# Fork CI gate (hack/check-fork-ci-gate.sh, cr-ci/workflows/README.md): on push
+# and schedule every job runs only in GoogleCloudPlatform/scion; forks stage PRs.
 jobs:
   discover:
     name: Discover extras modules
-    runs-on: ubuntu-latest
+    if: ${{ (github.event_name != 'push' && github.event_name != 'schedule') || github.repository == 'GoogleCloudPlatform/scion' }}
+    runs-on: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.SCION_LARGE_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 5
     outputs:
       matrix: ${{ steps.find.outputs.matrix }}
       tested_count: ${{ steps.find.outputs.tested_count }}
@@ -122,6 +140,7 @@ jobs:
 
   build-and-test:
     name: ${{ matrix.module }}
+    if: ${{ (github.event_name != 'push' && github.event_name != 'schedule') || github.repository == 'GoogleCloudPlatform/scion' }}
     needs: discover
     runs-on: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.SCION_LARGE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
@@ -138,14 +157,31 @@ jobs:
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version-file: '${{ matrix.module }}/go.mod'
-          # No Go cache (ptone/scion#4251). This workflow runs only on pull
-          # requests, and setup-go's cache saved a fresh, PR-scoped cache per
-          # module on every run: about 5.4 GB of the repo's 10 GB cache
-          # budget per PR touching extras/, evicting ci.yml's main caches.
-          # Cold, these jobs take 0.5-5 min (the a2a PostgreSQL job about 9),
-          # well under ci.yml's run on the same PR, so they are off the
-          # critical path.
+          # No Go cache (ptone/scion#4251). setup-go's cache saves a separate
+          # entry per module (~5.4 GB across the matrix out of the repo's
+          # 10 GB cache budget), which would evict ci.yml's main caches on
+          # both PRs and main pushes. Cold, these jobs take 0.5-5 min (the
+          # a2a PostgreSQL job about 9), well under ci.yml's run, so they are
+          # off the critical path.
           cache: false
+
+      - name: Download Go modules
+        working-directory: ${{ matrix.module }}
+        run: |
+          # Retry cold module downloads to survive transient proxy.golang.org
+          # resets (ptone/scion#8373).
+          for attempt in 1 2 3; do
+            if go mod download; then
+              exit 0
+            fi
+            if [ "${attempt}" -lt 3 ]; then
+              backoff=$((attempt * 5))
+              echo "go mod download failed (attempt ${attempt}/3); retrying in ${backoff}s..."
+              sleep "${backoff}"
+            fi
+          done
+          echo "::error::go mod download failed after 3 attempts"
+          exit 1
 
       - name: Build
         working-directory: ${{ matrix.module }}
@@ -185,8 +221,10 @@ jobs:
 
   coverage:
     name: Verify all modules were tested
+    if: ${{ (github.event_name != 'push' && github.event_name != 'schedule') || github.repository == 'GoogleCloudPlatform/scion' }}
     needs: [discover, build-and-test]
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)) && vars.SCION_LARGE_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 5
     steps:
       - name: Checkout code
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -227,6 +265,7 @@ jobs:
 
   a2a-bridge-postgres-integration:
     name: extras/scion-a2a-bridge PostgreSQL Integration
+    if: ${{ (github.event_name != 'push' && github.event_name != 'schedule') || github.repository == 'GoogleCloudPlatform/scion' }}
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -256,6 +295,24 @@ jobs:
           # No Go cache (see build-and-test above).
           cache: false
 
+      - name: Download Go modules
+        working-directory: extras/scion-a2a-bridge
+        run: |
+          # Retry cold module downloads to survive transient proxy.golang.org
+          # resets (ptone/scion#8373).
+          for attempt in 1 2 3; do
+            if go mod download; then
+              exit 0
+            fi
+            if [ "${attempt}" -lt 3 ]; then
+              backoff=$((attempt * 5))
+              echo "go mod download failed (attempt ${attempt}/3); retrying in ${backoff}s..."
+              sleep "${backoff}"
+            fi
+          done
+          echo "::error::go mod download failed after 3 attempts"
+          exit 1
+
       - name: Run Integration Tests
         working-directory: extras/scion-a2a-bridge
         env:
@@ -263,3 +320,145 @@ jobs:
           TEST_REQUIRE_DATABASE: "1"
         run: |
           ./scripts/run-integration-ci.sh
+
+  telegram-postgres-integration:
+    name: extras/scion-telegram PostgreSQL Integration
+    if: ${{ (github.event_name != 'push' && github.event_name != 'schedule') || github.repository == 'GoogleCloudPlatform/scion' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        # Pulled through the Google Docker Hub mirror to avoid the Docker Hub unauthenticated pull limit (ptone/scion#4147).
+        image: mirror.gcr.io/library/postgres:16
+        env:
+          POSTGRES_USER: scion
+          POSTGRES_PASSWORD: scion
+          POSTGRES_DB: telegram_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+          --tmpfs /var/lib/postgresql/data
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: 'extras/scion-telegram/go.mod'
+          # No Go cache (see build-and-test above).
+          cache: false
+
+      - name: Download Go modules
+        working-directory: extras/scion-telegram
+        run: |
+          # Retry cold module downloads to survive transient proxy.golang.org
+          # resets (ptone/scion#8373).
+          for attempt in 1 2 3; do
+            if go mod download; then
+              exit 0
+            fi
+            if [ "${attempt}" -lt 3 ]; then
+              backoff=$((attempt * 5))
+              echo "go mod download failed (attempt ${attempt}/3); retrying in ${backoff}s..."
+              sleep "${backoff}"
+            fi
+          done
+          echo "::error::go mod download failed after 3 attempts"
+          exit 1
+
+      - name: Run PostgreSQL Tests
+        working-directory: extras/scion-telegram
+        env:
+          TELEGRAM_TEST_POSTGRES_URL: postgres://scion:scion@127.0.0.1:5432/telegram_test?sslmode=disable
+        run: |
+          set -o pipefail
+          go test -v -count=1 ./... -run '^(TestPostgres_|TestMigrateSQLiteToPostgres)' 2>&1 | tee pg-test-output.txt
+          RUN_COUNT=$(grep -cF '=== RUN' pg-test-output.txt || true)
+          SKIP_COUNT=$(grep -cF -- '--- SKIP:' pg-test-output.txt || true)
+          echo "Tests executed: $RUN_COUNT, skipped: $SKIP_COUNT"
+          if [ "$RUN_COUNT" -eq 0 ]; then
+            echo "::error::Zero PostgreSQL tests ran in extras/scion-telegram"
+            exit 1
+          fi
+          if [ "$SKIP_COUNT" -gt 0 ]; then
+            echo "::error::$SKIP_COUNT PostgreSQL test(s) skipped in extras/scion-telegram"
+            exit 1
+          fi
+
+  discord-postgres-integration:
+    name: extras/scion-discord PostgreSQL Integration
+    if: ${{ (github.event_name != 'push' && github.event_name != 'schedule') || github.repository == 'GoogleCloudPlatform/scion' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        # Pulled through the Google Docker Hub mirror to avoid the Docker Hub unauthenticated pull limit (ptone/scion#4147).
+        image: mirror.gcr.io/library/postgres:16
+        env:
+          POSTGRES_USER: scion
+          POSTGRES_PASSWORD: scion
+          POSTGRES_DB: discord_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+          --tmpfs /var/lib/postgresql/data
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: 'extras/scion-discord/go.mod'
+          # No Go cache (see build-and-test above).
+          cache: false
+
+      - name: Download Go modules
+        working-directory: extras/scion-discord
+        run: |
+          # Retry cold module downloads to survive transient proxy.golang.org
+          # resets (ptone/scion#8373).
+          for attempt in 1 2 3; do
+            if go mod download; then
+              exit 0
+            fi
+            if [ "${attempt}" -lt 3 ]; then
+              backoff=$((attempt * 5))
+              echo "go mod download failed (attempt ${attempt}/3); retrying in ${backoff}s..."
+              sleep "${backoff}"
+            fi
+          done
+          echo "::error::go mod download failed after 3 attempts"
+          exit 1
+
+      - name: Run Integration Tests
+        working-directory: extras/scion-discord
+        env:
+          SCION_TEST_POSTGRES_URL: postgres://scion:scion@127.0.0.1:5432/discord_test?sslmode=disable
+        run: |
+          set -o pipefail
+          go test -tags integration -v -count=1 ./... -run '^(TestAdvisoryLock_|TestPostgres_|TestMigrateSQLiteToPostgres)' 2>&1 | tee pg-test-output.txt
+          RUN_COUNT=$(grep -cF '=== RUN' pg-test-output.txt || true)
+          SKIP_COUNT=$(grep -cF -- '--- SKIP:' pg-test-output.txt || true)
+          echo "Tests executed: $RUN_COUNT, skipped: $SKIP_COUNT"
+          if [ "$RUN_COUNT" -eq 0 ]; then
+            echo "::error::Zero PostgreSQL integration tests ran in extras/scion-discord"
+            exit 1
+          fi
+          if [ "$SKIP_COUNT" -gt 0 ]; then
+            echo "::error::$SKIP_COUNT PostgreSQL integration test(s) skipped in extras/scion-discord"
+            exit 1
+          fi

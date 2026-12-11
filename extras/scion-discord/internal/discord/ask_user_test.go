@@ -90,6 +90,25 @@ type deliveredAnswer struct {
 	msg   *messages.StructuredMessage
 }
 
+// askUserHubClient is a minimal HubClient stub for ask-user tests.
+type askUserHubClient struct {
+	HubClient
+	projects []ProjectOption
+}
+
+func (c *askUserHubClient) ListProjectsForUser(_ context.Context, _ string) ([]ProjectOption, error) {
+	return c.projects, nil
+}
+
+// failingAskLookupStore wraps a Store and fails GetPendingAskUser calls.
+type failingAskLookupStore struct {
+	Store
+}
+
+func (s *failingAskLookupStore) GetPendingAskUser(_ context.Context, _ string) (*PendingAskUser, error) {
+	return nil, fmt.Errorf("store unavailable")
+}
+
 // newAskUserFixture returns a broker wired to a recording session and a
 // SQLite store, plus a deliver function that records hub deliveries.
 func newAskUserFixture(t *testing.T, channelID string) (*DiscordBroker, *askUserTransport, *[]deliveredAnswer, func(string, *messages.StructuredMessage) *hubError) {
@@ -106,6 +125,16 @@ func newAskUserFixture(t *testing.T, channelID string) (*DiscordBroker, *askUser
 	b := testBroker(session)
 	b.log = discardLogger()
 	b.store = newTestBrokerStore(t)
+	b.hubClient = &askUserHubClient{
+		projects: []ProjectOption{{ID: "proj-1", Slug: "proj-1"}},
+	}
+	require.NoError(t, b.store.CreateUserMapping(context.Background(), &DiscordUserMapping{
+		DiscordUserID:   "u-1",
+		DiscordUsername: "alice",
+		ScionUserID:     "scion-user-1",
+		ScionEmail:      "alice@example.com",
+		LinkedAt:        time.Now(),
+	}))
 
 	var mu sync.Mutex
 	delivered := &[]deliveredAnswer{}
@@ -126,7 +155,11 @@ func askUserQuestion(text, choicesJSON string) *messages.StructuredMessage {
 		Recipient: "user:alice@example.com",
 		Msg:       text,
 		Type:      messages.TypeInputNeeded,
-		ThreadID:  "930000000000000001",
+		Conversation: &messages.Conversation{
+			Surface:     "discord",
+			ExternalRef: "930000000000000001",
+			Kind:        "group",
+		},
 	}
 	if choicesJSON != "" {
 		msg.Metadata = map[string]string{"choices": choicesJSON}
@@ -162,7 +195,7 @@ func TestAskUser_ButtonAnswerDelivered(t *testing.T) {
 	assert.Equal(t, "proj-1", pending.ProjectID)
 	assert.Equal(t, []string{"yes", "no"}, pending.Choices)
 
-	h := NewCallbackHandler(b.store, b.session, nil, deliver, discardLogger())
+	h := NewCallbackHandler(b.store, b.session, b.hubClient, deliver, discardLogger())
 	i := &discordgo.InteractionCreate{Interaction: &discordgo.Interaction{
 		Type:      discordgo.InteractionMessageComponent,
 		ChannelID: channelID,
@@ -220,7 +253,7 @@ func TestAskUser_ModalAnswerDelivered(t *testing.T) {
 			},
 		},
 	}}
-	HandleModalSubmit(b.session, i, b.store, deliver, discardLogger())
+	HandleModalSubmit(b.session, i, b.store, b.hubClient, deliver, discardLogger())
 
 	require.Len(t, *delivered, 1, "the modal answer should be delivered to the hub")
 	got := (*delivered)[0]
@@ -282,6 +315,26 @@ func (rt *askUserTransport) channelPosts(channelID string) int {
 	return n
 }
 
+// postedContents returns the content strings of messages posted to the given channel.
+func (rt *askUserTransport) postedContents(t *testing.T, channelID string) []string {
+	t.Helper()
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+
+	var contents []string
+	for _, p := range rt.posts {
+		if p.method != http.MethodPost || p.path != "/api/v9/channels/"+channelID+"/messages" {
+			continue
+		}
+		var sent struct {
+			Content string `json:"content"`
+		}
+		require.NoError(t, json.Unmarshal(p.body, &sent))
+		contents = append(contents, sent.Content)
+	}
+	return contents
+}
+
 // interactionCalls returns the interaction responses sent for the test
 // interaction token, split into edits of the original message and
 // follow-up messages.
@@ -332,11 +385,11 @@ func TestAskUser_FailedDeliveryKeepsQuestion(t *testing.T) {
 		attempts = append(attempts, msg)
 		return &hubError{StatusCode: http.StatusServiceUnavailable, Code: "unavailable", Message: "try later"}
 	}
-	h := NewCallbackHandler(b.store, b.session, nil, deliver, discardLogger())
+	h := NewCallbackHandler(b.store, b.session, b.hubClient, deliver, discardLogger())
 	h.Dispatch(b.session, askUserClick(channelID, ids[0]), ids[0], nil)
 
 	require.Len(t, attempts, 1, "the answer should be sent to the hub once")
-	assert.Equal(t, "discord:u-1", attempts[0].Sender, "the answer should carry the clicking user")
+	assert.Equal(t, "user:alice@example.com", attempts[0].Sender, "the answer should carry the clicking user")
 	assert.Equal(t, "u-1", attempts[0].SenderID)
 
 	pending, err := b.store.GetPendingAskUser(ctx, requestID)
@@ -363,8 +416,7 @@ func TestAskUser_LookupErrorKeepsQuestion(t *testing.T) {
 	ids := rt.postedCustomIDs(t, channelID)
 	require.Len(t, ids, 2)
 
-	require.NoError(t, b.store.Close())
-	h := NewCallbackHandler(b.store, b.session, nil, deliver, discardLogger())
+	h := NewCallbackHandler(&failingAskLookupStore{Store: b.store}, b.session, b.hubClient, deliver, discardLogger())
 	h.Dispatch(b.session, askUserClick(channelID, ids[0]), ids[0], nil)
 
 	assert.Empty(t, *delivered)
@@ -466,7 +518,7 @@ func TestAskUser_ChoiceButtonLimits(t *testing.T) {
 					got = append(got, msg)
 					return nil
 				}
-				h := NewCallbackHandler(b.store, b.session, nil, deliver, discardLogger())
+				h := NewCallbackHandler(b.store, b.session, b.hubClient, deliver, discardLogger())
 				id := buttons[idx].customID
 				h.Dispatch(b.session, askUserClick(channelID, id), id, nil)
 				require.Len(t, got, 1)
@@ -491,7 +543,7 @@ func TestAskUser_LongChoiceEditFits(t *testing.T) {
 	ids := rt.postedCustomIDs(t, channelID)
 	require.Len(t, ids, 2)
 
-	h := NewCallbackHandler(b.store, b.session, nil, deliver, discardLogger())
+	h := NewCallbackHandler(b.store, b.session, b.hubClient, deliver, discardLogger())
 	h.Dispatch(b.session, askUserClick(channelID, ids[1]), ids[1], nil)
 
 	require.Len(t, *delivered, 1)
@@ -656,4 +708,87 @@ func TestAskUser_ExpiredCleanupRunsOnceForConcurrentSends(t *testing.T) {
 		require.NoError(t, err, "send %d", i)
 	}
 	assert.Equal(t, 2, store.count(), "the concurrent sends clean up exactly once between them")
+}
+
+// TestAskUser_ChoiceListInMessageContent verifies the live sendInputNeeded path
+// appends a numbered list of full choices to the posted message content only when
+// labels are truncated or choices fall back to Reply/Dismiss, while staying within
+// Discord's 2000-rune message limit and keeping the question intact.
+func TestAskUser_ChoiceListInMessageContent(t *testing.T) {
+	t.Run("unchanged when all choice labels fit", func(t *testing.T) {
+		ctx := context.Background()
+		const channelID = "930000000000000001"
+		b, rt, _, _ := newAskUserFixture(t, channelID)
+
+		require.NoError(t, b.Publish(ctx, projectkeys.UserTopic("proj-1", "alice"),
+			askUserQuestion("Deploy now?", `["yes","no"]`)))
+
+		contents := rt.postedContents(t, channelID)
+		require.Len(t, contents, 1)
+		assert.Equal(t, "**coder**\nDeploy now?", contents[0])
+	})
+
+	t.Run("appends full choices when a button label is truncated", func(t *testing.T) {
+		ctx := context.Background()
+		const channelID = "930000000000000001"
+		b, rt, _, _ := newAskUserFixture(t, channelID)
+
+		long := strings.Repeat("é", 100)
+		choicesJSON, err := json.Marshal([]string{"short", long})
+		require.NoError(t, err)
+
+		require.NoError(t, b.Publish(ctx, projectkeys.UserTopic("proj-1", "alice"),
+			askUserQuestion("Pick one", string(choicesJSON))))
+
+		contents := rt.postedContents(t, channelID)
+		require.Len(t, contents, 1)
+		assert.Equal(t, "**coder**\nPick one\n\n1. short\n2. "+long, contents[0])
+		assert.LessOrEqual(t, utf8.RuneCountInString(contents[0]), maxDiscordMessageLength)
+	})
+
+	t.Run("appends full choices when choice list falls back to Reply/Dismiss", func(t *testing.T) {
+		ctx := context.Background()
+		const channelID = "930000000000000001"
+		b, rt, _, _ := newAskUserFixture(t, channelID)
+
+		many := make([]string, maxChoiceButtons+1)
+		for i := range many {
+			many[i] = fmt.Sprintf("option-%d", i+1)
+		}
+		choicesJSON, err := json.Marshal(many)
+		require.NoError(t, err)
+
+		require.NoError(t, b.Publish(ctx, projectkeys.UserTopic("proj-1", "alice"),
+			askUserQuestion("Pick a target", string(choicesJSON))))
+
+		contents := rt.postedContents(t, channelID)
+		require.Len(t, contents, 1)
+		assert.True(t, strings.HasPrefix(contents[0], "**coder**\nPick a target\n\n1. option-1\n"))
+		assert.Contains(t, contents[0], "\n26. option-26")
+		assert.LessOrEqual(t, utf8.RuneCountInString(contents[0]), maxDiscordMessageLength)
+	})
+
+	t.Run("overflow truncates list while keeping question intact", func(t *testing.T) {
+		ctx := context.Background()
+		const channelID = "930000000000000001"
+		b, rt, _, _ := newAskUserFixture(t, channelID)
+
+		question := "Which release plan should we execute? " + strings.Repeat("detail ", 80)
+		choices := make([]string, 30)
+		for i := range choices {
+			choices[i] = fmt.Sprintf("Plan %02d: %s", i+1, strings.Repeat("p", 120))
+		}
+		choicesJSON, err := json.Marshal(choices)
+		require.NoError(t, err)
+
+		require.NoError(t, b.Publish(ctx, projectkeys.UserTopic("proj-1", "alice"),
+			askUserQuestion(question, string(choicesJSON))))
+
+		contents := rt.postedContents(t, channelID)
+		require.Len(t, contents, 1)
+		assert.LessOrEqual(t, utf8.RuneCountInString(contents[0]), maxDiscordMessageLength)
+		assert.True(t, strings.HasPrefix(contents[0], "**coder**\n"+question+"\n\n1. Plan 01:"))
+		assert.Contains(t, contents[0], "… and ")
+		assert.True(t, strings.HasSuffix(contents[0], " more"))
+	})
 }

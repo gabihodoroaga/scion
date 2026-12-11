@@ -25,24 +25,64 @@ import tseslint from 'typescript-eslint';
 
 const tsconfigRootDir = import.meta.dirname;
 
-// Full-page navigations go through loadPage() or navigateTo() in
-// src/client/navigation.ts (ptone/scion#5535): writing a path to
-// window.location (href, assign, replace) directly drops the base path the
-// UI needs when served under a proxy prefix. Any write is flagged, not only
-// a literal absolute path, since the target is often built elsewhere.
+// Matches a MemberExpression property written as `.foo`, `['foo']`, or ``[`foo`]``.
+const prop = (prefix, match) => [
+  `[${prefix}.name=${match}]`,
+  `[${prefix}.value=${match}]`,
+  `[${prefix}.type="TemplateLiteral"][${prefix}.quasis.length=1][${prefix}.quasis.0.value.cooked=${match}]`,
+];
+
+const locationWriteProps = '/^(href|pathname|search|hash)$/';
+const locationCallProps = '/^(assign|replace)$/';
+const locationGlobalObjects = '/^(window|document|globalThis|self)$/';
+const windowGlobalObjects = '/^(window|globalThis|self)$/';
+
+// Full-page navigations and new-tab opens go through loadPage(),
+// navigateTo(), or openInNewTab() in src/client/navigation.ts
+// (ptone/scion#5535, ptone/scion#5885): writing a path to window.location
+// (bare, href, pathname, search, hash, assign, replace) or calling
+// window.open() directly drops the base path the UI needs when served under
+// a proxy prefix. Any write or open is flagged, not only a literal absolute
+// path, since the target is often built elsewhere.
 // Used in several config blocks below: a later block's no-restricted-syntax
 // replaces an earlier one's, so each later block repeats these.
 const locationWriteRestrictions = [
   {
     selector: [
-      'AssignmentExpression[left.type="MemberExpression"][left.property.name="href"][left.object.name="location"]',
-      'AssignmentExpression[left.type="MemberExpression"][left.property.name="href"][left.object.property.name="location"]',
-      'AssignmentExpression[left.type="MemberExpression"][left.property.name="location"]',
-      'CallExpression[callee.type="MemberExpression"][callee.property.name=/^(assign|replace)$/][callee.object.name="location"]',
-      'CallExpression[callee.type="MemberExpression"][callee.property.name=/^(assign|replace)$/][callee.object.property.name="location"]',
+      'AssignmentExpression[left.type="Identifier"][left.name="location"]',
+      ...prop('left.property', '"location"').map(
+        (p) =>
+          `AssignmentExpression[left.type="MemberExpression"][left.object.name=${locationGlobalObjects}]${p}`
+      ),
+      ...prop('left.property', locationWriteProps).map(
+        (p) => `AssignmentExpression[left.type="MemberExpression"][left.object.name="location"]${p}`
+      ),
+      ...prop('left.object.property', '"location"').flatMap((objProp) =>
+        prop('left.property', locationWriteProps).map(
+          (p) => `AssignmentExpression[left.type="MemberExpression"]${objProp}${p}`
+        )
+      ),
+      ...prop('callee.property', locationCallProps).map(
+        (p) => `CallExpression[callee.type="MemberExpression"][callee.object.name="location"]${p}`
+      ),
+      ...prop('callee.object.property', '"location"').flatMap((objProp) =>
+        prop('callee.property', locationCallProps).map(
+          (p) => `CallExpression[callee.type="MemberExpression"]${objProp}${p}`
+        )
+      ),
     ].join(', '),
     message:
       'Use loadPage() (full page load) or navigateTo() (client-side) from client/navigation.js; a raw window.location write drops the base path.',
+  },
+  {
+    selector: prop('callee.property', '"open"')
+      .map(
+        (p) =>
+          `CallExpression[callee.type="MemberExpression"][callee.object.name=${windowGlobalObjects}]${p}`
+      )
+      .join(', '),
+    message:
+      'Use openInNewTab() from client/navigation.js; a raw window.open() call drops the base path on app URLs.',
   },
 ];
 
@@ -93,6 +133,7 @@ const componentTests = [
   'src/components/shared/agent-tree-view.test.ts',
   'src/components/shared/deep-active-element.test.ts',
   'src/components/terminal/terminal-pane.test.ts',
+  'src/components/terminal/terminal-keys.test.ts',
   'src/components/shared/header.test.ts',
   'src/components/shared/group-member-editor-membership.test.ts',
   'src/components/pages/onboarding.test.ts',
@@ -137,8 +178,17 @@ export default defineConfig([
     rules: sharedRules,
   },
 
-  // Checks the Playwright configs, so it needs their TS project.
-  project(['src/utils/playwright-forbid-only.test.ts'], './tsconfig.e2e-configs.json'),
+  // Checks the Playwright configs and shared Chromium launch helper, so they
+  // need their TS project.
+  project(
+    [
+      'playwright-chromium.ts',
+      'playwright.config.ts',
+      'src/utils/playwright-chromium.test.ts',
+      'src/utils/playwright-forbid-only.test.ts',
+    ],
+    './tsconfig.e2e-configs.json'
+  ),
   // Playwright suites. The suites that load src share one lint-only TS
   // project (e2e/tsconfig.eslint.json) so ESLint builds one program for
   // them, not one per suite. Each suite's tsconfig.json still owns its
@@ -146,26 +196,37 @@ export default defineConfig([
   // load src and keep their own project.
   project(
     [
+      'e2e/agent-create-secrets/*.ts',
+      'e2e/agent-graph/*.ts',
       'e2e/agent-store-count/*.ts',
       'e2e/artifacts-access/*.ts',
       'e2e/artifacts-agent-owned/*.ts',
       'e2e/artifacts-review/*.ts',
       'e2e/chat/*.ts',
+      'e2e/chat-decisions/*.ts',
+      'e2e/chat-reactions/*.ts',
+      'e2e/decision-retention/*.ts',
       'e2e/chat-file-preview/*.ts',
       'e2e/chat-mobile/*.ts',
       'e2e/chat-palette/*.ts',
+      'e2e/dialog-nested-popup/*.ts',
       'e2e/project-files-tabs/*.ts',
+      'e2e/project-members-mobile/*.ts',
+      'e2e/secret-request/*.ts',
+      'e2e/workspace-migration/*.ts',
       'e2e/terminal-entrypoints/*.ts',
       'e2e/terminal-hidden/*.ts',
       'e2e/terminal-pane/*.ts',
       'e2e/terminal-workspace/*.ts',
       'e2e/test-hub-banner/*.ts',
+      'e2e/maintenance-preflight/*.ts',
       'e2e/broker-area/*.ts',
       'e2e/test-identity-session/*.ts',
       'e2e/page-policy/*.ts',
       'e2e/iap-driver/*.ts',
       'e2e/iap-journey/*.ts',
       'e2e/harness-selftest/*.ts',
+      'e2e/inbox/*.ts',
       'e2e/async-create/*.ts',
       'e2e/client-main-stub.ts',
       'e2e/event-source-stub.ts',
@@ -175,6 +236,7 @@ export default defineConfig([
       'e2e/groups/*.ts',
       'e2e/harness/*.ts',
       'e2e/roles/*.ts',
+      'e2e/system-one/*.ts',
       'e2e/terminal-coordinator/*.ts',
       'e2e/tokens/*.ts',
     ],

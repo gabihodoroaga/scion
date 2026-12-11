@@ -79,7 +79,8 @@ func TestAgentDelete_PlacementPreCheckRefusesBeforeClaim(t *testing.T) {
 // The dispatcher backstop's refusal (here as rebuilt from another node's
 // dispatch row) is classified like a run mismatch: the delete fails as a
 // conflict and the row is kept, under force and for a best-effort
-// (created, no launch) dispatch too. The answer carries the refusal's code.
+// (created, no launch) dispatch too. The answer carries the refusal's code,
+// guidance, and pin details.
 func TestAgentDelete_PlacementBackstopRefusesUnderForceAndBestEffort(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -92,32 +93,55 @@ func TestAgentDelete_PlacementBackstopRefusesUnderForceAndBestEffort(t *testing.
 		{"created no launch (best-effort), force", state.PhaseCreated, "?force=true"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newRunMismatchFixture(t, "pg-del-"+uuid.NewString()[:8], tc.phase)
-			refusal := placementRefusalFor(f.agent)
-			f.client.answer = func(string) error { return refusal }
+			ctx := context.Background()
+			f := newFlatHubFixture(t, flatHubOpts{experimentOn: true, linkFlat: true})
+			client := &runMismatchDeleteClient{mockRuntimeBrokerClient: &mockRuntimeBrokerClient{}}
+			f.srv.SetDispatcher(NewHTTPAgentDispatcherWithClient(f.s, client, false, slog.Default()))
+			a := f.pinnedAgent(t, "pg-del-"+uuid.NewString()[:8], string(tc.phase))
+			_, err := f.s.SetAgentRunID(ctx, a.ID, "run-a", nil)
+			require.NoError(t, err)
+			a = mustGetAgent(t, f.s, a.ID)
 
-			r := f.del(t, tc.query)
+			// Simulate the executing node's backstop seeing a stale pin with
+			// distinct, non-empty pin and broker values.
+			refused := *a
+			refused.RuntimeBrokerID = f.legacy.ID
+			require.NotEmpty(t, refused.PinnedRuntimeBrokerID)
+			require.NotEmpty(t, refused.PinnedRuntimeTargetID)
+			require.NotEmpty(t, refused.RuntimeBrokerID)
+			require.NotEqual(t, refused.PinnedRuntimeBrokerID, refused.RuntimeBrokerID)
+			require.NotEqual(t, refused.PinnedRuntimeBrokerID, refused.PinnedRuntimeTargetID)
+			refusal := placementRefusalFor(&refused)
+			client.answer = func(string) error { return refusal }
+
+			r := waitDelete(t, deleteAsync(t, f.srv, "/api/v1/agents/"+a.ID+tc.query, nil), 10*time.Second)
 			require.Equal(t, http.StatusConflict, r.rec.Code, r.rec.Body.String())
-			code, details := errorBody(t, r.rec)
+			apiErr := decodeAPIError(t, r.rec.Body.Bytes()).Error
+			code, details := apiErr.Code, apiErr.Details
 			assert.Equal(t, ErrCodeRuntimeTargetPinStale, code, "the refusal's own code (ptone/scion#4958)")
-			assert.Equal(t, store.DeletionCodeConflict, details["deletionCode"])
-			assert.Contains(t, r.rec.Body.String(), "saved placement is inconsistent")
+			assert.Contains(t, apiErr.Message, "saved placement is inconsistent")
+			assert.Equal(t, refused.ID, details["agentId"])
+			assert.Equal(t, refused.PinnedRuntimeBrokerID, details["pinnedRuntimeBrokerId"])
+			assert.Equal(t, refused.PinnedRuntimeTargetID, details["pinnedRuntimeTargetId"])
+			assert.Equal(t, refused.RuntimeBrokerID, details["runtimeBrokerId"])
+			assert.Equal(t, store.DeletionCodePlacementConflict, details["deletionCode"])
 
-			got := mustGetAgent(t, f.store, f.agent.ID)
+			got := mustGetAgent(t, f.s, a.ID)
 			assert.True(t, got.DeletedAt.IsZero(), "the row is not finalized")
 			assert.Equal(t, store.DeletionStateFailed, got.DeletionState)
-			assert.Equal(t, store.DeletionCodeConflict, got.DeletionCode)
+			assert.Equal(t, store.DeletionCodePlacementConflict, got.DeletionCode)
 			assert.Equal(t, string(tc.phase), got.Phase, "the prior phase is restored")
-			assert.Equal(t, []string{"run-a"}, f.client.deleted(), "no previous-run delete after the refusal")
+			assert.Equal(t, []string{"run-a"}, client.deleted(), "no previous-run delete after the refusal")
 		})
 	}
 }
 
 // seedAbandonedDeletion puts agent id in deletion state st with an expired
-// lease and a running prior, as an engine that died would leave it.
+// lease and a running prior (including runIntent:running, ptone/scion#4961),
+// as an engine that died would leave it.
 func seedAbandonedDeletion(t *testing.T, s store.Store, id, st string) {
 	t.Helper()
-	seedAbandonedDeletionWithPrior(t, s, id, st, `{"phase":"running","activity":"working"}`)
+	seedAbandonedDeletionWithPrior(t, s, id, st, `{"phase":"running","activity":"working","runIntent":"running"}`)
 }
 
 // seedAbandonedDeletionWithPrior is seedAbandonedDeletion with the given
@@ -178,9 +202,9 @@ func TestAgentDelete_AbandonedDeletingRowRollsBack(t *testing.T) {
 	got := mustGetAgent(t, f.s, a.ID)
 	assert.True(t, got.DeletedAt.IsZero(), "the row is kept")
 	assert.Equal(t, store.DeletionStateFailed, got.DeletionState, "no longer stuck in deleting")
-	assert.Equal(t, store.DeletionCodeConflict, got.DeletionCode)
+	assert.Equal(t, store.DeletionCodePlacementConflict, got.DeletionCode)
 	assert.Equal(t, string(state.PhaseRunning), got.Phase, "the prior phase is restored, not stopping")
-	assert.Equal(t, store.RunIntentStopped, got.RunIntent, "the stop intent the abandoned engine recorded stays (the deletion prior keeps no intent)")
+	assert.Equal(t, store.RunIntentRunning, got.RunIntent, "the pre-delete running intent in DeletionPrior is restored (ptone/scion#4961)")
 }
 
 // The engine's check of the claimed snapshot is the only placement guard
@@ -202,7 +226,7 @@ func TestAgentDelete_SnapshotCheckGuardsDispatchShortcuts(t *testing.T) {
 		got := mustGetAgent(t, f.s, a.ID)
 		assert.True(t, got.DeletedAt.IsZero(), "the row is kept")
 		assert.Equal(t, store.DeletionStateFailed, got.DeletionState)
-		assert.Equal(t, store.DeletionCodeConflict, got.DeletionCode)
+		assert.Equal(t, store.DeletionCodePlacementConflict, got.DeletionCode)
 		assert.False(t, f.client.deleteCalled, "nothing is sent")
 		assert.Equal(t, int64(1), brokerReservationCount(t, f.s, f.legacy.ID), "the reservation is kept")
 	})
@@ -222,7 +246,7 @@ func TestAgentDelete_SnapshotCheckGuardsDispatchShortcuts(t *testing.T) {
 		got := mustGetAgent(t, f.s, a.ID)
 		assert.True(t, got.DeletedAt.IsZero(), "the row is kept")
 		assert.Equal(t, store.DeletionStateFailed, got.DeletionState)
-		assert.Equal(t, store.DeletionCodeConflict, got.DeletionCode)
+		assert.Equal(t, store.DeletionCodePlacementConflict, got.DeletionCode)
 		assert.False(t, f.client.deleteCalled, "nothing is sent")
 		assert.Equal(t, int64(1), brokerReservationCount(t, f.s, f.flat.ID), "the reservation is kept")
 	})
@@ -237,14 +261,15 @@ func TestAgentDelete_SnapshotCheckGuardsDispatchShortcuts(t *testing.T) {
 func TestAgentDelete_PinnedPlacementReadFailureNeverFinalizes(t *testing.T) {
 	boom := errors.New("injected broker read failure")
 	for _, tc := range []struct {
-		name      string
-		phase     string
-		prior     string
-		query     string
-		wantPhase string // the prior phase the rollback restores
+		name       string
+		phase      string
+		prior      string
+		query      string
+		wantPhase  string          // the prior phase the rollback restores
+		wantIntent store.RunIntent // the run intent after rollback
 	}{
-		{"force", string(state.PhaseStopping), `{"phase":"running","activity":"working"}`, "?force=true", string(state.PhaseRunning)},
-		{"best-effort", string(state.PhaseCreated), `{"phase":"created"}`, "", string(state.PhaseCreated)},
+		{"force", string(state.PhaseStopping), `{"phase":"running","activity":"working","runIntent":"running"}`, "?force=true", string(state.PhaseRunning), store.RunIntentRunning},
+		{"best-effort", string(state.PhaseCreated), `{"phase":"created"}`, "", string(state.PhaseCreated), store.RunIntentStopped},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -283,7 +308,7 @@ func TestAgentDelete_PinnedPlacementReadFailureNeverFinalizes(t *testing.T) {
 			assert.Equal(t, store.DeletionStateFailed, got.DeletionState, "rolled back, not left deleting or abandoned")
 			assert.Equal(t, store.DeletionCodeRuntimeError, got.DeletionCode)
 			assert.Equal(t, tc.wantPhase, got.Phase, "the prior phase is restored")
-			assert.Equal(t, store.RunIntentStopped, got.RunIntent, "the stop intent the abandoned engine recorded stays")
+			assert.Equal(t, tc.wantIntent, got.RunIntent, "the pre-delete run intent is restored when present in DeletionPrior")
 			assert.Equal(t, int64(1), brokerReservationCount(t, f.s, f.legacy.ID), "the reservation is kept")
 		})
 	}
@@ -326,7 +351,7 @@ func TestEnvGatherRecreate_PlacementPreCheckBeforeIntent(t *testing.T) {
 	body := map[string]interface{}{"name": a.Name, "projectId": f.project.ID, "template": "claude", "gatherEnv": true, "cleanupMode": "force"}
 	rec := doRequest(t, f.srv, http.MethodPost, "/api/v1/agents", body)
 	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
-	code, _ := errorBody(t, rec)
+	code := decodeAPIError(t, rec.Body.Bytes()).Error.Code
 	assert.Equal(t, ErrCodeRuntimeTargetPinStale, code)
 	assert.False(t, f.client.deleteCalled, "nothing is dispatched")
 	after := mustGetAgent(t, f.s, a.ID)
@@ -388,7 +413,7 @@ func TestEnvGatherRecreate_PlacementRefusalNotOverriddenByForce(t *testing.T) {
 			}
 			rec2 := doRequest(t, srv, http.MethodPost, "/api/v1/agents", body)
 			require.Equal(t, http.StatusConflict, rec2.Code, rec2.Body.String())
-			code, _ := errorBody(t, rec2)
+			code := decodeAPIError(t, rec2.Body.Bytes()).Error.Code
 			assert.Equal(t, ErrCodeRuntimeTargetPinStale, code)
 			_, err := st.GetAgent(ctx, oldID)
 			require.NoError(t, err, "the provisioning row is kept")

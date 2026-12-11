@@ -31,6 +31,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -71,10 +72,42 @@ const (
 // ErrExperimentOff refuses to start while hub.conduit is off.
 var ErrExperimentOff = errors.New("--role relay requires the hub.conduit experiment; turn it on in the hub's settings")
 
+// ErrHubSchemaNotPresent refuses to start when the database has not been
+// migrated by a hub yet (relays never migrate the schema).
+var ErrHubSchemaNotPresent = errors.New("hub schema not present: start or upgrade the hubs first")
+
+// pgUndefinedTable is the PostgreSQL SQLSTATE for a missing relation (table).
+const pgUndefinedTable = "42P01"
+
+// isMissingRelationError reports whether err indicates the hub schema's
+// tables do not exist yet: PostgreSQL SQLSTATE 42P01 (via SQLState() or
+// formatted error text) or SQLite's "no such table".
+func isMissingRelationError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var sqlErr interface{ SQLState() string }
+	if errors.As(err, &sqlErr) {
+		return sqlErr.SQLState() == pgUndefinedTable
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "SQLSTATE "+pgUndefinedTable) ||
+		strings.Contains(msg, "no such table")
+}
+
 // ExperimentSource reads whether hub.conduit is on, resolved as the hub
 // resolves it.
 type ExperimentSource interface {
 	ConduitEnabled(ctx context.Context) (bool, error)
+}
+
+// StartupExperimentSource is optionally implemented by an ExperimentSource
+// that distinguishes a freshly migrated, unseeded database from an
+// initialized hub where hub.conduit is off. When implemented, startup calls
+// ConduitEnabledAtStartup instead of ConduitEnabled; a non-nil error (such
+// as an unseeded hub_settings table) is retried until StartupDeadline.
+type StartupExperimentSource interface {
+	ConduitEnabledAtStartup(ctx context.Context) (bool, error)
 }
 
 // Config configures a separate relay. There is deliberately no session
@@ -162,6 +195,10 @@ type Config struct {
 	Clock clock.Clock
 	// Logger defaults to slog.Default().
 	Logger *slog.Logger
+	// testInternalConnState, when set by tests, is installed as ConnState on
+	// the internal HTTP listener so shutdown tests can sever raw connections
+	// immediately on return to model os.Exit.
+	testInternalConnState func(net.Conn, http.ConnState)
 }
 
 func (c *Config) validate() error {
@@ -232,13 +269,18 @@ type Server struct {
 	internal *http.Server
 }
 
-// waitExperiment checks hub.conduit at startup: off refuses to start; an
-// unreadable setting is retried every StartupRetry until StartupDeadline
-// has passed on cfg.Clock, then fails.
+// waitExperiment checks hub.conduit at startup: off refuses to start; a
+// missing hub schema (SQLSTATE 42P01 / no such table) fails fast; an
+// unreadable or not-yet-seeded setting is retried every StartupRetry until
+// StartupDeadline has passed on cfg.Clock, then fails.
 func waitExperiment(ctx context.Context, cfg *Config) error {
+	read := cfg.Experiment.ConduitEnabled
+	if s, ok := cfg.Experiment.(StartupExperimentSource); ok {
+		read = s.ConduitEnabledAtStartup
+	}
 	deadline := cfg.Clock.Now().Add(cfg.StartupDeadline)
 	for {
-		on, err := cfg.Experiment.ConduitEnabled(ctx)
+		on, err := read(ctx)
 		switch {
 		case err == nil && on:
 			return nil
@@ -249,6 +291,12 @@ func waitExperiment(ctx context.Context, cfg *Config) error {
 		// reported as a missed deadline: the caller gets ctx's error.
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
+		}
+		// A missing relation (empty, unmigrated database) is not a
+		// transient error; fail fast with an actionable message since
+		// relays never migrate the schema.
+		if isMissingRelationError(err) {
+			return fmt.Errorf("conduit relay: %w: %w", ErrHubSchemaNotPresent, err)
 		}
 		left := deadline.Sub(cfg.Clock.Now())
 		if left <= 0 {
@@ -317,7 +365,7 @@ func Start(ctx context.Context, cfg Config) (*Server, error) {
 	// listener's header timeout and size limit; admission is the same
 	// code path (relayrole.Role), with the ingress arrival.
 	var currentRole atomic.Pointer[relayrole.Role]
-	s.internal = &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	s.internal = &http.Server{ReadHeaderTimeout: 10 * time.Second, ConnState: cfg.testInternalConnState, Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		r := current.Load()
 		if r == nil {
 			http.Error(w, "conduit relay not running", http.StatusServiceUnavailable)

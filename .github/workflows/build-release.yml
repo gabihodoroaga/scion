@@ -27,6 +27,10 @@ on:
         description: 'Git ref (tag) to build'
         required: true
         type: string
+    secrets:
+      HOMEBREW_SCION_TOKEN:
+        description: 'Homebrew tap and ghcr token; the called jobs read it from the homebrew environment, which takes precedence over the passed value'
+        required: false
 
 # Fork guard: forks (e.g. ptone/scion) mirror upstream tags, so without this every
 # upstream tag push would also run this pipeline on the fork, publishing a fork
@@ -35,8 +39,31 @@ on:
 # skip propagation through `needs`. Same repository guard as build-nightly.yml (applied to every job here). When called
 # via workflow_call, `github` is the caller's context, so upstream callers still run.
 jobs:
+  check-downgrade-floor:
+    name: Check DowngradeFloor
+    runs-on: ubuntu-latest
+    if: github.repository == 'GoogleCloudPlatform/scion'
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify DowngradeFloor is not dated after release
+        env:
+          REF: ${{ inputs.ref || github.ref }}
+        run: |
+          set -euo pipefail
+          TAG="${REF#refs/tags/}"
+          ./scripts/release/check-downgrade-floor.sh "$TAG"
+
   build:
     name: Build Multi-Arch Binaries
+    needs: check-downgrade-floor
     runs-on: ubuntu-latest
     if: github.repository == 'GoogleCloudPlatform/scion'
     permissions:
@@ -132,8 +159,14 @@ jobs:
           BUILD_TIME=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
           PKG="github.com/GoogleCloudPlatform/scion/pkg/version"
           LDFLAGS="-X ${PKG}.Commit=${COMMIT} -X ${PKG}.BuildTime=${BUILD_TIME} -X ${PKG}.Version=${VERSION}"
+          # sciontool keeps its version in its own package; flags match
+          # image-build/scion-base/Dockerfile so the release asset and the
+          # image's sciontool are built the same way.
+          TOOL_PKG="github.com/GoogleCloudPlatform/scion/cmd/sciontool/commands"
+          TOOL_LDFLAGS="-s -w -X ${TOOL_PKG}.Commit=${COMMIT} -X ${TOOL_PKG}.BuildTime=${BUILD_TIME} -X ${TOOL_PKG}.Version=${VERSION}"
 
           echo "ldflags=${LDFLAGS}" >> "$GITHUB_OUTPUT"
+          echo "sciontool_ldflags=${TOOL_LDFLAGS}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Build binary
@@ -177,8 +210,49 @@ jobs:
           path: ${{ matrix.output }}.${{ matrix.archive || 'tar.gz' }}
           if-no-files-found: error
 
+      # sciontool runs inside agent containers only, so it ships for Linux.
+      # It lets image builds install the release binary instead of compiling
+      # it (ptone/scion#9047). It must be built without cgo: sciontool init drops capabilities on every thread
+      # with syscall.AllThreadsSyscall, which fails in a cgo binary, and
+      # assert-no-cgo.sh enforces that here as it does in scion-base.
+      - name: Build sciontool
+        if: matrix.goos == 'linux'
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: 0
+          TOOL_LDFLAGS: ${{ steps.version.outputs.sciontool_ldflags }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-sciontool
+          go build -tags no_embed_web -ldflags "${TOOL_LDFLAGS}" -o dist-sciontool/sciontool ./cmd/sciontool
+          bash image-build/lib/assert-no-cgo.sh dist-sciontool/sciontool
+          tar -czvf "sciontool-${GOOS}-${GOARCH}.tar.gz" -C dist-sciontool sciontool
+
+      - name: Verify sciontool version
+        if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          OUT=$(cd "${RUNNER_TEMP:?}" && "${GITHUB_WORKSPACE:?}/dist-sciontool/sciontool" version)
+          printf '%s\n' "$OUT"
+          if [[ "$OUT" != "sciontool version ${VERSION:?}"$'\n'* ]]; then
+            echo "::error::Built sciontool does not report version '${VERSION}'."
+            exit 1
+          fi
+
+      - name: Upload sciontool artifact
+        if: matrix.goos == 'linux'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sciontool-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: sciontool-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz
+          if-no-files-found: error
+
   build-plugins:
     name: Build Plugin Binaries
+    needs: check-downgrade-floor
     runs-on: ubuntu-latest
     if: github.repository == 'GoogleCloudPlatform/scion'
     permissions:
@@ -284,7 +358,7 @@ jobs:
     runs-on: ubuntu-latest
     if: github.repository == 'GoogleCloudPlatform/scion'
     permissions:
-      contents: write    # Needs to create releases and push branches
+      contents: write    # Needs to create the draft release
     outputs:
       channel: ${{ steps.channel.outputs.channel }}
       tag: ${{ steps.channel.outputs.tag }}
@@ -297,6 +371,9 @@ jobs:
           # in the same channel. Blobless: only refs and commits are needed.
           fetch-depth: 0
           filter: blob:none
+          # This job only reads git history; publish-release pushes the
+          # channel branch.
+          persist-credentials: false
 
       - name: Determine release channel
         id: channel
@@ -378,10 +455,11 @@ jobs:
       - name: Generate checksums
         working-directory: release
         run: |
-          # Cover every published asset (scion-* binaries and scion-plugin-*
-          # binaries) with a single checksums file so deploy tooling can
-          # verify a download before extracting/installing it. Sort for a
-          # stable, reviewable diff between releases.
+          # Cover every published asset (scion-* binaries, sciontool-linux-*
+          # binaries and scion-plugin-* binaries) with a single checksums
+          # file so deploy tooling can verify a download before
+          # extracting/installing it. Sort for a stable, reviewable diff
+          # between releases.
           #
           # Write the sums outside this directory, then move them in: with
           # `> SHA256SUMS` the shell can create the empty file before the `*`
@@ -397,7 +475,11 @@ jobs:
         with:
           tag_name: ${{ steps.channel.outputs.tag }}
           files: release/*
-          draft: false
+          # Created as a draft with every asset, then published by
+          # publish-release after the docs snapshot is attached: with release
+          # immutability enabled, a published release cannot gain assets
+          # (docs/release-process.md, "Immutable releases").
+          draft: true
           prerelease: ${{ steps.channel.outputs.prerelease == 'true' }}
           name: ${{ steps.channel.outputs.tag }}
           # Both empty (unset) for nightly releases, whose notes step is
@@ -407,12 +489,58 @@ jobs:
           previous_tag: ${{ steps.notes.outputs.previous_tag }}
           generate_release_notes: true
 
+  # Publish the draft once its assets and docs snapshot are attached. It runs
+  # even when the docs snapshot failed, so a docs problem never leaves the
+  # release unpublished; with release immutability that release then has no
+  # docs tarball (docs/release-process.md, "Immutable releases").
+  publish-release:
+    name: Publish GitHub Release
+    needs: [release, publish-docs-snapshot]
+    runs-on: ubuntu-latest
+    if: ${{ !cancelled() && github.repository == 'GoogleCloudPlatform/scion' && needs.release.result == 'success' }}
+    permissions:
+      contents: write    # Needs to publish the release and push the channel branch
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - name: Warn on docs snapshot failure
+        if: needs.publish-docs-snapshot.result != 'success'
+        env:
+          RESULT: ${{ needs.publish-docs-snapshot.result }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          echo "::warning::Docs snapshot for ${TAG} did not succeed (${RESULT}); publishing without it."
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          CHANNEL: ${{ needs.release.outputs.channel }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          IS_DRAFT=$(gh release view "$TAG" --json isDraft --jq '.isDraft')
+          if [[ "$IS_DRAFT" != "true" ]]; then
+            echo "Release ${TAG} is already published."
+            exit 0
+          fi
+          # Stable releases become "latest"; prereleases never do.
+          if [[ "$CHANNEL" == "stable" ]]; then
+            gh release edit "$TAG" --draft=false --latest
+          else
+            gh release edit "$TAG" --draft=false --latest=false
+          fi
+          echo "Published release ${TAG}" >> "$GITHUB_STEP_SUMMARY"
+
       - name: Update channel branch
         continue-on-error: true
         id: branch-update
         env:
-          CHANNEL: ${{ steps.channel.outputs.channel }}
-          TAG: ${{ steps.channel.outputs.tag }}
+          CHANNEL: ${{ needs.release.outputs.channel }}
+          TAG: ${{ needs.release.outputs.tag }}
         run: |
           if [[ "$CHANNEL" == "stable" ]]; then
             BRANCH="stable"
@@ -427,8 +555,8 @@ jobs:
       - name: Warn on branch update failure
         if: steps.branch-update.outcome == 'failure'
         env:
-          CHANNEL: ${{ steps.channel.outputs.channel }}
-          TAG: ${{ steps.channel.outputs.tag }}
+          CHANNEL: ${{ needs.release.outputs.channel }}
+          TAG: ${{ needs.release.outputs.tag }}
         run: |
           if [[ "$CHANNEL" == "stable" ]]; then
             BRANCH="stable"
@@ -441,7 +569,7 @@ jobs:
 
   update-manifest:
     name: Update LATEST.json
-    needs: release
+    needs: [release, publish-release]
     runs-on: ubuntu-latest
     if: github.repository == 'GoogleCloudPlatform/scion'
     permissions:
@@ -552,16 +680,41 @@ jobs:
             echo "::warning::Failed to merge ${PR_URL} after retries. Manual merge required."
           fi
 
-  # Preview releases only: build the homebrew-scion images and update the
-  # tap formula. The called jobs read HOMEBREW_SCION_TOKEN from the
-  # "homebrew" environment, so no secret is passed here; they skip with a
-  # notice when it is not set.
+  publish-docs-snapshot:
+    name: Publish Docs Snapshot
+    needs: release
+    if: github.repository == 'GoogleCloudPlatform/scion'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/docs-snapshot.yml
+    with:
+      tag: ${{ needs.release.outputs.tag }}
+      # The release is still a draft here; publish-release publishes it
+      # after this upload.
+      draft: true
+
+  # Stable, release-candidate, and preview releases (skip nightly): publish
+  # the ghcr.io/homebrew-scion container images, and for preview releases
+  # only, update the homebrew-scion tap formula (publish_formula is true
+  # only when channel == 'preview'). The called jobs read
+  # HOMEBREW_SCION_TOKEN from the "homebrew" environment, but a reusable
+  # workflow sees an environment secret only when its caller passes that
+  # secret, at every level of nesting. So this call passes it by name (the
+  # environment's value takes precedence over the passed one), and so must
+  # any caller of this workflow on the stable, rc, or preview path (today
+  # none: weekly previews and tag promotions start this workflow from the
+  # tag push, see build-preview-weekly.yml). Without it the secret resolves
+  # to an empty string and the gate job fails. Passing it by name, not with
+  # `secrets: inherit`, keeps every other secret out of the called workflow.
   publish-homebrew:
     name: Publish to Homebrew
-    needs: release
-    if: github.repository == 'GoogleCloudPlatform/scion' && needs.release.outputs.channel == 'preview'
+    needs: [release, publish-release]
+    if: github.repository == 'GoogleCloudPlatform/scion' && (needs.release.outputs.channel == 'preview' || needs.release.outputs.channel == 'rc' || needs.release.outputs.channel == 'stable')
     permissions:
       contents: read     # The called jobs only check out code
     uses: ./.github/workflows/publish-homebrew.yml
+    secrets:
+      HOMEBREW_SCION_TOKEN: ${{ secrets.HOMEBREW_SCION_TOKEN }}  # see above
     with:
       tag: ${{ needs.release.outputs.tag }}
+      publish_formula: ${{ needs.release.outputs.channel == 'preview' }}

@@ -22,6 +22,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/projectfs"
+	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/firewallpolicy"
 )
 
 type RunConfig struct {
@@ -34,19 +35,36 @@ type RunConfig struct {
 	RepoRoot           string
 	ContainerWorkspace string // The container-side workspace path (e.g., /workspace or /repo-root/.scion/agents/foo/workspace)
 	Env                []string
-	ResolvedSecrets    []api.ResolvedSecret
-	Volumes            []api.VolumeMount
-	Labels             map[string]string
-	Annotations        map[string]string
-	ResolvedAuth       *api.ResolvedAuth
-	Harness            api.Harness
-	Task               string
-	CommandArgs        []string
-	Resume             bool
-	TelemetryEnabled   bool
-	Resources          *api.ResourceSpec
-	Kubernetes         *api.KubernetesConfig
-	GitClone           *api.GitCloneConfig
+	// HookWithheldEnv lists environment variable names in Env whose broker-side
+	// winning value came from a harness-config layer (bundle env, settings/profile
+	// harness_configs.<name>.env, no-auth-env.yaml, or legacy bundle keys), plus
+	// any explicit withheld names. Each runtime tracks these together with
+	// Harness.GetEnv() and all non-harness-config layers during its own container
+	// env assembly and emits the final winning withheld set authoritatively via
+	// envpolicy.HookWithheldEnvVar.
+	HookWithheldEnv []string
+	ResolvedSecrets []api.ResolvedSecret
+	Volumes         []api.VolumeMount
+	Labels          map[string]string
+	Annotations     map[string]string
+	// RunDeadline is the absolute UTC deadline for the broker-side max_duration
+	// backstop (ptone/scion#9372). Zero when the backstop is not enabled for
+	// this launch or no positive effective max_duration applies.
+	RunDeadline time.Time
+	// RunDeadlineDuration is the total wall-clock budget (effective
+	// max_duration + api.DurationBackstopTotalGrace) used to set Kubernetes
+	// pod.Spec.ActiveDeadlineSeconds when RunDeadline is set.
+	RunDeadlineDuration time.Duration
+	ResolvedAuth        *api.ResolvedAuth
+	Harness             api.Harness
+	Task                string
+	CommandArgs         []string
+	Resume              bool
+	Persistence         api.Persistence // from the dispatch; ephemeral only where HasEphemeralPersistenceSupport (ptone/scion#7780)
+	TelemetryEnabled    bool
+	Resources           *api.ResourceSpec
+	Kubernetes          *api.KubernetesConfig
+	GitClone            *api.GitCloneConfig
 	// AgentOwnWorkspace marks Workspace as the agent's own directory
 	// (<agent dir>/workspace: its worktree or private checkout), as the
 	// broker decided from its own paths. That workspace's .scion is the
@@ -85,7 +103,13 @@ type RunConfig struct {
 	// override can point the *agent's own* hub calls at a different value,
 	// but must never widen the egress allowlist to match it.
 	TrustedHubEndpoint string
-	SharedDirs         []api.SharedDir
+	// InitFirewall is the operator-authoritative egress firewall policy
+	// (extra allowed domains and SSH opt-in) passed only into the
+	// netns-setup container's argv when SCION_INIT_FIREWALL is effective.
+	// Set only from operator-controlled broker/hub configuration, never
+	// from Env, templates, harness-configs, or secrets.
+	InitFirewall firewallpolicy.Policy
+	SharedDirs   []api.SharedDir
 	// SharedDirStorage holds the resolved shared-dir mounts when the
 	// broker's shared-dir Layout is on a shared backend (nfs,
 	// gke-shared-volume or cloudrun-volume; design fs-cleanup §P2): every
@@ -93,13 +117,34 @@ type RunConfig struct {
 	// independent of WorkspaceBackendName/NFS* above, which describe
 	// workspace storage only. Nil means the local backend: shared dirs use
 	// the local layout (on Kubernetes, one claim per shared dir).
-	SharedDirStorage     *SharedDirRealization
-	BrokerMode           bool
+	SharedDirStorage *SharedDirRealization
+	// AppSnapshot carries the bound Scion Application snapshot for Mode M2
+	// shared-backend mounts (Kubernetes and Cloud Run; design §4.5).
+	AppSnapshot *api.AppSnapshotMount
+	// AppSnapshotStorage describes the shared storage backend holding the
+	// Hub-materialized M2 snapshot tree ([<subPathRoot>/]apps/sha256-<hex>).
+	AppSnapshotStorage *SharedDirRealization
+	BrokerMode         bool
+	// OnMemoryRestored, when non-nil, is invoked by a runtime's Run(Resume=true)
+	// branch when it restores a checkpointed guest's memory snapshot in place
+	// without restarting the harness process (e.g. SubstrateRuntime with
+	// healthz == running). AgentManager.Start uses this to skip queuing a
+	// harness-restart deferred resume instruction on WakeForMessage wakes.
+	OnMemoryRestored func() `json:"-"`
+	// GitHubTokenInstallationOnly mirrors api.StartOptions.GitHubTokenInstallationOnly:
+	// when true, host-env ${VAR} expansion in agent-visible runtime paths (such as
+	// volume sources and targets) refuses blocked GitHub token env keys in addition
+	// to server-reserved names.
+	GitHubTokenInstallationOnly bool
+	// GitSSH carries the project's verified SSH key and pinned known_hosts from
+	// api.StartOptions.GitSSH for in-container staging (host tmpfs bind-mount /
+	// Kubernetes Secret volume; design §3.9.4). Held in memory only.
+	GitSSH               *api.ProvisionGitSSH `json:"-"`
 	NoAuth               bool
 	NoAuthMessage        string
 	NoAuthCommand        string
 	Debug                bool
-	MetadataInterception bool     // Add NET_ADMIN cap for iptables-based metadata server interception
+	MetadataInterception bool     // Configure runtime-managed iptables metadata server interception via netns-setup sidecar
 	ExtraHosts           []string // Extra /etc/hosts entries (e.g. "host.docker.internal:host-gateway")
 	NetworkMode          string   // Container network mode (e.g. "host" for --network=host)
 	Project              string   // Project name (e.g., "global" or "my-project")
@@ -126,14 +171,11 @@ type RunConfig struct {
 	// RuntimeName is set by the calling runtime adapter (docker/podman/apple)
 	// before invoking buildCommonRunArgs, e.g. via runtime.Name(). It gates
 	// runtime-specific choices in buildCommonRunArgs that cannot yet be
-	// applied uniformly across adapters: the narrowed read-only mount over
-	// the shared base repo's .git admin surface (config/hooks/info) for
-	// hub-native worktree-per-agent projects, which the broker-git worktree
-	// change currently applies to Docker ("docker") only, and the form and
-	// condition of the shared workspace .scion/agents mask for Apple
-	// ("container"). Docker and Apple set it; Podman leaves it empty. Code
-	// gating on this field must fail closed (i.e. skip the mount narrowing)
-	// for any value it does not explicitly recognize.
+	// applied uniformly across adapters, such as the --cap-drop NET_RAW drop
+	// and the form and condition of the shared workspace .scion/agents mask
+	// for Apple ("container"). Because the NET_RAW drop applies only when
+	// RuntimeName is "docker" or "podman", every adapter that calls
+	// buildCommonRunArgs must set it.
 	RuntimeName string
 
 	// WorkspaceBackendName is the name of the backend chosen by the workspace
@@ -149,6 +191,9 @@ type RunConfig struct {
 	// HomeStorage describes the NFS agent home. Set exactly when
 	// HomeStorageBackend is HomeStorageNFS.
 	HomeStorage *HomeStorageRealization
+	// HomeResetID is the latest home reset ID from home-reset.json, empty
+	// when none. NFS-home runtimes compare it to their persistent leaf.
+	HomeResetID string
 	// NFSUID and NFSGID are the stable, node-independent UID/GID for NFS-backed
 	// workspaces. Advertised as SCION_HOST_UID/GID when WorkspaceBackendName is "nfs"
 	// instead of os.Getuid()/os.Getgid(). Default 1000:1000 (design §9.1).
@@ -291,6 +336,12 @@ type RunConfig struct {
 	// harness-config's auth-candidate keys), even when nothing else set
 	// them.
 	SuppressedFallbackKeys []string
+
+	// Internal runtime-only staging fields (not part of the caller contract).
+	// gitSSHHostStagingDir is the broker-host tmpfs directory populated by
+	// Docker/Podman Run and bind-mounted read-only into the container so the
+	// private key never enters argv or container env.
+	gitSSHHostStagingDir string
 }
 
 // Checkpoint step names a runtime passes to RunConfig.Checkpoint (design
@@ -327,6 +378,8 @@ func launchStepMessage(step string) string {
 		return "running init containers"
 	case api.LaunchStepContainerCreate:
 		return "preparing the container (image pull, volume mounts)"
+	case api.LaunchStepImagePull:
+		return "pulling the image"
 	case api.LaunchStepContainerStart:
 		return "starting the container"
 	case api.LaunchStepHomeSync:
@@ -400,6 +453,28 @@ func (h launchHooks) progress(step string) {
 		return
 	}
 	h.progressFn(step, launchStepMessage(step))
+}
+
+type launchProgressKey struct{}
+
+// WithLaunchProgress attaches an async launch's Progress hook to ctx so
+// runtime calls made before Run (such as PullImage) can report launch steps.
+// A nil fn returns ctx unchanged.
+func WithLaunchProgress(ctx context.Context, fn func(step, message string)) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, launchProgressKey{}, fn)
+}
+
+// reportLaunchProgress reports step with its fixed launchStepMessage to the
+// Progress hook carried on ctx, if any.
+func reportLaunchProgress(ctx context.Context, step string) {
+	fn, _ := ctx.Value(launchProgressKey{}).(func(string, string))
+	if fn == nil {
+		return
+	}
+	fn(step, launchStepMessage(step))
 }
 
 // checkpoint is called immediately before a resource-creating call. A
@@ -554,7 +629,6 @@ type Runtime interface {
 	ImageID(ctx context.Context, image string) (string, error)
 	RemoveImage(ctx context.Context, image string) error
 	PullImage(ctx context.Context, image string) error
-	Sync(ctx context.Context, id string, direction SyncDirection) error
 	Exec(ctx context.Context, id string, cmd []string) (string, error)
 	// ExecWithStdin runs cmd with stdin piped from the given reader, instead
 	// of embedding data in the command's argv. Callers delivering secrets
@@ -573,13 +647,7 @@ type Runtime interface {
 	ExecUser() string
 }
 
-type SyncDirection string
-
 const (
-	SyncTo          SyncDirection = "to"
-	SyncFrom        SyncDirection = "from"
-	SyncUnspecified SyncDirection = ""
-
 	// LegacyAgentPhaseEnded is the historical terminal phase returned by some
 	// runtime list implementations before Scion standardized on stopped/error.
 	LegacyAgentPhaseEnded = "ended"

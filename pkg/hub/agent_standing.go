@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"sync"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
@@ -35,11 +36,6 @@ import (
 // capability site that an agent credential or an agent's schedule reaches
 // asks agentStanding before it acts; any absent value or failed lookup
 // refuses.
-
-// errAgentNotInStanding is the policy refusal returned by agentStanding. The
-// specific reason is carried by *standingDenial for audit and logs only;
-// callers map every refusal to the same response for their audience.
-var errAgentNotInStanding = errors.New("agent is not in good standing")
 
 // Standing reason codes. They appear in logs and audit records only, never
 // in a response body.
@@ -67,10 +63,10 @@ type standingDenial struct {
 }
 
 func (d *standingDenial) Error() string {
-	return fmt.Sprintf("%s: %s (agent %s)", errAgentNotInStanding.Error(), d.Reason, d.AgentID)
+	return fmt.Sprintf("%s: %s (agent %s)", authz.ErrAgentNotInStanding.Error(), d.Reason, d.AgentID)
 }
 
-func (d *standingDenial) Unwrap() error { return errAgentNotInStanding }
+func (d *standingDenial) Unwrap() error { return authz.ErrAgentNotInStanding }
 
 func denyStanding(reason, agentID, rootID string) error {
 	return &standingDenial{Reason: reason, AgentID: agentID, RootID: rootID}
@@ -167,14 +163,14 @@ func (s *Server) agentStanding(ctx context.Context, agentID string) error {
 	// Policy results are remembered for the request, and so is a refusal
 	// caused by the request context ending (ptone/scion#6012); any other
 	// fault is recomputed.
-	if memo != nil && (err == nil || errors.Is(err, errAgentNotInStanding) || stopped) {
+	if memo != nil && (err == nil || errors.Is(err, authz.ErrAgentNotInStanding) || stopped) {
 		memo.mu.Lock()
 		memo.results[agentID] = err
 		memo.mu.Unlock()
 	}
 	if err != nil {
 		switch {
-		case errors.Is(err, errAgentNotInStanding):
+		case errors.Is(err, authz.ErrAgentNotInStanding):
 			slog.Debug("agent standing refused", "agent_id", agentID, "reason", standingReason(err))
 		default:
 			logAuthzCheckFault(ctx, nil, "agent_standing", "agent standing lookup failed", err, "agent_id", agentID)
@@ -262,7 +258,11 @@ func (s *Server) evaluateStoredAgentStanding(ctx context.Context, agentID string
 }
 
 func (s *Server) evaluateAgentRowStandingFor(ctx context.Context, agent *store.Agent, allowDeleted bool, adm standingAdmission) error {
-	if s == nil || s.store == nil || s.authzService == nil {
+	return s.evaluateAgentRowStandingForWithStore(ctx, s.store, agent, allowDeleted, adm)
+}
+
+func (s *Server) evaluateAgentRowStandingForWithStore(ctx context.Context, st store.Store, agent *store.Agent, allowDeleted bool, adm standingAdmission) error {
+	if s == nil || st == nil || s.authzService == nil {
 		return errors.New("agent standing: hub not fully configured")
 	}
 	if agent == nil || agent.ID == "" {
@@ -275,7 +275,15 @@ func (s *Server) evaluateAgentRowStandingFor(ctx context.Context, agent *store.A
 	if agent.ProjectID == "" {
 		return denyStanding(standingReasonNoProject, agent.ID, "")
 	}
-	held, err := s.agentHeld(ctx, agent.ID)
+	var (
+		held bool
+		err  error
+	)
+	if st == s.store {
+		held, err = s.agentHeld(ctx, agent.ID)
+	} else {
+		held, err = st.HasActiveAgentHold(ctx, agent.ID)
+	}
 	if err != nil {
 		return fmt.Errorf("agent standing: hold lookup: %w", err)
 	}
@@ -283,17 +291,21 @@ func (s *Server) evaluateAgentRowStandingFor(ctx context.Context, agent *store.A
 		return denyStanding(standingReasonAgentHeld, agent.ID, "")
 	}
 
-	root, err := s.resolveChainRoot(ctx, s.store, agent, true)
+	root, err := s.resolveChainRoot(ctx, st, agent, true)
 	if err != nil {
 		return err
 	}
-	return s.rootUserAdmitted(ctx, root, agent.ProjectID, agent.ID, adm)
+	return s.rootUserAdmittedWithStore(ctx, st, root, agent.ProjectID, agent.ID, adm)
 }
 
 // rootUserAdmitted checks that rootID names an active user admitted to
 // projectID. agentID is only used in the refusal.
 func (s *Server) rootUserAdmitted(ctx context.Context, rootID, projectID, agentID string, adm standingAdmission) error {
-	user, err := s.store.GetUser(ctx, rootID)
+	return s.rootUserAdmittedWithStore(ctx, s.store, rootID, projectID, agentID, adm)
+}
+
+func (s *Server) rootUserAdmittedWithStore(ctx context.Context, st store.Store, rootID, projectID, agentID string, adm standingAdmission) error {
+	user, err := st.GetUser(ctx, rootID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return denyStanding(standingReasonRootMissing, agentID, rootID)
@@ -303,10 +315,10 @@ func (s *Server) rootUserAdmitted(ctx context.Context, rootID, projectID, agentI
 	if user == nil {
 		return denyStanding(standingReasonRootMissing, agentID, rootID)
 	}
-	if user.Status != store.UserStatusActive {
+	if !userAccountActive(user) {
 		return denyStanding(standingReasonRootInactive, agentID, rootID)
 	}
-	admitted, err := s.userAdmittedToProjectAs(ctx, s.store, user, projectID, adm, nil)
+	admitted, err := s.userAdmittedToProjectAs(ctx, st, user, projectID, adm, nil)
 	if err != nil {
 		return fmt.Errorf("agent standing: root user admission: %w", err)
 	}
@@ -323,9 +335,9 @@ func (s *Server) authzFor(st store.Store) *AuthzService {
 	if st == s.store || s.authzService == nil {
 		return s.authzService
 	}
-	svc := NewAuthzService(st, s.authzService.logger)
+	svc := NewAuthzService(st, s.authzService.Logger())
 	// Share the test-identity clamp's caches (user kind is immutable).
-	shareTestFixtureClampCache(svc.store, s.authzService.store)
+	shareTestFixtureClampCache(svc.Store(), s.authzService.Store())
 	return svc
 }
 
@@ -566,10 +578,11 @@ const agentSuspendedConflictMessage = "This agent is suspended. A hub admin can 
 // or not in good standing.
 func agentSuspendedRefusal(agentID string) *startRefusal {
 	return &startRefusal{
-		HTTPStatus: http.StatusConflict,
-		Code:       ErrCodeConflict,
-		Message:    agentSuspendedConflictMessage,
-		Details:    map[string]interface{}{"agentId": agentID},
+		HTTPStatus:      http.StatusConflict,
+		Code:            ErrCodeConflict,
+		Message:         agentSuspendedConflictMessage,
+		Details:         map[string]interface{}{"agentId": agentID},
+		StandingRefused: true,
 	}
 }
 
@@ -580,7 +593,7 @@ func standingStartRefusal(agentID string, err error) *startRefusal {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, errAgentNotInStanding) {
+	if errors.Is(err, authz.ErrAgentNotInStanding) {
 		return agentSuspendedRefusal(agentID)
 	}
 	return &startRefusal{
@@ -588,60 +601,6 @@ func standingStartRefusal(agentID string, err error) *startRefusal {
 		Code:       ErrCodeInternalError,
 		Message:    "could not verify the agent's standing",
 	}
-}
-
-// scheduledFireStanding refuses a scheduled event whose target agent is held
-// or whose authoring agent is not in good standing (ptone/scion#3433).
-// target is the message event's target agent, nil for an event with no
-// target (dispatch_agent). A user author is checked live by the event's own
-// authorization. A message event is refused with the one public scheduled
-// message refusal; the specific cause is logged.
-func (s *Server) scheduledFireStanding(ctx context.Context, evt store.ScheduledEvent, target *store.Agent) error {
-	refuse := func(cause string, err error) error {
-		slog.Warn("Scheduler: scheduled event refused at fire time",
-			"eventID", evt.ID, "eventType", evt.EventType, "projectID", evt.ProjectID,
-			"creator", evt.CreatedBy, "cause", cause, "error", err)
-		if target != nil {
-			return errScheduledMessageRefused
-		}
-		return fmt.Errorf("scheduled dispatch refused: %s", cause)
-	}
-	if target != nil {
-		held, err := s.agentHeld(ctx, target.ID)
-		if err != nil {
-			return refuse("target hold lookup failed", err)
-		}
-		if held {
-			return refuse("target agent is suspended", nil)
-		}
-	}
-	// The authoring principal is the event's recorded revision principal;
-	// CreatedBy (history) is checked too, so an agent named by either must
-	// be in good standing.
-	var authors []string
-	if init := s.scheduledInitiator(evt.InitiatorAttribution); !init.LegacyUnknown &&
-		init.PrincipalKind == store.DelegationPrincipalAgent && init.PrincipalID != "" {
-		authors = append(authors, init.PrincipalID)
-	}
-	if evt.CreatedBy != "" {
-		authors = append(authors, evt.CreatedBy)
-	}
-	for _, id := range authors {
-		creator, err := s.store.GetAgent(ctx, id)
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				continue
-			}
-			return refuse("author lookup failed", err)
-		}
-		if creator == nil {
-			continue
-		}
-		if err := s.agentStanding(ctx, creator.ID); err != nil {
-			return refuse("authoring agent is not in good standing", err)
-		}
-	}
-	return nil
 }
 
 // ErrAgentNotInStanding is returned by the dispatcher when the standing
@@ -700,7 +659,7 @@ func (s *Server) agentStandingForbidden(ctx context.Context, w http.ResponseWrit
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, errAgentNotInStanding) {
+	if errors.Is(err, authz.ErrAgentNotInStanding) {
 		Forbidden(w)
 	} else {
 		InternalError(w)
@@ -744,7 +703,8 @@ func (s *Server) agentSuspensionViews(ctx context.Context, agents []store.Agent)
 		for {
 			res, err := s.store.ListActiveAgentHoldsByProject(ctx, p, store.ListOptions{Limit: 500, Cursor: cursor})
 			if err != nil {
-				slog.Warn("agent suspension view: hold listing failed", "project_id", p, "error", err)
+				logAuthzCheckFault(ctx, nil, "agent_suspension_holds",
+					"agent suspension view: hold listing failed", err, "project_id", p)
 				break
 			}
 			for _, h := range res.Items {

@@ -111,8 +111,9 @@ func TestResolveImageTag_Layers(t *testing.T) {
 func TestImageTag_ExperimentGatesTheTag(t *testing.T) {
 	srv, _, ops := newTestDBServer(t)
 	setTestImageTagFileTier(t, ops, "v0.3.0", nil)
+	setImageTagExperiment(t, ops, false)
 
-	assert.Equal(t, "", srv.hubScopeImageTag(), "off by default: no tag")
+	assert.Equal(t, "", srv.hubScopeImageTag(), "off: no tag")
 	assert.Equal(t, "", srv.dispatchImageTagFor("", ""), "off: no dispatch tag")
 	short, resolved := srv.hubScopeImageRefs("scion-claude:latest", "ghcr.io/org")
 	assert.Equal(t, "scion-claude:latest", short)
@@ -197,7 +198,7 @@ func TestDispatchImageTagFor_Profile(t *testing.T) {
 func TestImageTag_VersionDefault(t *testing.T) {
 	srv, _, ops := newTestDBServer(t)
 
-	for _, v := range []string{"v0.3.0", "v0.3.0-preview.5", "v0.3.0-rc.1"} {
+	for _, v := range []string{"v0.3.0", "v0.3.0-preview.5", "v0.3.0-rc.1", "nightly-20261117"} {
 		setTestVersion(t, v)
 		assert.Equal(t, v, srv.hubScopeImageTag(), "a release build uses its version: %s", v)
 		assert.Equal(t, v, srv.dispatchImageTagFor("", ""), "dispatch carries the version: %s", v)
@@ -207,7 +208,7 @@ func TestImageTag_VersionDefault(t *testing.T) {
 	assert.Equal(t, "scion-claude:v0.3.0-preview.5", short)
 	assert.Equal(t, "ghcr.io/homebrew-scion/scion-claude:v0.3.0-preview.5", resolved)
 
-	for _, v := range []string{"", "dev", "nightly-20261105", "v0.3.0-dirty", "v0.0.0-20261108002803-39f9e3d31e76"} {
+	for _, v := range []string{"", "dev", "v0.3.0-dirty", "v0.0.0-20261108002803-39f9e3d31e76"} {
 		setTestVersion(t, v)
 		assert.Equal(t, "", srv.hubScopeImageTag(), "not a release build, images keep latest: %q", v)
 		assert.Equal(t, "", srv.dispatchImageTagFor("", ""), "no dispatch tag: %q", v)
@@ -226,6 +227,7 @@ func TestImageTag_ExplicitValueWinsOverVersionDefault(t *testing.T) {
 	srv, _, ops := newTestDBServer(t)
 	setTestVersion(t, "v0.3.0")
 	setTestImageTagFileTier(t, ops, "latest", nil)
+	setImageTagExperiment(t, ops, false)
 	assert.Equal(t, "", srv.hubScopeImageTag(), "a set value suppresses the default while the setting is off")
 	assert.Equal(t, "", srv.dispatchImageTagFor("", ""))
 
@@ -257,6 +259,7 @@ func TestLogImageTag_StartupAndChange(t *testing.T) {
 	buf := captureImageRegistrySlog(t)
 	srv, _, ops := newTestDBServer(t)
 	setTestImageTagFileTier(t, ops, "v0.3.0", nil)
+	setImageTagExperiment(t, ops, false)
 
 	srv.logImageTagIfChanged()
 	assert.Empty(t, buf.String(), "nothing before the startup line")
@@ -343,6 +346,7 @@ func TestLogImageTag_ExperimentOffLevel(t *testing.T) {
 			buf := captureImageRegistrySlog(t)
 			srv, _, ops := newTestDBServer(t)
 			setTestImageTagFileTier(t, ops, tt.top, tt.profiles)
+			setImageTagExperiment(t, ops, false)
 			if tt.managed != "" {
 				_, err := ops.Update(context.Background(), "profiles", json.RawMessage(tt.managed), "admin", -1, "managed")
 				require.NoError(t, err)
@@ -404,6 +408,7 @@ func requireImageTagExperimentDisabled(t *testing.T, rr *httptest.ResponseRecord
 func TestPutServerConfig_ImageTagNeedsExperiment(t *testing.T) {
 	ctx := context.Background()
 	srv, fake, ops := newTestDBServer(t)
+	setImageTagExperiment(t, ops, false)
 
 	rr := putServerConfigDB(t, srv, ops, `{"profiles":{"k8s":{"runtime":"kubernetes","image_tag":"v1"}}}`)
 	requireImageTagExperimentDisabled(t, rr)

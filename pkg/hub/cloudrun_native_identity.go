@@ -43,11 +43,6 @@ import (
 // nor mints a GCP token for it. The mint endpoints, the metadata emulator
 // and the SCION_METADATA_* env stay in place for every other agent.
 
-// cloudRunProfileType is the stored profile Type of a Cloud Run profile on
-// the runtimes.<entry>.cloudrun form, the only form that can report native
-// identity support.
-const cloudRunProfileType = "cloudrun"
-
 // envNativeCloudRun is the resolved-env marker of a start or restart the
 // hub decided native. Like every SCION_* key it is reserved
 // (secret.IsReservedEnvTarget) and never persisted from a resolved env
@@ -56,35 +51,7 @@ const envNativeCloudRun = "SCION_METADATA_NATIVE_CLOUDRUN"
 
 // msgGCPMintNativeIdentity is the refusal of a GCP token request from a
 // natively assigned agent. It names no account.
-const msgGCPMintNativeIdentity = "the hub does not issue GCP tokens for agents on this Cloud Run Instances profile; use the instance's metadata server"
-
-// cloudRunProfileReportsNativeIdentity reports whether p is a Cloud Run
-// profile (Type cloudrun) whose broker reported, at report version
-// cloudRunSAReportMinVersion or later, that it runs instances as the
-// identity in their dispatch. The report's age does not matter here: a
-// stale report that says so still means the hub withholds and refuses
-// GCP tokens.
-func cloudRunProfileReportsNativeIdentity(p *store.BrokerProfile) bool {
-	return p != nil &&
-		p.Type == cloudRunProfileType &&
-		p.MappingsReported &&
-		p.MappingsReportVersion >= cloudRunSAReportMinVersion &&
-		p.CloudRunNativeIdentity
-}
-
-// brokerRunsNativeCloudRun reports whether any of broker's profiles reports
-// native identity support (cloudRunProfileReportsNativeIdentity).
-func brokerRunsNativeCloudRun(broker *store.RuntimeBroker) bool {
-	if broker == nil {
-		return false
-	}
-	for i := range broker.Profiles {
-		if cloudRunProfileReportsNativeIdentity(&broker.Profiles[i]) {
-			return true
-		}
-	}
-	return false
-}
+const msgGCPMintNativeIdentity = "the hub does not issue GCP tokens for agents on Cloud Run Instances; use the instance's metadata server"
 
 // brokerProfileNativelyAssigns reports whether an agent on profileName on
 // broker is natively assigned (the caller checks the experiment):
@@ -117,13 +84,14 @@ func brokerProfileNativelyAssigns(broker *store.RuntimeBroker, profileName strin
 }
 
 // cloudRunNativeLive is the hub's decision, from its stored broker row,
-// whether agent is natively assigned at this moment: gateOn (the
-// hub.cloudrun_native_identity experiment) and brokerProfileNativelyAssigns
-// for the agent's broker and profile. With gateOn false it reads nothing.
-// An agent with no broker, or whose broker row is gone, is not natively
-// assigned; any other lookup error is returned, and callers refuse on it.
+// whether agent is natively assigned at this moment: true for any flat Cloud
+// Run broker (flatCloudRunBroker) regardless of gateOn, and otherwise gateOn
+// (the hub.cloudrun_native_identity experiment) and
+// brokerProfileNativelyAssigns for the agent's broker and profile. An agent
+// with no broker, or whose broker row is gone, is not natively assigned; any
+// other lookup error is returned, and callers refuse on it.
 func cloudRunNativeLive(ctx context.Context, st store.Store, gateOn bool, agent *store.Agent) (bool, error) {
-	if !gateOn || agent == nil || agent.RuntimeBrokerID == "" || st == nil {
+	if agent == nil || agent.RuntimeBrokerID == "" || st == nil {
 		return false, nil
 	}
 	broker, err := st.GetRuntimeBroker(ctx, agent.RuntimeBrokerID)
@@ -132,6 +100,12 @@ func cloudRunNativeLive(ctx context.Context, st store.Store, gateOn bool, agent 
 	}
 	if err != nil {
 		return false, err
+	}
+	if flatCloudRunBroker(broker) {
+		return true, nil
+	}
+	if !gateOn {
+		return false, nil
 	}
 	profileName := ""
 	if agent.AppliedConfig != nil {
@@ -217,11 +191,26 @@ func (d *HTTPAgentDispatcher) markCloudRunNative(ctx context.Context, agent *sto
 // (logged): either way the GCP token path stays closed until a later
 // confirmed stop or delete.
 func (d *HTTPAgentDispatcher) clearCloudRunNative(ctx context.Context, agent *store.Agent) {
-	if !agentRecordedNativeCloudRun(agent) || d.store == nil {
+	clearRecordedCloudRunNative(ctx, d.store, d.log, agent, "a confirmed stop or delete")
+}
+
+// clearRecordedCloudRunNative removes agent's recorded native decision
+// from its live row when the caller's copy shows one, and then from the
+// copy. after names the event that allows it, for the log. A copy with no
+// decision, or a nil store, writes nothing. A row that is gone or
+// soft-deleted (ErrNotFound) has nothing left to clear. Any other failure
+// is logged and leaves the decision set, so GCP tokens stay withheld.
+//
+// Callers are the hub's confirmed stop or delete (clearCloudRunNative),
+// the delete engine's best-effort finalize of an agent the broker never
+// provisioned (deletionEngine.clearNativeCloudRunBestEffort), and a
+// restore (restoreAgentTx).
+func clearRecordedCloudRunNative(ctx context.Context, st store.Store, log *slog.Logger, agent *store.Agent, after string) {
+	if !agentRecordedNativeCloudRun(agent) || st == nil {
 		return
 	}
-	if err := d.store.SetAgentNativeCloudRun(ctx, agent.ID, false); err != nil && !errors.Is(err, store.ErrNotFound) {
-		d.log.Warn("clearing the recorded Cloud Run identity after a confirmed stop or delete failed; GCP tokens stay withheld",
+	if err := st.SetAgentNativeCloudRun(ctx, agent.ID, false); err != nil && !errors.Is(err, store.ErrNotFound) {
+		log.Warn("clearing the recorded Cloud Run identity after "+after+" failed; GCP tokens stay withheld",
 			"agent_id", agent.ID, "error", err)
 		return
 	}

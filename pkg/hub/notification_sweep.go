@@ -17,6 +17,7 @@ package hub
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
@@ -45,13 +46,18 @@ func (s *Server) notificationDispatchSweepHandler() func(ctx context.Context) {
 		// with reason expired, including ones the query below never selects
 		// (a suspended subscriber, or one with no runtime broker), so none
 		// stays pending forever.
-		expired, err := s.store.ExpireStaleAgentNotifications(ctx, time.Now().Add(-notificationRetryMaxAge))
+		expired, err := s.store.ExpireStaleAgentNotifications(ctx, s.autoWakes.clock().Add(-notificationRetryMaxAge))
 		if err != nil {
 			s.agentLifecycleLog.Error("notification-dispatch-sweep: expiry failed", "error", err)
 		} else if expired > 0 {
 			s.agentLifecycleLog.Info("notification-dispatch-sweep: expired undelivered notifications",
 				"count", expired, "maxAge", notificationRetryMaxAge)
 		}
+
+		// Parked notifications of subscribers the hub suspended: wake them
+		// in the background (a primary dispatch's wake may have failed, or
+		// the hub restarted meanwhile); the drain after each wake delivers.
+		s.autoWakeParkedNotificationSubscribers(ctx)
 
 		notifs, err := s.store.GetUndispatchedAgentNotifications(ctx, "")
 		if err != nil {
@@ -430,6 +436,7 @@ func (nd *NotificationDispatcher) retryDispatch(ctx context.Context, notif *stor
 		nd.log.Debug("retry: subscriber is suspended, reverting claim",
 			"subscriberID", sub.SubscriberID, "notificationID", notif.ID)
 		nd.revertClaim(ctx, notif.ID)
+		nd.offerAutoWake(subscriber)
 		return retryNotAttempted, ""
 	}
 
@@ -470,6 +477,16 @@ func (nd *NotificationDispatcher) retryDispatch(ctx context.Context, notif *stor
 		nd.revertClaim(ctx, notif.ID)
 		return retryNotAttempted, ""
 	}
+	if !strings.EqualFold(notif.Status, "DELETED") && deletedOrDeleteHeld(watchedAgent) {
+		// Watched agent is soft-deleted or being deleted — drop non-DELETED
+		// state-change notices so subscribers do not receive stale notices
+		// after deletion (ptone/scion#11505).
+		nd.log.Info("retry: watched agent deleted or being deleted, leaving claimed",
+			"agentID", notif.AgentID, "notificationID", notif.ID,
+			"status", notif.Status, "deletion_state", watchedAgent.DeletionState)
+		nd.setOutcome(ctx, notif.ID, store.NotificationOutcomeFailed, store.NotificationReasonWatchedAgentGone)
+		return retryNotAttempted, ""
+	}
 
 	// 6. Build and deliver.
 	// N.B. notif.Status is already uppercase (set by storeAndDispatch).
@@ -490,8 +507,33 @@ func (nd *NotificationDispatcher) retryDispatch(ctx context.Context, notif *stor
 	attemptCtx, cancel := context.WithTimeout(ctx, retryDispatchAttemptTimeout)
 	defer cancel()
 	brokerID = subscriber.RuntimeBrokerID
-	nd.recordAttempt(ctx, notif.ID)
-	if err := dispatchWithBrokerRetry(attemptCtx, nd.messageLog, dispatcher, subscriber, notif.Message, false, structuredMsg); err != nil {
+	err = dispatchWithBrokerRetry(
+		attemptCtx,
+		nd.deliveryMarker(),
+		nd.messageLog,
+		dispatcher,
+		subscriber,
+		notif.Message,
+		false,
+		structuredMsg,
+		withBeforeBrokerAttempt(func() { nd.recordAttempt(ctx, notif.ID) }),
+	)
+	if err != nil {
+		var idleErr *errAgentIdleSuspending
+		if errors.As(err, &idleErr) {
+			nd.log.Debug("retry: subscriber is suspending or suspended, reverting claim",
+				"subscriberID", sub.SubscriberID, "notificationID", notif.ID)
+			nd.revertClaim(ctx, notif.ID)
+			nd.offerAutoWake(subscriber)
+			return retryNotAttempted, ""
+		}
+		var markErr *errDeliveryMarkFailed
+		if errors.As(err, &markErr) {
+			nd.log.Warn("retry: delivery mark failed before dispatch, reverting claim",
+				"notificationID", notif.ID, "subscriberID", sub.SubscriberID, "error", err)
+			nd.revertClaim(ctx, notif.ID)
+			return retryNotAttempted, ""
+		}
 		outcome = retryFailed
 		// ErrBrokerTimeout: deferred (unroutable) until the attempt timed out.
 		// DeadlineExceeded: the broker call itself ran out the attempt.

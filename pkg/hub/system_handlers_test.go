@@ -20,13 +20,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
@@ -97,6 +102,251 @@ func TestSystemStatus_NoUncheckedImagesPresent(t *testing.T) {
 			t.Errorf("status is missing %q: %s", key, rec.Body.String())
 		}
 	}
+}
+
+func TestSystemStatus_ImageTag(t *testing.T) {
+	srv, _ := testWorkstationServer(t)
+
+	setTestVersion(t, "v0.4.0-preview.3")
+	status := getWorkstationOnboardingStatus(t, srv)
+	assert.Equal(t, "v0.4.0-preview.3", status.ImageTag)
+
+	setTestVersion(t, "dev")
+	status = getWorkstationOnboardingStatus(t, srv)
+	assert.Equal(t, "", status.ImageTag)
+}
+
+func getWorkstationOnboardingStatus(t *testing.T, srv *Server) OnboardingStatus {
+	t.Helper()
+	rec := doWorkstationRequest(t, srv, http.MethodGet, "/api/v1/system/status", nil)
+	require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+	var status OnboardingStatus
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &status))
+	return status
+}
+
+// setupCLIWorkstation prepares a workstation server mirroring `scion server start`
+// before the web onboarding wizard has been opened: ~/.scion/settings.yaml exists
+// without server.auth identity fields, a local container runtime is reachable,
+// global harness configs are bootstrapped into the store, and the Hub's built-in
+// global system project is present when withGlobalProject is true.
+func setupCLIWorkstation(t *testing.T, withGlobalProject bool) (*Server, store.Store, string) {
+	t.Helper()
+	srv, s := testWorkstationServer(t)
+	srv.SetStorage(newMockStorage("test-bucket"))
+	ctx := context.Background()
+
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	globalDir := filepath.Join(tmpHome, ".scion")
+	require.NoError(t, os.MkdirAll(globalDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(globalDir, "settings.yaml"),
+		[]byte("schema_version: \"1\"\n"), 0o600))
+
+	restore := config.OverrideRuntimeDetection(
+		func(string) (string, error) { return "/usr/bin/docker", nil },
+		func(string, []string) error { return nil },
+	)
+	t.Cleanup(restore)
+
+	hcDir := writeHarnessConfigDirs(t, globalDir, "claude")
+	require.NoError(t, srv.BootstrapHarnessConfigsFromDir(ctx, hcDir))
+
+	if withGlobalProject {
+		require.NoError(t, srv.ensureEmbeddedGlobalProject(ctx))
+	}
+	return srv, s, globalDir
+}
+
+type projectSummaryFaultStore struct {
+	store.Store
+	fault *storeFaultSwitch
+}
+
+func (w projectSummaryFaultStore) ListProjectSummaries(ctx context.Context, f store.ProjectFilter, o store.ListOptions) (*store.ListResult[store.Project], error) {
+	if !w.fault.Active() {
+		return w.Store.ListProjectSummaries(ctx, f, o)
+	}
+	return nil, errors.New("database is locked")
+}
+
+// ptone/scion#7537: HasWorkspace excludes the Hub's built-in global project, and
+// Complete is satisfied when core workstation setup is ready and either web
+// identity is configured or a user project exists (e.g. CLI `scion init`).
+func TestSystemStatus_WorkspaceAndComplete(t *testing.T) {
+	t.Run("fresh install with only global project enters onboarding", func(t *testing.T) {
+		srv, _, _ := setupCLIWorkstation(t, true)
+
+		st := getWorkstationOnboardingStatus(t, srv)
+		assert.True(t, st.Initialized)
+		assert.False(t, st.IdentitySet)
+		assert.True(t, st.RuntimeOK)
+		assert.True(t, st.HarnessesSeeded)
+		assert.False(t, st.HasWorkspace, "built-in global project alone must not count as a user workspace")
+		assert.False(t, st.Complete, "fresh install without identity or user project must enter /onboarding")
+	})
+
+	t.Run("CLI-initialized workstation with user project skips onboarding", func(t *testing.T) {
+		srv, _, _ := setupCLIWorkstation(t, true)
+
+		reg := doWorkstationRequest(t, srv, http.MethodPost, "/api/v1/projects/register", map[string]interface{}{
+			"name":      "cli-repo",
+			"gitRemote": "https://github.com/example/cli-repo.git",
+		})
+		require.Equal(t, http.StatusOK, reg.Code, "register project: %s", reg.Body.String())
+
+		st := getWorkstationOnboardingStatus(t, srv)
+		assert.True(t, st.Initialized)
+		assert.False(t, st.IdentitySet)
+		assert.True(t, st.RuntimeOK)
+		assert.True(t, st.HarnessesSeeded)
+		assert.True(t, st.HasWorkspace)
+		assert.True(t, st.Complete, "CLI-created user project must satisfy onboarding completeness")
+	})
+
+	t.Run("user project created before global project still counts as workspace", func(t *testing.T) {
+		srv, _, _ := setupCLIWorkstation(t, false)
+
+		reg := doWorkstationRequest(t, srv, http.MethodPost, "/api/v1/projects/register", map[string]interface{}{
+			"name":      "older-cli-repo",
+			"gitRemote": "https://github.com/example/older-cli-repo.git",
+		})
+		require.Equal(t, http.StatusOK, reg.Code, "register project: %s", reg.Body.String())
+		// Create built-in global project afterwards so it sorts first under
+		// ListProjectSummaries's DESC created ordering.
+		require.NoError(t, srv.ensureEmbeddedGlobalProject(context.Background()))
+
+		st := getWorkstationOnboardingStatus(t, srv)
+		assert.True(t, st.HasWorkspace, "newer global project must not shadow an existing user project")
+		assert.True(t, st.Complete)
+	})
+
+	t.Run("user project with client-supplied global labels still counts as workspace", func(t *testing.T) {
+		srv, _, _ := setupCLIWorkstation(t, true)
+
+		reg := doWorkstationRequest(t, srv, http.MethodPost, "/api/v1/projects/register", map[string]interface{}{
+			"name": "labeled-user-project",
+			"labels": map[string]string{
+				store.LabelSystemProject: "true",
+				store.LabelGlobalProject: "true",
+			},
+		})
+		require.Equal(t, http.StatusOK, reg.Code, "register project: %s", reg.Body.String())
+
+		st := getWorkstationOnboardingStatus(t, srv)
+		assert.True(t, st.HasWorkspace, "client labels on a non-global slug do not make it the global project")
+		assert.True(t, st.Complete)
+	})
+
+	t.Run("wizard path with IdentitySet true and only global project stays Complete", func(t *testing.T) {
+		srv, _, _ := setupCLIWorkstation(t, true)
+
+		put := doWorkstationRequest(t, srv, http.MethodPut, "/api/v1/system/identity", map[string]interface{}{
+			"displayName": "Workstation Owner",
+			"email":       "owner@example.com",
+		})
+		require.Equal(t, http.StatusOK, put.Code, "put identity: %s", put.Body.String())
+
+		st := getWorkstationOnboardingStatus(t, srv)
+		assert.True(t, st.Initialized)
+		assert.True(t, st.IdentitySet)
+		assert.True(t, st.RuntimeOK)
+		assert.True(t, st.HarnessesSeeded)
+		assert.False(t, st.HasWorkspace, "skipping workspace step leaves only global project -> HasWorkspace false")
+		assert.True(t, st.Complete, "wizard completion with skipped workspace must stay Complete")
+	})
+
+	t.Run("user project does not mark Complete when required setup is missing", func(t *testing.T) {
+		t.Run("uninitialized settings", func(t *testing.T) {
+			srv, _, globalDir := setupCLIWorkstation(t, true)
+			reg := doWorkstationRequest(t, srv, http.MethodPost, "/api/v1/projects/register", map[string]interface{}{
+				"name":      "cli-repo",
+				"gitRemote": "https://github.com/example/cli-repo.git",
+			})
+			require.Equal(t, http.StatusOK, reg.Code)
+			require.NoError(t, os.Remove(filepath.Join(globalDir, "settings.yaml")))
+
+			st := getWorkstationOnboardingStatus(t, srv)
+			assert.False(t, st.Initialized)
+			assert.True(t, st.HasWorkspace)
+			assert.False(t, st.Complete)
+		})
+
+		t.Run("runtime unavailable", func(t *testing.T) {
+			srv, _, _ := setupCLIWorkstation(t, true)
+			reg := doWorkstationRequest(t, srv, http.MethodPost, "/api/v1/projects/register", map[string]interface{}{
+				"name":      "cli-repo",
+				"gitRemote": "https://github.com/example/cli-repo.git",
+			})
+			require.Equal(t, http.StatusOK, reg.Code)
+			restore := config.OverrideRuntimeDetection(
+				func(string) (string, error) { return "", errors.New("no runtime") },
+				func(string, []string) error { return errors.New("no runtime") },
+			)
+			t.Cleanup(restore)
+
+			st := getWorkstationOnboardingStatus(t, srv)
+			assert.False(t, st.RuntimeOK)
+			assert.True(t, st.HasWorkspace)
+			assert.False(t, st.Complete)
+		})
+
+		t.Run("harnesses not seeded", func(t *testing.T) {
+			srv, s := testWorkstationServer(t)
+			srv.SetStorage(newMockStorage("test-bucket"))
+			tmpHome := t.TempDir()
+			t.Setenv("HOME", tmpHome)
+			globalDir := filepath.Join(tmpHome, ".scion")
+			require.NoError(t, os.MkdirAll(globalDir, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(globalDir, "settings.yaml"),
+				[]byte("schema_version: \"1\"\n"), 0o600))
+			restore := config.OverrideRuntimeDetection(
+				func(string) (string, error) { return "/usr/bin/docker", nil },
+				func(string, []string) error { return nil },
+			)
+			t.Cleanup(restore)
+			require.NoError(t, srv.ensureEmbeddedGlobalProject(context.Background()))
+			require.NoError(t, s.CreateProject(context.Background(), &store.Project{
+				ID: "11111111-1111-4111-8111-111111111111", Name: "cli-repo", Slug: "cli-repo",
+			}))
+
+			st := getWorkstationOnboardingStatus(t, srv)
+			assert.False(t, st.HarnessesSeeded)
+			assert.True(t, st.HasWorkspace)
+			assert.False(t, st.Complete)
+		})
+
+		t.Run("store error listing projects", func(t *testing.T) {
+			srv, s := testWorkstationServer(t)
+			waitUserScopedDataSweep(t, srv)
+			_, fault := installStoreFault(t, srv, func(inner store.Store, f *storeFaultSwitch) projectSummaryFaultStore {
+				return projectSummaryFaultStore{Store: inner, fault: f}
+			})
+			srv.SetStorage(newMockStorage("test-bucket"))
+			ctx := context.Background()
+			tmpHome := t.TempDir()
+			t.Setenv("HOME", tmpHome)
+			globalDir := filepath.Join(tmpHome, ".scion")
+			require.NoError(t, os.MkdirAll(globalDir, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(globalDir, "settings.yaml"),
+				[]byte("schema_version: \"1\"\n"), 0o600))
+			restore := config.OverrideRuntimeDetection(
+				func(string) (string, error) { return "/usr/bin/docker", nil },
+				func(string, []string) error { return nil },
+			)
+			t.Cleanup(restore)
+			hcDir := writeHarnessConfigDirs(t, globalDir, "claude")
+			require.NoError(t, srv.BootstrapHarnessConfigsFromDir(ctx, hcDir))
+			require.NoError(t, s.CreateProject(ctx, &store.Project{
+				ID: "22222222-2222-4222-8222-222222222222", Name: "cli-repo", Slug: "cli-repo",
+			}))
+
+			fault.Arm()
+			st := getWorkstationOnboardingStatus(t, srv)
+			assert.False(t, st.HasWorkspace)
+			assert.False(t, st.Complete)
+		})
+	})
 }
 
 // ============================================================================
@@ -521,4 +771,285 @@ func TestFSList_DefaultsToHome(t *testing.T) {
 	if !found {
 		t.Error("expected 'subdir' in entries")
 	}
+}
+
+func TestSystemCheck_RuntimeDaemonReachability(t *testing.T) {
+	findRuntime := func(t *testing.T, results []DiagnosticResult) DiagnosticResult {
+		t.Helper()
+		for _, r := range results {
+			if r.Name == "runtime" {
+				return r
+			}
+		}
+		t.Fatalf("runtime diagnostic missing from results: %+v", results)
+		return DiagnosticResult{}
+	}
+
+	setupHome := func(t *testing.T) {
+		t.Helper()
+		tmpHome := t.TempDir()
+		t.Setenv("HOME", tmpHome)
+		globalDir := filepath.Join(tmpHome, ".scion")
+		require.NoError(t, os.MkdirAll(globalDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(globalDir, "settings.yaml"),
+			[]byte("schema_version: \"1\"\n"), 0o600))
+	}
+
+	t.Run("binary present and daemon reachable", func(t *testing.T) {
+		srv, _ := testWorkstationServer(t)
+		setupHome(t)
+		restore := config.OverrideRuntimeDetection(
+			func(bin string) (string, error) {
+				if bin == "docker" {
+					return "/usr/bin/docker", nil
+				}
+				return "", errors.New("not found")
+			},
+			func(bin string, args []string) error {
+				if bin == "docker" {
+					return nil
+				}
+				return errors.New("not found")
+			},
+		)
+		t.Cleanup(restore)
+
+		rec := doWorkstationRequest(t, srv, http.MethodGet, "/api/v1/system/check", nil)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var resp systemCheckResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+
+		rt := findRuntime(t, resp.Results)
+		assert.Equal(t, "pass", rt.Status)
+		assert.Equal(t, "detected runtime: docker", rt.Message)
+		assert.True(t, resp.Ready)
+	})
+
+	t.Run("binary present and daemon unreachable then re-checked after daemon starts", func(t *testing.T) {
+		srv, _ := testWorkstationServer(t)
+		setupHome(t)
+		daemonRunning := false
+		restore := config.OverrideRuntimeDetection(
+			func(bin string) (string, error) {
+				if bin == "docker" {
+					return "/usr/bin/docker", nil
+				}
+				return "", errors.New("not found")
+			},
+			func(bin string, args []string) error {
+				if bin != "docker" {
+					return errors.New("not found")
+				}
+				if len(args) == 1 && args[0] == "info" && !daemonRunning {
+					return errors.New("Cannot connect to the Docker daemon")
+				}
+				return nil
+			},
+		)
+		t.Cleanup(restore)
+
+		// First check: daemon stopped -> fail with actionable message and ready=false.
+		rec1 := doWorkstationRequest(t, srv, http.MethodGet, "/api/v1/system/check", nil)
+		require.Equal(t, http.StatusOK, rec1.Code, rec1.Body.String())
+		var resp1 systemCheckResponse
+		require.NoError(t, json.Unmarshal(rec1.Body.Bytes(), &resp1))
+
+		rt1 := findRuntime(t, resp1.Results)
+		assert.Equal(t, "fail", rt1.Status)
+		assert.Contains(t, rt1.Message, "docker daemon is not running")
+		assert.Contains(t, rt1.Message, "Re-check")
+		assert.False(t, resp1.Ready)
+
+		// Start daemon and re-check -> immediately reflects live state (no caching).
+		daemonRunning = true
+		rec2 := doWorkstationRequest(t, srv, http.MethodGet, "/api/v1/system/check", nil)
+		require.Equal(t, http.StatusOK, rec2.Code, rec2.Body.String())
+		var resp2 systemCheckResponse
+		require.NoError(t, json.Unmarshal(rec2.Body.Bytes(), &resp2))
+
+		rt2 := findRuntime(t, resp2.Results)
+		assert.Equal(t, "pass", rt2.Status)
+		assert.Equal(t, "detected runtime: docker", rt2.Message)
+		assert.True(t, resp2.Ready)
+	})
+
+	t.Run("no runtime binary present preserves existing error", func(t *testing.T) {
+		srv, _ := testWorkstationServer(t)
+		setupHome(t)
+		restore := config.OverrideRuntimeDetection(
+			func(string) (string, error) { return "", errors.New("not found") },
+			func(string, []string) error { return errors.New("not found") },
+		)
+		t.Cleanup(restore)
+
+		rec := doWorkstationRequest(t, srv, http.MethodGet, "/api/v1/system/check", nil)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var resp systemCheckResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+
+		rt := findRuntime(t, resp.Results)
+		assert.Equal(t, "fail", rt.Status)
+		assert.Contains(t, rt.Message, config.ErrNoLocalRuntime.Error())
+		assert.False(t, resp.Ready)
+	})
+
+	t.Run("falls back to secondary runtime whose daemon is reachable", func(t *testing.T) {
+		srv, _ := testWorkstationServer(t)
+		setupHome(t)
+		restore := config.OverrideRuntimeDetection(
+			func(bin string) (string, error) {
+				if bin == "podman" || bin == "docker" {
+					return "/usr/bin/" + bin, nil
+				}
+				return "", errors.New("not found")
+			},
+			func(bin string, args []string) error {
+				if bin == "podman" && len(args) == 1 && args[0] == "info" {
+					return errors.New("podman machine not running")
+				}
+				return nil
+			},
+		)
+		t.Cleanup(restore)
+
+		rec := doWorkstationRequest(t, srv, http.MethodGet, "/api/v1/system/check", nil)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var resp systemCheckResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+
+		rt := findRuntime(t, resp.Results)
+		assert.Equal(t, "pass", rt.Status)
+		assert.Equal(t, "detected runtime: docker", rt.Message)
+		assert.True(t, resp.Ready)
+	})
+}
+
+func TestHandleSystemCheck_GitVersionUpgradeReflectedOnRecheck(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script fake git binary requires unix")
+	}
+
+	writeFakeGit := func(t *testing.T, dir, version string) string {
+		t.Helper()
+		path := filepath.Join(dir, "git")
+		script := fmt.Sprintf("#!/bin/sh\necho 'git version %s'\n", version)
+		require.NoError(t, os.WriteFile(path, []byte(script), 0o755))
+		return path
+	}
+
+	findGit := func(t *testing.T, results []DiagnosticResult) DiagnosticResult {
+		t.Helper()
+		for _, r := range results {
+			if r.Name == "git" {
+				return r
+			}
+		}
+		t.Fatalf("no git diagnostic in results: %+v", results)
+		return DiagnosticResult{}
+	}
+
+	setupHome := func(t *testing.T) {
+		t.Helper()
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		globalDir := filepath.Join(home, ".scion")
+		require.NoError(t, os.MkdirAll(globalDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(globalDir, "settings.yaml"), []byte("schema_version: \"1\"\n"), 0o644))
+	}
+
+	stubRuntime := func(t *testing.T) {
+		t.Helper()
+		restore := config.OverrideRuntimeDetection(
+			func(bin string) (string, error) {
+				if bin == "docker" {
+					return "/usr/bin/docker", nil
+				}
+				return "", errors.New("not found")
+			},
+			func(bin string, args []string) error {
+				if bin == "docker" {
+					return nil
+				}
+				return errors.New("not found")
+			},
+		)
+		t.Cleanup(restore)
+	}
+
+	t.Run("upgrading git earlier in PATH updates both git diagnostic and gitVersionOK on re-check", func(t *testing.T) {
+		srv, _ := testWorkstationServer(t)
+		setupHome(t)
+		stubRuntime(t)
+
+		brewDir := t.TempDir()
+		sysDir := t.TempDir()
+		writeFakeGit(t, sysDir, "2.39.5")
+		t.Setenv("SCION_GIT_BINARY", "")
+		t.Setenv("PATH", brewDir+string(os.PathListSeparator)+sysDir)
+
+		// Initial check: only old system git 2.39.5 exists.
+		rec1 := doWorkstationRequest(t, srv, http.MethodGet, "/api/v1/system/check", nil)
+		require.Equal(t, http.StatusOK, rec1.Code, rec1.Body.String())
+		var check1 systemCheckResponse
+		require.NoError(t, json.Unmarshal(rec1.Body.Bytes(), &check1))
+
+		git1 := findGit(t, check1.Results)
+		assert.Equal(t, "pass", git1.Status)
+		assert.Equal(t, "git version 2.39.5", git1.Message)
+		assert.Equal(t, "2.39.5", check1.GitVersion)
+		assert.False(t, check1.GitVersionOK)
+
+		statusRec1 := doWorkstationRequest(t, srv, http.MethodGet, "/api/v1/system/status", nil)
+		require.Equal(t, http.StatusOK, statusRec1.Code, statusRec1.Body.String())
+		var status1 OnboardingStatus
+		require.NoError(t, json.Unmarshal(statusRec1.Body.Bytes(), &status1))
+		assert.Equal(t, "2.39.5", status1.GitVersion)
+		assert.False(t, status1.GitVersionOK)
+
+		// Simulate `brew install git` placing 2.56.0 into brewDir (earlier in PATH).
+		writeFakeGit(t, brewDir, "2.56.0")
+
+		// Re-check: both /api/v1/system/check and /api/v1/system/status see 2.56.0.
+		rec2 := doWorkstationRequest(t, srv, http.MethodGet, "/api/v1/system/check", nil)
+		require.Equal(t, http.StatusOK, rec2.Code, rec2.Body.String())
+		var check2 systemCheckResponse
+		require.NoError(t, json.Unmarshal(rec2.Body.Bytes(), &check2))
+
+		git2 := findGit(t, check2.Results)
+		assert.Equal(t, "pass", git2.Status)
+		assert.Equal(t, "git version 2.56.0", git2.Message)
+		assert.Equal(t, "2.56.0", check2.GitVersion)
+		assert.True(t, check2.GitVersionOK)
+
+		statusRec2 := doWorkstationRequest(t, srv, http.MethodGet, "/api/v1/system/status", nil)
+		require.Equal(t, http.StatusOK, statusRec2.Code, statusRec2.Body.String())
+		var status2 OnboardingStatus
+		require.NoError(t, json.Unmarshal(statusRec2.Body.Bytes(), &status2))
+		assert.Equal(t, "2.56.0", status2.GitVersion)
+		assert.True(t, status2.GitVersionOK)
+	})
+
+	t.Run("SCION_GIT_BINARY override is honored consistently by system check and status", func(t *testing.T) {
+		srv, _ := testWorkstationServer(t)
+		setupHome(t)
+		stubRuntime(t)
+
+		sysDir := t.TempDir()
+		overrideDir := t.TempDir()
+		writeFakeGit(t, sysDir, "2.39.5")
+		overrideGit := writeFakeGit(t, overrideDir, "2.56.0")
+		t.Setenv("PATH", sysDir)
+		t.Setenv("SCION_GIT_BINARY", overrideGit)
+
+		rec := doWorkstationRequest(t, srv, http.MethodGet, "/api/v1/system/check", nil)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var check systemCheckResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &check))
+
+		gitDiag := findGit(t, check.Results)
+		assert.Equal(t, "pass", gitDiag.Status)
+		assert.Equal(t, "git version 2.56.0", gitDiag.Message)
+		assert.Equal(t, "2.56.0", check.GitVersion)
+		assert.True(t, check.GitVersionOK)
+	})
 }

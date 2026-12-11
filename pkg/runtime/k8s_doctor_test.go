@@ -62,7 +62,7 @@ func TestRunDiagnostics_BasicChecks(t *testing.T) {
 		checkNames[c.Name] = true
 	}
 
-	for _, expected := range []string{"cluster-connectivity", "namespace-access", "pod-permissions", "secret-permissions"} {
+	for _, expected := range []string{"cluster-connectivity", "namespace-access", "pod-permissions", "secret-permissions", "event-permissions"} {
 		if !checkNames[expected] {
 			t.Errorf("expected check %q not found in report", expected)
 		}
@@ -271,6 +271,15 @@ func TestRunDiagnostics_PermissionRemediationsUseNamespacedBrokerRole(t *testing
 			}
 			return true, nil
 		}, "secret-permissions", "warn", ""},
+		{"event list denied", func(a *authv1.ResourceAttributes) (bool, error) {
+			return a.Resource != "events" || a.Verb != "list", nil
+		}, "event-permissions", "warn", `Grant "list" permission on events. `},
+		{"event review error", func(a *authv1.ResourceAttributes) (bool, error) {
+			if a.Resource == "events" {
+				return false, errReview
+			}
+			return true, nil
+		}, "event-permissions", "warn", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			report := doctorWithAccess(tc.decide).RunDiagnostics(DiagnosticOpts{Namespace: "agents"})
@@ -301,16 +310,23 @@ func TestRunDiagnostics_PermissionRemediationsUseNamespacedBrokerRole(t *testing
 	}
 }
 
-// With every review allowed, the pod and secret checks pass and carry no
-// remediation.
+// With every review allowed, the pod, secret, and event checks pass and carry
+// no remediation.
 func TestRunDiagnostics_PermissionChecksPassWhenAllowed(t *testing.T) {
 	report := doctorWithAccess(func(*authv1.ResourceAttributes) (bool, error) { return true, nil }).RunDiagnostics(DiagnosticOpts{Namespace: "agents"})
+	seen := map[string]bool{}
 	for _, c := range report.Checks {
-		if c.Name != "pod-permissions" && c.Name != "secret-permissions" {
+		if c.Name != "pod-permissions" && c.Name != "secret-permissions" && c.Name != "event-permissions" {
 			continue
 		}
+		seen[c.Name] = true
 		if c.Status != "pass" || c.Remediation != "" {
 			t.Errorf("%s = %q, remediation %q; want pass with no remediation", c.Name, c.Status, c.Remediation)
+		}
+	}
+	for _, want := range []string{"pod-permissions", "secret-permissions", "event-permissions"} {
+		if !seen[want] {
+			t.Errorf("expected check %q in report", want)
 		}
 	}
 }
@@ -369,4 +385,94 @@ func TestRunDiagnostics_NamespaceAccessWithNamespacedPermissions(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRunDiagnostics_ServiceAccountPermissionsWhenCreateEnabled(t *testing.T) {
+	t.Run("omitted when CreateServiceAccounts is false", func(t *testing.T) {
+		report := doctorWithAccess(func(*authv1.ResourceAttributes) (bool, error) { return true, nil }).
+			RunDiagnostics(DiagnosticOpts{Namespace: "agents", CreateServiceAccounts: false})
+		for _, c := range report.Checks {
+			if c.Name == "serviceaccount-permissions" {
+				t.Fatalf("unexpected serviceaccount-permissions check when CreateServiceAccounts is false: %+v", c)
+			}
+		}
+	})
+
+	t.Run("passes when get list create on serviceaccounts are allowed", func(t *testing.T) {
+		var verbs []string
+		report := doctorWithAccess(func(a *authv1.ResourceAttributes) (bool, error) {
+			if a.Resource == "serviceaccounts" {
+				verbs = append(verbs, a.Verb)
+			}
+			return true, nil
+		}).RunDiagnostics(DiagnosticOpts{Namespace: "agents", CreateServiceAccounts: true})
+
+		var found *CheckResult
+		for i := range report.Checks {
+			if report.Checks[i].Name == "serviceaccount-permissions" {
+				found = &report.Checks[i]
+				break
+			}
+		}
+		if found == nil {
+			t.Fatal("serviceaccount-permissions check not in report")
+		}
+		if found.Status != "pass" || found.Remediation != "" {
+			t.Errorf("got status=%q remediation=%q, want pass with empty remediation", found.Status, found.Remediation)
+		}
+		if strings.Join(verbs, ",") != "get,list,create" {
+			t.Errorf("checked verbs = %v, want [get list create]", verbs)
+		}
+	})
+
+	t.Run("fails with namespaced broker Role remediation when create is denied", func(t *testing.T) {
+		report := doctorWithAccess(func(a *authv1.ResourceAttributes) (bool, error) {
+			if a.Resource == "serviceaccounts" && a.Verb == "create" {
+				return false, nil
+			}
+			return true, nil
+		}).RunDiagnostics(DiagnosticOpts{Namespace: "agents", CreateServiceAccounts: true})
+
+		var found *CheckResult
+		for i := range report.Checks {
+			if report.Checks[i].Name == "serviceaccount-permissions" {
+				found = &report.Checks[i]
+				break
+			}
+		}
+		if found == nil {
+			t.Fatal("serviceaccount-permissions check not in report")
+		}
+		if found.Status != "fail" {
+			t.Fatalf("status = %q, want fail", found.Status)
+		}
+		assertBrokerRoleRemediation(t, found.Name, found.Remediation)
+		if !strings.HasPrefix(found.Remediation, `Grant "create" permission on serviceaccounts. `) {
+			t.Errorf("remediation = %q, want Grant create prefix", found.Remediation)
+		}
+	})
+
+	t.Run("warns with namespaced broker Role remediation on review error", func(t *testing.T) {
+		report := doctorWithAccess(func(a *authv1.ResourceAttributes) (bool, error) {
+			if a.Resource == "serviceaccounts" {
+				return false, errors.New("apiserver unavailable")
+			}
+			return true, nil
+		}).RunDiagnostics(DiagnosticOpts{Namespace: "agents", CreateServiceAccounts: true})
+
+		var found *CheckResult
+		for i := range report.Checks {
+			if report.Checks[i].Name == "serviceaccount-permissions" {
+				found = &report.Checks[i]
+				break
+			}
+		}
+		if found == nil {
+			t.Fatal("serviceaccount-permissions check not in report")
+		}
+		if found.Status != "warn" {
+			t.Fatalf("status = %q, want warn", found.Status)
+		}
+		assertBrokerRoleRemediation(t, found.Name, found.Remediation)
+	})
 }

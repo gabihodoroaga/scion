@@ -16,11 +16,13 @@ package hub
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/artifacts"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -55,11 +57,11 @@ func ParseQualifiedAgentRef(s string) (QualifiedAgentRef, error) {
 	if idx := strings.Index(s, "/"); idx >= 0 {
 		project := s[:idx]
 		agent := s[idx+1:]
-		if project == "" {
-			return QualifiedAgentRef{}, fmt.Errorf("empty project slug in qualified ref %q", "@"+s)
+		if project == "" || strings.HasPrefix(project, ".") {
+			return QualifiedAgentRef{}, fmt.Errorf("invalid project slug in qualified ref %q", "@"+s)
 		}
-		if agent == "" {
-			return QualifiedAgentRef{}, fmt.Errorf("empty agent slug in qualified ref %q", "@"+s)
+		if agent == "" || strings.HasPrefix(agent, ".") || strings.Contains(agent, "/") {
+			return QualifiedAgentRef{}, fmt.Errorf("invalid agent slug in qualified ref %q", "@"+s)
 		}
 		return QualifiedAgentRef{
 			ProjectSlug: project,
@@ -108,8 +110,17 @@ func (s *Server) ResolveFanOutTargets(
 			// Cross-project reference: resolve project by slug.
 			project, err := s.store.GetProjectBySlug(ctx, ref.ProjectSlug)
 			if err != nil || project == nil {
-				slog.Warn("ResolveFanOutTargets: project lookup failed",
-					"project_slug", ref.ProjectSlug, "error", err)
+				// Ordinary prose tokens such as npm scoped packages (@playwright/test)
+				// look like @project/agent until lookup confirms the project exists
+				// (ptone/scion#7476). Log not-found at Debug so they do not flood
+				// WARN logs; keep Warn for unexpected store errors.
+				if err == nil || errors.Is(err, store.ErrNotFound) {
+					slog.Debug("ResolveFanOutTargets: project not found",
+						"project_slug", ref.ProjectSlug)
+				} else {
+					slog.Warn("ResolveFanOutTargets: project lookup failed",
+						"project_slug", ref.ProjectSlug, "error", err)
+				}
 				targets = append(targets, FanOutTarget{
 					AgentSlug:  ref.AgentSlug,
 					ProjectID:  "",
@@ -397,6 +408,23 @@ func (s *Server) AuthorizeAttachmentDownload(
 		}
 	}
 
+	// Verify the attachment belongs to a message in this conversation.
+	owned, err := s.attachmentBelongsToConversation(ctx, attachmentID, conversationID)
+	if err != nil {
+		return AttachmentTransferDecision{
+			Code:         MessageDenialAttachmentUnauthorized,
+			Reason:       "failed to verify attachment conversation ownership",
+			AttachmentID: attachmentID,
+		}
+	}
+	if !owned {
+		return AttachmentTransferDecision{
+			Code:         MessageDenialAttachmentNotFound,
+			Reason:       "attachment is not associated with a message in this conversation",
+			AttachmentID: attachmentID,
+		}
+	}
+
 	// For cross-project conversations, verify the Hub feature is enabled.
 	// Reuse the already-fetched participants to avoid a duplicate ListParticipants query.
 	if isCrossProjectConversationFromParticipants(ctx, s, participants) {
@@ -414,6 +442,69 @@ func (s *Server) AuthorizeAttachmentDownload(
 		AttachmentID:   attachmentID,
 		ConversationID: conversationID,
 	}
+}
+
+// attachmentBelongsToConversation reports whether attachmentID is associated
+// with a message in conversationID. It checks artifact-backed attachments
+// first (when an artifact store is configured) and falls back to legacy
+// WebChatStore attachment links. Any store error returns (false, err) so the
+// caller fails closed.
+func (s *Server) attachmentBelongsToConversation(ctx context.Context, attachmentID, conversationID string) (bool, error) {
+	if attachmentID == "" || conversationID == "" || s.store == nil {
+		return false, nil
+	}
+
+	s.mu.RLock()
+	artStore := s.artifactStore
+	wcs := s.webChatStore
+	s.mu.RUnlock()
+
+	if artStore != nil {
+		att, err := artStore.GetAttachment(ctx, attachmentID)
+		if err != nil && !errors.Is(err, artifacts.ErrNotFound) {
+			return false, err
+		}
+		if err == nil && att != nil {
+			if att.ScopeKind == artifacts.ScopeKindMessage && att.ScopeRef != "" {
+				msg, msgErr := s.store.GetMessage(ctx, att.ScopeRef)
+				if msgErr != nil {
+					if !errors.Is(msgErr, store.ErrNotFound) {
+						return false, msgErr
+					}
+				} else if sameConversation(msg, conversationID) {
+					return true, nil
+				}
+			}
+			// If attachmentID matched an artifact's own ID (not a legacy
+			// backfill alias), it is authoritative — do not fall through to
+			// the legacy WebChatStore.
+			if att.ID == attachmentID {
+				return false, nil
+			}
+		}
+	}
+
+	if wcs == nil {
+		return false, nil
+	}
+
+	msgIDs, err := wcs.ListMessageIDsForAttachment(ctx, attachmentID, attachmentLinkScanLimit)
+	if err != nil {
+		return false, err
+	}
+	for _, msgID := range msgIDs {
+		msg, msgErr := s.store.GetMessage(ctx, msgID)
+		if msgErr != nil {
+			if errors.Is(msgErr, store.ErrNotFound) {
+				continue
+			}
+			return false, msgErr
+		}
+		if sameConversation(msg, conversationID) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // isCrossProjectConversation checks whether a conversation contains

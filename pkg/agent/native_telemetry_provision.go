@@ -3,13 +3,17 @@
 package agent
 
 import (
+	"errors"
 	"fmt"
-	"os"
+	"io/fs"
 	"path/filepath"
 	"strings"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/scionfs"
 )
+
+const telemetryGCPCredentialsFileName = "telemetry-gcp-credentials.json"
 
 // Only enabled Claude selects a native metrics exporter by receiver backend.
 // Other provisioners and disabled Claude keep the original staged environment.
@@ -26,7 +30,7 @@ func nativeTelemetryProvisionEnvForHarness(name, home string, telemetry *api.Tel
 // accidentally enabling metrics against a GCP receiver.
 func nativeTelemetryProvisionEnv(home string, telemetry *api.TelemetryConfig, env map[string]string, secrets []api.ResolvedSecret) (map[string]string, error) {
 	for _, secret := range secrets {
-		if secret.Type == "file" && strings.HasSuffix(filepath.Clean(secret.Target), filepath.Join(".scion", "telemetry-gcp-credentials.json")) && secret.Name != "scion-telemetry-gcp-credentials" {
+		if secret.Type == "file" && strings.HasSuffix(filepath.Clean(secret.Target), filepath.Join(".scion", telemetryGCPCredentialsFileName)) && secret.Name != "scion-telemetry-gcp-credentials" {
 			// A differently named file secret can materialize the receiver's
 			// well-known credential path after provisioner execution.
 			return nil, fmt.Errorf("late telemetry credential file target")
@@ -66,11 +70,25 @@ func nativeTelemetryProvisionEnv(home string, telemetry *api.TelemetryConfig, en
 			return staged, nil
 		}
 	}
-	_, credentialErr := os.Stat(filepath.Join(home, ".scion", "telemetry-gcp-credentials.json"))
-	if credentialErr != nil && !os.IsNotExist(credentialErr) {
-		return nil, fmt.Errorf("cannot inspect telemetry credential indicator: %w", credentialErr)
+	hasCredFile := false
+	if scionDir, err := scionfs.OpenBelow(home, ".scion", scionfs.Options{Policy: scionfs.PolicyProjectReadOnly}); err == nil {
+		fi, statErr := scionDir.Lstat(telemetryGCPCredentialsFileName)
+		_ = scionDir.Close()
+		if statErr == nil {
+			if scionfs.IsSymlinkOrReparse(fi.Mode()) {
+				return nil, fmt.Errorf("cannot inspect telemetry credential indicator: %w", scionfs.ErrSymlink)
+			}
+			if !fi.Mode().IsRegular() {
+				return nil, fmt.Errorf("cannot inspect telemetry credential indicator: %w", scionfs.ErrNotRegular)
+			}
+			hasCredFile = true
+		} else if !errors.Is(statErr, fs.ErrNotExist) {
+			return nil, fmt.Errorf("cannot inspect telemetry credential indicator: %w", statErr)
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("cannot inspect telemetry credential indicator: %w", err)
 	}
-	if staged["SCION_OTEL_GCP_CREDENTIALS"] != "" || credentialErr == nil {
+	if staged["SCION_OTEL_GCP_CREDENTIALS"] != "" || hasCredFile {
 		staged[providerKey] = "gcp"
 		return staged, nil
 	}

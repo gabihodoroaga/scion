@@ -131,8 +131,6 @@ func init() {
 	hubTestIdentityCmd.AddCommand(hubTestIdentityProvenanceCmd)
 	hubTestIdentityCleanupCmd.Flags().BoolVar(&testIdentityCleanupDryRun, "dry-run", false, "List what would be removed; change nothing")
 	hubTestIdentityCleanupCmd.Flags().StringVar(&testIdentityCleanupExpectAbsent, "expect-absent", "", `File of "<type>:<id>" lines expected to be gone after the cleanup`)
-	hubTestIdentityCleanupCmd.Flags().BoolVar(&testIdentityJSON, "json", false, "Print the report as JSON")
-	hubTestIdentityProvenanceCmd.Flags().BoolVar(&testIdentityJSON, "json", false, "Print the answer as JSON")
 }
 
 func runHubTestIdentityCleanup(cmd *cobra.Command, _ []string) error {
@@ -151,7 +149,7 @@ func runHubTestIdentityCleanup(cmd *cobra.Command, _ []string) error {
 	ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Minute)
 	defer cancel()
 	return cleanupTestIdentities(ctx, cmd.OutOrStdout(), client.TestIdentities(), testIdentityCleanupOptions{
-		DryRun: testIdentityCleanupDryRun, ExpectAbsent: expected, JSON: testIdentityJSON,
+		DryRun: testIdentityCleanupDryRun, ExpectAbsent: expected, JSON: isJSONOutput(),
 	})
 }
 
@@ -166,12 +164,12 @@ func runHubTestIdentityProvenance(cmd *cobra.Command, args []string) error {
 	}
 	ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
 	defer cancel()
-	return showTestIdentityProvenance(ctx, cmd.OutOrStdout(), client.TestIdentities(), resource, testIdentityJSON)
+	return showTestIdentityProvenance(ctx, cmd.OutOrStdout(), client.TestIdentities(), resource, isJSONOutput())
 }
 
 // provenanceResourceTypes are the resource types the hub records
 // provenance for.
-var provenanceResourceTypes = map[string]bool{"agent": true, "project": true, "schedule": true, "group": true}
+var provenanceResourceTypes = map[string]bool{"agent": true, "project": true, "schedule": true, "trigger": true, "webhook_endpoint": true, "group": true}
 
 // parseProvenanceResource checks a "<type>:<id>" reference and returns it
 // trimmed.
@@ -179,10 +177,10 @@ func parseProvenanceResource(s string) (string, error) {
 	s = strings.TrimSpace(s)
 	typ, id, ok := strings.Cut(s, ":")
 	if !ok || id == "" || strings.ContainsAny(id, "/: \t") {
-		return "", fmt.Errorf("invalid resource %q: want <type>:<id>, type one of agent, project, schedule, group", s)
+		return "", fmt.Errorf("invalid resource %q: want <type>:<id>, type one of agent, project, schedule, trigger, webhook_endpoint, group", s)
 	}
 	if !provenanceResourceTypes[typ] {
-		return "", fmt.Errorf("invalid resource type %q in %q: want agent, project, schedule or group", typ, s)
+		return "", fmt.Errorf("invalid resource type %q in %q: want agent, project, schedule, trigger, webhook_endpoint or group", typ, s)
 	}
 	return s, nil
 }
@@ -372,8 +370,8 @@ func printTestIdentityCleanupReport(out io.Writer, r *hubclient.TestIdentityClea
 	if r.DryRun {
 		_, _ = fmt.Fprintf(out, "Cleanup dry run (%s scope): %d test identities, %d targets; nothing was changed.\n", r.Scope, len(r.Identities), len(r.Targets))
 	} else {
-		_, _ = fmt.Fprintf(out, "Cleanup (%s scope, run %s): removed %d agents, %d schedules, %d groups, %d projects and %d test identities.\n",
-			r.Scope, r.RunID, d.Agents, d.Schedules, d.Groups, d.Projects, r.IdentitiesDeleted)
+		_, _ = fmt.Fprintf(out, "Cleanup (%s scope, run %s): removed %d agents, %d schedules, %d triggers, %d webhook endpoints, %d groups, %d projects and %d test identities.\n",
+			r.Scope, r.RunID, d.Agents, d.Schedules, d.Triggers, d.WebhookEndpoints, d.Groups, d.Projects, r.IdentitiesDeleted)
 	}
 	for _, id := range r.Identities {
 		line := fmt.Sprintf("  test identity %s (%s)", id.ID, id.State)

@@ -28,7 +28,9 @@ import (
 	"testing"
 	"time"
 
+	authz2 "github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -101,6 +103,24 @@ func (c *requestDoneLogCapture) find(msg string) []requestDoneLogRecord {
 	return out
 }
 
+func (c *requestDoneLogCapture) reset() {
+	c.mu.Lock()
+	c.records = nil
+	c.mu.Unlock()
+}
+
+func (c *requestDoneLogCapture) warns() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []string
+	for _, r := range c.records {
+		if r.level == slog.LevelWarn {
+			out = append(out, r.msg)
+		}
+	}
+	return out
+}
+
 // captureRequestDoneDefaultLog routes slog.Default to a capture for the test.
 func captureRequestDoneDefaultLog(t *testing.T) *requestDoneLogCapture {
 	t.Helper()
@@ -123,40 +143,49 @@ const requestDoneSummaryMsg = "authorization checks stopped after the request co
 
 // requestDoneNoteCount reads the note's count under its lock.
 func requestDoneNoteCount(n *authzStoppedNote) int {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.count
+	return n.Count()
 }
 
 // requestDoneNoteField reads the note's first site or class under its lock.
 func requestDoneNoteField(n *authzStoppedNote, field string) string {
-	n.mu.Lock()
-	defer n.mu.Unlock()
 	if field == "site" {
-		return n.firstSite
+		return n.FirstSite()
 	}
-	return n.class
+	return n.Class()
 }
 
-// requestDoneStore counts reads and can run a hook on GetAgent.
+// requestDoneCounts is the shared read counter for a request-end fixture,
+// incremented by both srv.store and srv.authzService.store wrappers so
+// total() and countOf() cover reads through either handle (ptone/scion#6266).
+type requestDoneCounts struct {
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+// requestDoneStore counts reads and can run hooks on store reads.
 type requestDoneStore struct {
 	store.Store
 	// fault gates the wrapper: until it is armed, every call delegates and
 	// nothing is counted, so the fixture's setup (installed before it,
 	// installStoreFault) is invisible to the counts.
-	fault      *storeFaultSwitch
-	mu         sync.Mutex
-	counts     map[string]int
-	onGetAgent func(ctx context.Context) error
+	fault              *storeFaultSwitch
+	counter            *requestDoneCounts
+	mu                 sync.Mutex
+	onGetAgent         func(ctx context.Context) error
+	onGetProject       func(ctx context.Context) error
+	onAfterListProject func()
+	onListUserBindings func(ctx context.Context) error
+	onEffectiveGroups  func(ctx context.Context) error
+	onGetRoleDefsByIDs func(ctx context.Context) error
 }
 
 func (s *requestDoneStore) note(op string) {
 	if !s.fault.Active() {
 		return
 	}
-	s.mu.Lock()
-	s.counts[op]++
-	s.mu.Unlock()
+	s.counter.mu.Lock()
+	s.counter.counts[op]++
+	s.counter.mu.Unlock()
 }
 
 // setOnGetAgent sets the GetAgent hook (nil clears it).
@@ -167,16 +196,16 @@ func (s *requestDoneStore) setOnGetAgent(h func(ctx context.Context) error) {
 }
 
 func (s *requestDoneStore) countOf(op string) int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.counts[op]
+	s.counter.mu.Lock()
+	defer s.counter.mu.Unlock()
+	return s.counter.counts[op]
 }
 
 func (s *requestDoneStore) total() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.counter.mu.Lock()
+	defer s.counter.mu.Unlock()
 	n := 0
-	for _, c := range s.counts {
+	for _, c := range s.counter.counts {
 		n += c
 	}
 	return n
@@ -212,6 +241,14 @@ func (s *requestDoneStore) GetDelegationEdgesForDelegate(ctx context.Context, t,
 
 func (s *requestDoneStore) GetEffectiveGroups(ctx context.Context, id string) ([]string, error) {
 	s.note("GetEffectiveGroups")
+	s.mu.Lock()
+	h := s.onEffectiveGroups
+	s.mu.Unlock()
+	if h != nil && s.fault.Active() {
+		if err := h(ctx); err != nil {
+			return nil, err
+		}
+	}
 	return s.Store.GetEffectiveGroups(ctx, id)
 }
 
@@ -225,15 +262,102 @@ func (s *requestDoneStore) ListRoleBindingsForPrincipals(ctx context.Context, p 
 	return s.Store.ListRoleBindingsForPrincipals(ctx, p, st, sid)
 }
 
+func (s *requestDoneStore) ListRoleBindingsForPrincipal(ctx context.Context, principalType, principalID string) ([]*store.RoleBinding, error) {
+	s.note("ListRoleBindingsForPrincipal")
+	s.mu.Lock()
+	h := s.onListUserBindings
+	s.mu.Unlock()
+	if h != nil && s.fault.Active() {
+		if err := h(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return s.Store.ListRoleBindingsForPrincipal(ctx, principalType, principalID)
+}
+
+func (s *requestDoneStore) GetRoleDefinitionsByIDs(ctx context.Context, ids []string) (map[string]*store.RoleDefinition, error) {
+	s.note("GetRoleDefinitionsByIDs")
+	s.mu.Lock()
+	h := s.onGetRoleDefsByIDs
+	s.mu.Unlock()
+	if h != nil && s.fault.Active() {
+		if err := h(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return s.Store.GetRoleDefinitionsByIDs(ctx, ids)
+}
+
+func (s *requestDoneStore) GetProject(ctx context.Context, id string) (*store.Project, error) {
+	s.note("GetProject")
+	s.mu.Lock()
+	h := s.onGetProject
+	s.mu.Unlock()
+	if h != nil && s.fault.Active() {
+		if err := h(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return s.Store.GetProject(ctx, id)
+}
+
+func (s *requestDoneStore) ListProjects(ctx context.Context, filter store.ProjectFilter, opts store.ListOptions) (*store.ListResult[store.Project], error) {
+	s.note("ListProjects")
+	res, err := s.Store.ListProjects(ctx, filter, opts)
+	s.mu.Lock()
+	after := s.onAfterListProject
+	s.mu.Unlock()
+	if err == nil && after != nil && s.fault.Active() {
+		after()
+	}
+	return res, err
+}
+
+func (s *requestDoneStore) clearHooks() {
+	s.mu.Lock()
+	s.onGetAgent = nil
+	s.onGetProject = nil
+	s.onAfterListProject = nil
+	s.onListUserBindings = nil
+	s.onEffectiveGroups = nil
+	s.onGetRoleDefsByIDs = nil
+	s.mu.Unlock()
+}
+
 // newRequestDoneFixture is newMSFixture with the counting store installed
-// on srv.store before any setup (installStoreFault, through
-// newMSFixtureWithStoreFault); the test arms the switch where it starts
-// counting.
+// on srv.store and srv.authzService.store before any setup (installStoreFault,
+// through testServerWithStoreFault); the test arms the switch where it starts
+// counting. The authzService wrapper shares the same counter and switch so
+// reads through srv.authzService.store are counted in rs.total()/rs.countOf()
+// without triggering server-store fault hooks installed on rs (ptone/scion#6266).
 func newRequestDoneFixture(t *testing.T, name string) (*msFixture, *requestDoneStore, *storeFaultSwitch) {
 	t.Helper()
-	return newMSFixtureWithStoreFault(t, name, func(inner store.Store, fs *storeFaultSwitch) *requestDoneStore {
-		return &requestDoneStore{Store: inner, fault: fs, counts: map[string]int{}}
+	counter := &requestDoneCounts{counts: map[string]int{}}
+	srv, s, wrapped, fault := testServerWithStoreFault(t, func(inner store.Store, fs *storeFaultSwitch) *requestDoneStore {
+		return &requestDoneStore{Store: inner, fault: fs, counter: counter}
 	})
+	srv.setTestAuthzStore(&requestDoneStore{
+		Store:   srv.authzService.Store(),
+		fault:   fault,
+		counter: counter,
+	})
+	return newMSFixtureOn(t, name, srv, s), wrapped, fault
+}
+
+// TestAuthzRequestDone_FixtureCountsAuthzServiceStoreReads pins that
+// newRequestDoneFixture counts reads made through srv.authzService.store as
+// well as srv.store (ptone/scion#6266).
+func TestAuthzRequestDone_FixtureCountsAuthzServiceStoreReads(t *testing.T) {
+	f, rs, fault := newRequestDoneFixture(t, "reqdone-authz-counts")
+	require.Zero(t, rs.total(), "setup reads are not counted before Arm")
+
+	fault.Arm()
+	user := NewAuthenticatedUser(f.userID, f.userID+"@test.com", "User", "member", "web")
+	_ = f.srv.authzService.CheckAccess(context.Background(), user, agentResource(f.agentA), ActionRead)
+
+	assert.Positive(t, rs.total(), "reads through srv.authzService.Store() must be counted")
+	assert.Positive(t, rs.countOf("GetEffectiveGroups")+rs.countOf("ListRoleBindingsForPrincipals"),
+		"authzService principal/binding reads must be reflected in rs counts")
 }
 
 // Once the request context has ended, no decision resolves the caller's
@@ -354,7 +478,7 @@ func TestAuthzRequestDone_CapabilityBatchesStopAndDeny(t *testing.T) {
 	for i := range resources {
 		resources[i] = f.agentRes
 	}
-	actions := ResourceActions["agent"]
+	actions := authz2.ResourceActions["agent"]
 	run := map[string]func(context.Context, Identity) []*Capabilities{
 		"batch": func(ctx context.Context, id Identity) []*Capabilities {
 			return authz.ComputeCapabilitiesBatch(ctx, id, resources, "agent")
@@ -443,7 +567,7 @@ func TestAuthzRequestDone_StandingRememberedAndDenies(t *testing.T) {
 		err := f.srv.agentStanding(ctx, f.agentA.ID)
 		require.Error(t, err, "check %d refuses", i)
 		assert.True(t, errors.Is(err, context.Canceled), "check %d: %v", i, err)
-		assert.False(t, errors.Is(err, errAgentNotInStanding), "a cut-short check is not a policy refusal")
+		assert.False(t, errors.Is(err, authz2.ErrAgentNotInStanding), "a cut-short check is not a policy refusal")
 	}
 	assert.Equal(t, 1, rs.countOf("GetAgent"), "only the first check reads; the rest are remembered")
 	assert.Zero(t, logs.count(slog.LevelWarn, requestDoneWarnMsgs...), "no WARN for a check cut short by the request ending")
@@ -661,7 +785,7 @@ func TestAuthzRequestDone_DetachedAndAfterEmit(t *testing.T) {
 	assert.Equal(t, "deadline", requestDoneNoteField(note2, "class"))
 
 	// After the summary: a stopped check is a WARN, and the count is unchanged.
-	note2.emit(httptest.NewRequest(http.MethodGet, "/x", nil))
+	note2.Emit(httptest.NewRequest(http.MethodGet, "/x", nil))
 	require.Len(t, logs.find(requestDoneSummaryMsg), 1)
 	require.Error(t, f.srv.agentStanding(ctx2, f.childC.ID))
 	assert.Equal(t, 2, logs.count(slog.LevelWarn, warn), "a stopped check after the summary is a WARN")
@@ -737,4 +861,279 @@ func TestAuthzRequestDone_StandingMemoNotServedToDetached(t *testing.T) {
 	require.Error(t, f.srv.agentStanding(ctx, f.agentA.ID))
 	assert.Equal(t, 1, requestDoneNoteCount(note))
 	assert.Equal(t, 1, logs.count(slog.LevelWarn, warn))
+}
+
+func requestDoneUserContext(parent context.Context, userID string) context.Context {
+	user := NewAuthenticatedUser(userID, userID+"@test.com", "User", "member", "web")
+	ctx := context.WithValue(parent, userContextKey{}, user)
+	ctx = contextWithIdentity(ctx, user)
+	return contextWithCredentialContext(ctx, credentialContextForIdentity(user))
+}
+
+func requestDoneAgentContext(parent context.Context, agent *store.Agent) context.Context {
+	claims := &AgentTokenClaims{
+		Claims:    jwt.Claims{Subject: agent.ID},
+		ProjectID: agent.ProjectID,
+		Scopes:    []AgentTokenScope{ScopeProjectRead},
+		Ancestry:  agent.Ancestry,
+	}
+	identity := &agentIdentityWrapper{claims}
+	ctx := context.WithValue(parent, agentContextKey{}, claims)
+	ctx = withStandingMemo(ctx)
+	ctx = contextWithIdentity(ctx, identity)
+	return contextWithCredentialContext(ctx, credentialContextForIdentity(identity))
+}
+
+// A cancelled agent list (global or project-scoped) logs at most one
+// authorization WARN across scope resolution, mine/shared classification,
+// enrichment, messageability, agent-create capability checks, and authority
+// rendering, routing request-end stops through the single request-end INFO
+// summary. Genuine store faults on a live request still log WARNs
+// (ptone/scion#6775).
+func TestAuthzRequestDone_CancelledAgentListWarnsAtMostOnce(t *testing.T) {
+	// Install log capture before constructing the server so subsystem loggers
+	// (including srv.authzService.logger) write to the capture.
+	logs := captureRequestDoneDefaultLog(t)
+	f, rs, fault := newRequestDoneFixture(t, "reqdone-agent-list")
+	for i := 0; i < 6; i++ {
+		f.userAgent(fmt.Sprintf("list-row-%d", i), f.userID)
+	}
+	logs.reset()
+	fault.Arm()
+
+	serveUserList := func(ctx context.Context, target, route string, h http.HandlerFunc) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req = req.WithContext(ContextWithRoute(requestDoneUserContext(ctx, f.userID), route))
+		rec := httptest.NewRecorder()
+		serveAfterAuth(rec, h, req)
+		return rec
+	}
+
+	t.Run("cancelled before scope resolution", func(t *testing.T) {
+		logs.reset()
+		rs.clearHooks()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		rec := serveUserList(ctx, "/api/v1/agents", "agents.list", f.srv.listAgents)
+		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+		assert.LessOrEqual(t, logs.count(slog.LevelWarn), 1, "warns: %v", logs.warns())
+		assert.Zero(t, logs.count(slog.LevelWarn), "warns: %v", logs.warns())
+		assert.Len(t, logs.find(requestDoneSummaryMsg), 1)
+	})
+
+	for _, scope := range []string{"mine", "shared"} {
+		t.Run("cancelled during "+scope+" classification", func(t *testing.T) {
+			logs.reset()
+			rs.clearHooks()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			rs.mu.Lock()
+			rs.onListUserBindings = func(c context.Context) error {
+				cancel()
+				return fmt.Errorf("bindings: %w", c.Err())
+			}
+			rs.mu.Unlock()
+			rec := serveUserList(ctx, "/api/v1/agents?scope="+scope, "agents.list", f.srv.listAgents)
+			assert.Equal(t, http.StatusInternalServerError, rec.Code)
+			assert.Zero(t, logs.count(slog.LevelWarn), "warns: %v", logs.warns())
+			assert.Len(t, logs.find(requestDoneSummaryMsg), 1)
+		})
+	}
+
+	t.Run("cancelled after row fetch during page build and agent-create capability check", func(t *testing.T) {
+		logs.reset()
+		rs.clearHooks()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		rs.mu.Lock()
+		rs.onGetProject = func(c context.Context) error {
+			cancel()
+			return fmt.Errorf("project: %w", c.Err())
+		}
+		rs.mu.Unlock()
+		rec := serveUserList(ctx, "/api/v1/agents?include=authority", "agents.list", f.srv.listAgents)
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Zero(t, logs.count(slog.LevelWarn), "warns: %v", logs.warns())
+		assert.Len(t, logs.find(requestDoneSummaryMsg), 1)
+	})
+
+	t.Run("cancelled during agent-create role definition lookup", func(t *testing.T) {
+		logs.reset()
+		rs.clearHooks()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		rs.mu.Lock()
+		rs.onGetRoleDefsByIDs = func(c context.Context) error {
+			cancel()
+			return fmt.Errorf("role defs: %w", c.Err())
+		}
+		rs.mu.Unlock()
+		rec := serveUserList(ctx, "/api/v1/agents", "agents.list", f.srv.listAgents)
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Zero(t, logs.count(slog.LevelWarn), "warns: %v", logs.warns())
+		assert.Len(t, logs.find(requestDoneSummaryMsg), 1)
+	})
+
+	t.Run("cancelled after row fetch for agent caller", func(t *testing.T) {
+		rd, err := f.s.GetRoleDefinitionByName(context.Background(), store.ProjectRoleMember, store.RoleScopeProject)
+		require.NoError(t, err)
+		_, err = f.s.CreateRoleBinding(context.Background(), &store.RoleBinding{
+			RoleDefinitionID: rd.ID,
+			PrincipalType:    store.RoleBindingPrincipalAgent,
+			PrincipalID:      f.agentA.ID,
+			ScopeType:        store.RoleScopeProject,
+			ScopeID:          f.projectID,
+			CreatedBy:        "test",
+		})
+		require.NoError(t, err)
+
+		logs.reset()
+		rs.clearHooks()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		rs.mu.Lock()
+		rs.onGetProject = func(c context.Context) error {
+			cancel()
+			return fmt.Errorf("project: %w", c.Err())
+		}
+		rs.mu.Unlock()
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/agents", nil)
+		req = req.WithContext(ContextWithRoute(requestDoneAgentContext(ctx, f.agentA), "agents.list"))
+		rec := httptest.NewRecorder()
+		serveAfterAuth(rec, http.HandlerFunc(f.srv.listAgents), req)
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Zero(t, logs.count(slog.LevelWarn), "warns: %v", logs.warns())
+		assert.Len(t, logs.find(requestDoneSummaryMsg), 1)
+	})
+
+	t.Run("cancelled project agent list", func(t *testing.T) {
+		logs.reset()
+		rs.clearHooks()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		rs.mu.Lock()
+		rs.onGetProject = func(c context.Context) error {
+			cancel()
+			return fmt.Errorf("project: %w", c.Err())
+		}
+		rs.mu.Unlock()
+		rec := serveUserList(ctx, "/api/v1/projects/"+f.projectID+"/agents?include=authority", "projects.agents.list",
+			func(w http.ResponseWriter, r *http.Request) {
+				f.srv.listProjectAgents(w, r, f.projectID)
+			})
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Zero(t, logs.count(slog.LevelWarn), "warns: %v", logs.warns())
+		assert.Len(t, logs.find(requestDoneSummaryMsg), 1)
+	})
+
+	t.Run("live store fault still logs WARN", func(t *testing.T) {
+		logs.reset()
+		rs.clearHooks()
+		rs.mu.Lock()
+		rs.onEffectiveGroups = func(context.Context) error {
+			return errors.New("injected group store failure")
+		}
+		rs.mu.Unlock()
+		rec := serveUserList(context.Background(), "/api/v1/agents", "agents.list", f.srv.listAgents)
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, 1, logs.count(slog.LevelWarn, "listAgents: could not resolve groups for agent-create capability"))
+		assert.Empty(t, logs.find(requestDoneSummaryMsg))
+	})
+}
+
+// A cancelled projects list logs at most one authorization WARN across scope
+// resolution, mine/shared classification, and per-project/scope capability
+// checks, while genuine store faults on a live request keep their WARN
+// (ptone/scion#6775).
+func TestAuthzRequestDone_CancelledProjectsListWarnsAtMostOnce(t *testing.T) {
+	logs := captureRequestDoneDefaultLog(t)
+	f, rs, fault := newRequestDoneFixture(t, "reqdone-project-list")
+	p2 := tid("ms-reqdone-project-list-p2")
+	require.NoError(t, f.s.CreateProject(context.Background(), &store.Project{
+		ID:        p2,
+		Name:      "Project 2",
+		Slug:      "reqdone-project-2",
+		OwnerID:   f.ownerID,
+		CreatedBy: f.ownerID,
+	}))
+	rd, err := f.s.GetRoleDefinitionByName(context.Background(), store.ProjectRoleMember, store.RoleScopeProject)
+	require.NoError(t, err)
+	_, err = f.s.CreateRoleBinding(context.Background(), &store.RoleBinding{
+		RoleDefinitionID: rd.ID,
+		PrincipalType:    store.RoleBindingPrincipalUser,
+		PrincipalID:      f.userID,
+		ScopeType:        store.RoleScopeProject,
+		ScopeID:          p2,
+		CreatedBy:        "test",
+	})
+	require.NoError(t, err)
+	logs.reset()
+	fault.Arm()
+
+	serveProjects := func(ctx context.Context, target string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req = req.WithContext(ContextWithRoute(requestDoneUserContext(ctx, f.userID), "projects.list"))
+		rec := httptest.NewRecorder()
+		serveAfterAuth(rec, http.HandlerFunc(f.srv.listProjects), req)
+		return rec
+	}
+
+	t.Run("cancelled before scope resolution", func(t *testing.T) {
+		logs.reset()
+		rs.clearHooks()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		rec := serveProjects(ctx, "/api/v1/projects")
+		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+		assert.LessOrEqual(t, logs.count(slog.LevelWarn), 1, "warns: %v", logs.warns())
+		assert.Zero(t, logs.count(slog.LevelWarn), "warns: %v", logs.warns())
+		assert.Len(t, logs.find(requestDoneSummaryMsg), 1)
+	})
+
+	for _, scope := range []string{"mine", "shared"} {
+		t.Run("cancelled during "+scope+" classification", func(t *testing.T) {
+			logs.reset()
+			rs.clearHooks()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			rs.mu.Lock()
+			rs.onListUserBindings = func(c context.Context) error {
+				cancel()
+				return fmt.Errorf("bindings: %w", c.Err())
+			}
+			rs.mu.Unlock()
+			rec := serveProjects(ctx, "/api/v1/projects?scope="+scope)
+			assert.Equal(t, http.StatusInternalServerError, rec.Code)
+			assert.Zero(t, logs.count(slog.LevelWarn), "warns: %v", logs.warns())
+			assert.Len(t, logs.find(requestDoneSummaryMsg), 1)
+		})
+	}
+
+	t.Run("cancelled after row fetch during capability checks", func(t *testing.T) {
+		logs.reset()
+		rs.clearHooks()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		rs.mu.Lock()
+		rs.onAfterListProject = cancel
+		rs.mu.Unlock()
+		rec := serveProjects(ctx, "/api/v1/projects")
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Zero(t, logs.count(slog.LevelWarn), "warns: %v", logs.warns())
+		assert.Len(t, logs.find(requestDoneSummaryMsg), 1)
+	})
+
+	t.Run("live store fault still logs WARN", func(t *testing.T) {
+		logs.reset()
+		rs.clearHooks()
+		rs.mu.Lock()
+		rs.onListUserBindings = func(context.Context) error {
+			return errors.New("injected bindings store failure")
+		}
+		rs.mu.Unlock()
+		rec := serveProjects(context.Background(), "/api/v1/projects?scope=mine")
+		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+		assert.Equal(t, 1, logs.count(slog.LevelWarn, "listProjects: owner resolution failed (fail-closed)"))
+		assert.Empty(t, logs.find(requestDoneSummaryMsg))
+	})
 }

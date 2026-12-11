@@ -16,8 +16,11 @@ package hub
 
 import (
 	"context"
+	"errors"
+	"log/slog"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
@@ -29,6 +32,40 @@ const (
 	agentListViewFull    = "full"
 	agentListViewCompact = "compact"
 )
+
+// agentListIncludeCapabilities is the include= value that adds each item's
+// resolvedHarness and harnessCapabilities to a full-view agent list
+// (ptone/scion#8227).
+const agentListIncludeCapabilities = "capabilities"
+
+// agentListIncludes selects optional per-item enrichments on full-view agent
+// list responses.
+type agentListIncludes struct {
+	authority    bool
+	capabilities bool
+}
+
+func agentListQueryIncludes(query url.Values, token string) bool {
+	for _, v := range query["include"] {
+		for _, part := range strings.Split(v, ",") {
+			if strings.TrimSpace(part) == token {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func agentListIncludesCapabilities(query url.Values) bool {
+	return agentListQueryIncludes(query, agentListIncludeCapabilities)
+}
+
+func parseAgentListIncludes(query url.Values) agentListIncludes {
+	return agentListIncludes{
+		authority:    agentListIncludesAuthority(query),
+		capabilities: agentListIncludesCapabilities(query),
+	}
+}
 
 // AgentCompactItem is one agent in a view=compact agent list: the fields a
 // graph or tree consumer needs (identity, project, status, detail message,
@@ -54,6 +91,8 @@ type AgentCompactItem struct {
 	Labels          map[string]string `json:"labels,omitempty"`
 	Phase           string            `json:"phase,omitempty"`
 	Activity        string            `json:"activity,omitempty"`
+	SuspendReason   string            `json:"suspendReason,omitempty"`
+	SuspendPolicy   string            `json:"suspendPolicy,omitempty"`
 	ContainerStatus string            `json:"containerStatus,omitempty"`
 	Message         string            `json:"message,omitempty"`
 	MessageMode     string            `json:"messageMode"`
@@ -76,9 +115,10 @@ type AgentCompactItem struct {
 	// copied as is, so a graph loaded from the compact view shows the
 	// same deletion state as one loaded from the full view.
 	Deletion *store.DeletionInfo `json:"deletion"`
-	// HarnessVendor and ModelSize have the same types and tags as the full
-	// item's fields and are copied from it, so compact emits exactly what
-	// full emits, including omitting them when empty.
+	// HarnessConfig, HarnessVendor and ModelSize have the same types and tags
+	// as the full item's fields and are copied from it, so compact emits
+	// exactly what full emits, including omitting them when empty.
+	HarnessConfig string `json:"harnessConfig,omitempty"`
 	HarnessVendor string `json:"harnessVendor,omitempty"`
 	ModelSize     string `json:"modelSize,omitempty"`
 }
@@ -113,6 +153,8 @@ func toCompact(a AgentWithCapabilities) AgentCompactItem {
 		Labels:            a.Labels,
 		Phase:             a.Phase,
 		Activity:          a.Activity,
+		SuspendReason:     a.SuspendReason,
+		SuspendPolicy:     a.SuspendPolicy,
 		ContainerStatus:   a.ContainerStatus,
 		Message:           a.Message,
 		MessageMode:       a.MessageMode,
@@ -124,6 +166,7 @@ func toCompact(a AgentWithCapabilities) AgentCompactItem {
 		Cap:               a.Cap,
 		Messageability:    a.Messageability,
 		Deletion:          a.Deletion,
+		HarnessConfig:     a.HarnessConfig,
 		HarnessVendor:     a.HarnessVendor,
 		ModelSize:         a.ModelSize,
 	}
@@ -159,19 +202,57 @@ func legacyAgentListView(query url.Values) string {
 	return agentListViewFull
 }
 
+// setAgentListLastReincarnatedAt populates LastReincarnatedAt for a page of
+// agents with a single batched store query. Errors are logged at warn level
+// unless the request context has already ended, and never fail the list
+// response.
+func (s *Server) setAgentListLastReincarnatedAt(ctx context.Context, agents []AgentWithCapabilities) {
+	if s == nil || s.store == nil || len(agents) == 0 || ctx.Err() != nil {
+		return
+	}
+	ids := make([]string, 0, len(agents))
+	for i := range agents {
+		if agents[i].ID != "" {
+			ids = append(ids, agents[i].ID)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	latest, err := s.store.LatestCompletedAgentReincarnationsAt(ctx, ids)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			slog.WarnContext(ctx, "agent list: reading latest completed reincarnations failed; omitting lastReincarnatedAt",
+				"error", err)
+		}
+		return
+	}
+	for i := range agents {
+		if ts, ok := latest[agents[i].ID]; ok {
+			t := ts.UTC()
+			agents[i].LastReincarnatedAt = &t
+		}
+	}
+}
+
 // writeAgentList writes a fully built agent list response in the requested
 // view. It is the last step of every agent list response on both
 // endpoints: everything that decides membership, order, cursors, counts,
 // stats and capabilities has already run, identically for both views, and
 // only the per-item shape differs. It first sets every item's harness
 // vendor and model size (setAgentListBadges), the same for both views, so
-// every list path carries them. With includeAuthority, the full view also
-// carries each item's authority state (setAgentListAuthority); the compact
-// view never does, so it makes no authority reads.
-func (s *Server) writeAgentList(ctx context.Context, w http.ResponseWriter, view string, includeAuthority bool, resp ListAgentsResponse) {
-	s.setAgentListBadges(ctx, resp.Agents)
+// every list path carries the badges. On the full view, inc.capabilities
+// adds resolvedHarness and harnessCapabilities (populateAgentListCapabilities)
+// and inc.authority adds each item's authority state (setAgentListAuthority);
+// the compact view never does either.
+func (s *Server) writeAgentList(ctx context.Context, w http.ResponseWriter, view string, inc agentListIncludes, resp ListAgentsResponse) {
+	memo := s.setAgentListBadges(ctx, resp.Agents)
 	if view != agentListViewCompact {
-		if includeAuthority {
+		s.setAgentListLastReincarnatedAt(ctx, resp.Agents)
+		if inc.capabilities {
+			s.populateAgentListCapabilities(ctx, resp.Agents, memo)
+		}
+		if inc.authority {
 			s.setAgentListAuthority(ctx, resp.Agents)
 		}
 		writeJSON(w, http.StatusOK, resp)

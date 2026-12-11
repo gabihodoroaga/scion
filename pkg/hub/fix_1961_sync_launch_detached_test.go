@@ -170,7 +170,7 @@ func TestSyncLaunch_LifecycleStart_DispatchHonoursOwnTimeout(t *testing.T) {
 	require.Len(t, disp.ctxErrs, 1)
 	require.ErrorIs(t, disp.ctxErrs[0], context.DeadlineExceeded, "the start dispatch ctx must be done at its deadline")
 	assert.GreaterOrEqual(t, rec.Code, 500, rec.Body.String())
-	assert.False(t, hasReservation(t, s, store.LimitMaxAgentsPerBroker, agent.ID), "a timed-out start rolls back its reservation")
+	assert.True(t, hasReservation(t, s, store.LimitMaxAgentsPerBroker, agent.ID), "F3: a timed-out start (startUnconfirmed) keeps its reservation until the start-claim reaper settles it")
 }
 
 // The client gives up during the restart's stop leg: the start leg still
@@ -203,7 +203,7 @@ func TestSyncLaunch_CreateExistingAgent_ClientCancelDuringDispatch(t *testing.T)
 		phase state.Phase
 		req   CreateAgentRequest
 	}{
-		{name: "suspended-resume", phase: state.PhaseSuspended},
+		{name: "suspended-resume", phase: state.PhaseSuspended, req: CreateAgentRequest{Resume: true}},
 		{name: "stopped-resume", phase: state.PhaseStopped, req: CreateAgentRequest{Resume: true}},
 		{name: "provisioning-start", phase: state.PhaseProvisioning},
 	}
@@ -381,7 +381,7 @@ func TestSyncLaunch_OwnDeadline_RemainingSites(t *testing.T) {
 			name: "existing-suspended-resume",
 			setup: func(t *testing.T, s store.Store, project *store.Project) (string, string, any) {
 				createSiteAgent(t, s, project, "own-deadline-suspended", state.PhaseSuspended, store.RunIntentStopped)
-				return http.MethodPost, "/api/v1/agents", CreateAgentRequest{Name: "own-deadline-suspended", ProjectID: project.ID, Task: "work"}
+				return http.MethodPost, "/api/v1/agents", CreateAgentRequest{Name: "own-deadline-suspended", ProjectID: project.ID, Task: "work", Resume: true}
 			},
 			wantCalls: 1,
 		},

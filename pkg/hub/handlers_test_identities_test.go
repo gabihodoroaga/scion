@@ -841,29 +841,6 @@ func TestTestIdentity_ReservedDomainRefusedEverywhere(t *testing.T) {
 		assert.Equal(t, http.StatusForbidden, rec.Code)
 	})
 
-	t.Run("legacy trusted proxy headers", func(t *testing.T) {
-		reached := false
-		handler := UnifiedAuthMiddleware(AuthConfig{Mode: "production", TrustedProxies: []string{"192.0.2.1"}})(
-			http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { reached = true; w.WriteHeader(http.StatusOK) }))
-		for _, email := range []string{existing.Email, reserved} {
-			req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
-			req.RemoteAddr = "192.0.2.1:1234"
-			req.Header.Set("X-Forwarded-User-Id", existing.ID)
-			req.Header.Set("X-Forwarded-User-Email", email)
-			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, req)
-			assert.Equal(t, http.StatusForbidden, rec.Code, email)
-		}
-		assert.False(t, reached)
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/auth/me", nil)
-		req.RemoteAddr = "192.0.2.1:1234"
-		req.Header.Set("X-Forwarded-User-Id", "u1")
-		req.Header.Set("X-Forwarded-User-Email", "person@scion-test.invalid")
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, req)
-		assert.Equal(t, http.StatusOK, rec.Code, "an ordinary email still passes")
-	})
-
 	t.Run("GSA resolver", func(t *testing.T) {
 		resolver := NewGoogleIdentityResolver(newFakeUserStore(), newMemExtIDStore(), alwaysAuthorized, nil, nil)
 		user, err := resolver.Resolve(ctx, &ValidatedGoogleIdentity{
@@ -1038,4 +1015,27 @@ func TestTestIdentity_StoreRefusesEmailIntoReservedDomain(t *testing.T) {
 	require.NoError(t, s.CreateUser(ctx, u))
 	u.Email = "mover@" + store.TestFixtureEmailDomain
 	assert.ErrorIs(t, s.UpdateUser(ctx, u), store.ErrTestFixtureKindRefused)
+}
+
+func TestTestIdentity_TokenReissueRejectsInactive(t *testing.T) {
+	srv, s := newTestIdentityServer(t, true)
+	ctx := context.Background()
+	_, issuerTok := tiIssuer(t, srv, s, "ti-reissue-inactive-issuer")
+
+	resp := tiIssue(t, srv, issuerTok, map[string]string{"role": "member", "purpose": "reissue-inactive"})
+	id := resp.Identity.ID
+
+	// Positive control: active identity can re-issue a token.
+	rec := tiPost(t, srv, issuerTok, "/api/v1/test-identities/"+id+"/token", nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	// Suspended identity is refused with 409 Conflict.
+	u, err := s.GetUser(ctx, id)
+	require.NoError(t, err)
+	u.Status = store.UserStatusSuspended
+	require.NoError(t, s.UpdateUser(ctx, u))
+
+	rec = tiPost(t, srv, issuerTok, "/api/v1/test-identities/"+id+"/token", nil)
+	assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "test identity is not active")
 }

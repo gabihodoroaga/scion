@@ -80,15 +80,20 @@ func newFakeRepairRuntime(t *testing.T, o fakeRepairOpts) *fakeRepairRuntime {
 	if o.psFails {
 		psExit = 1
 	}
+	// Write args via a temp file and mv so readers polling os.Stat (such as
+	// ran()) never observe a created-but-empty file if the process is killed
+	// mid-write.
+	psTmp := f.psArgs + ".tmp"
+	runTmp := f.runArgs + ".tmp"
 	script := fmt.Sprintf(`#!/bin/sh
 case "$1" in
 info) %s ;;
-ps) printf '%%s\n' "$@" > %q; printf '%%b\n' %q; exit %d ;;
+ps) printf '%%s\n' "$@" > %q && mv %q %q; printf '%%b\n' %q; exit %d ;;
 rm) echo "$*" >> %q; exit %d ;;
-run) printf '%%s\n' "$@" > %q; echo helper-output; %s ;;
+run) printf '%%s\n' "$@" > %q && mv %q %q; echo helper-output; %s ;;
 esac
 exit 99
-`, info, f.psArgs, o.psOut, psExit, f.rmCalls, rmExit, f.runArgs, runTail)
+`, info, psTmp, psTmp, f.psArgs, o.psOut, psExit, f.rmCalls, rmExit, runTmp, runTmp, f.runArgs, runTail)
 	if err := os.WriteFile(f.bin, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -776,15 +781,24 @@ func TestDockerRuntime_RepairAgentHomeOwnershipSweepFailures(t *testing.T) {
 				t.Errorf("log %q lacks %q", logs.String(), tc.wantLog)
 			}
 			// Rejected ids are reported in one warning, at most three of
-			// them quoted.
-			if n := strings.Count(logs.String(), "Ignoring unexpected leftover"); n > 1 {
-				t.Errorf("rejected ids logged in %d warnings, want 1: %s", n, logs.String())
+			// them quoted. Scope the absence checks to that warning line so
+			// unrelated log output cannot cause false positives.
+			var rejectedLines []string
+			for _, line := range strings.Split(logs.String(), "\n") {
+				if strings.Contains(line, "Ignoring unexpected leftover") {
+					rejectedLines = append(rejectedLines, line)
+				}
 			}
-			if strings.Contains(logs.String(), "TAILTAIL") {
-				t.Errorf("log quotes the tail of an overlong rejected id: %s", logs.String())
+			if len(rejectedLines) > 1 {
+				t.Errorf("rejected ids logged in %d warnings, want 1: %s", len(rejectedLines), logs.String())
 			}
-			if strings.Contains(logs.String(), "zz4") {
-				t.Errorf("log quotes more than the first three rejected ids: %s", logs.String())
+			for _, line := range rejectedLines {
+				if strings.Contains(line, "TAILTAIL") {
+					t.Errorf("log quotes the tail of an overlong rejected id: %s", line)
+				}
+				if strings.Contains(line, "zz4") {
+					t.Errorf("log quotes more than the first three rejected ids: %s", line)
+				}
 			}
 		})
 	}

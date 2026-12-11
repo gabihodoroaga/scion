@@ -11,7 +11,7 @@ Scion automatically handles discovering and injecting LLM credentials into agent
 
 Every agent is started by a Runtime Broker on behalf of a Hub. What the agent can pick up from your machine depends on where that broker runs:
 
-- **Workstation** (the broker inside `scion server start`, on your machine, with the Hub on loopback and dev auth): API keys exported in the shell you run `scion` from are sent with the start request. The harness login files in your home directory are given to the agent too; see [Host credential files on a workstation](#host-credential-files-on-a-workstation). Your gcloud ADC file is given to agents only when you opt in with `auto_inject_gcloud_adc: true` (the onboarding wizard offers it). Hub secrets take precedence over all of these.
+- **Workstation** (the broker inside `scion server start`, on your machine, with the Hub on loopback and dev auth): API keys exported in the shell you run `scion` from are sent with the start request. The harness login files in your home directory are given to the agent too; see [Host credential files on a workstation](#host-credential-files-on-a-workstation). Your gcloud ADC file is given to agents only when you opt in with `auto_inject_gcloud_adc: true` (the onboarding wizard offers it). A hosted server never gives agents the host's ADC file, whatever the setting says. Hub secrets take precedence over all of these.
 - **Hosted brokers**: the agent's environment is strictly isolated from the broker's host machine. You must provide credentials explicitly via Hub Secrets or profile settings, which are then securely injected into the agent container at launch.
 
 ## Host credential files on a workstation
@@ -124,7 +124,7 @@ The per-harness login and capture details:
 | **Claude** | `claude setup-token` | `CLAUDE_AUTH` (file `~/.claude/.credentials.json`); `CLAUDE_CODE_OAUTH_TOKEN` (extracted from the terminal scrollback after `setup-token`) |
 | **Gemini** | native Gemini auth (e.g. OAuth login) | `GEMINI_OAUTH_CREDS` (file `~/.gemini/oauth_creds.json`) |
 | **Codex** | `codex login --device-auth` | `CODEX_AUTH` (file `~/.codex/auth.json`) |
-| **OpenCode** | `opencode auth login` | `OPENCODE_AUTH` (file `~/.local/share/opencode/auth.json`) |
+| **OpenCode** | `opencode auth login --standalone` | `OPENCODE_AUTH` (exported via `opencode auth export --standalone`, staged at `~/.local/share/opencode/auth.json` and imported via `opencode auth import --standalone`) |
 | **Copilot** | `copilot login` | `COPILOT_CONFIG` (file `~/.copilot/config.json`) |
 | **Hermes** | `hermes setup` | *(none — Hermes is API-key only; provide the key up front)* |
 | **Pi** | `pi`, then `/login` | `PI_AUTH` (file `~/.pi/agent/auth.json`) |
@@ -269,7 +269,7 @@ The `gcloud-adc` secret automatically writes the ADC file to the well-known GCP 
 :::
 
 :::tip[Claude Vertex AI Translation]
-For the Claude harness in `vertex-ai` mode, Scion sets `CLAUDE_CODE_USE_VERTEX=1` and translates `GOOGLE_CLOUD_PROJECT` to `ANTHROPIC_VERTEX_PROJECT_ID` and the resolved region (`GOOGLE_CLOUD_LOCATION`, `GOOGLE_CLOUD_REGION`, or `CLOUD_ML_REGION`) to `CLOUD_ML_REGION` during container provisioning (including on Cloud Run, where the resolved values override the harness bundle's `${GOOGLE_CLOUD_PROJECT}` and `${GOOGLE_CLOUD_LOCATION}` environment placeholders). This ensures that Claude Code's native Vertex AI client authenticates and operates against the intended project and region without manual environment adjustments.
+For the Claude harness in `vertex-ai` mode, the container-side provisioner sets `CLAUDE_CODE_USE_VERTEX=1` and translates `GOOGLE_CLOUD_PROJECT` to `ANTHROPIC_VERTEX_PROJECT_ID` and the resolved region (`GOOGLE_CLOUD_LOCATION`, `GOOGLE_CLOUD_REGION`, or `CLOUD_ML_REGION`) to `CLOUD_ML_REGION` during container provisioning (including on Cloud Run, where Scion forwards the resolved `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, and `GOOGLE_CLOUD_REGION` values to the container). This ensures that Claude Code's native Vertex AI client authenticates and operates against the intended project and region without manual environment adjustments.
 :::
 
 :::tip[Antigravity Vertex AI & ADC]
@@ -298,7 +298,7 @@ path in your home directory; see [Host credential files on a workstation](#host-
 | **Gemini** | `~/.gemini/oauth_creds.json` | `GEMINI_OAUTH_CREDS` |
 | **Claude** | `~/.claude/.credentials.json` | `CLAUDE_AUTH` |
 | **Codex** | `~/.codex/auth.json` | `CODEX_AUTH` |
-| **OpenCode** | `~/.local/share/opencode/auth.json` | `OPENCODE_AUTH` |
+| **OpenCode** | `~/.local/share/opencode/auth.json` (imported via `opencode auth import --standalone`; export from OpenCode 2.x with `opencode auth export --standalone`) | `OPENCODE_AUTH` |
 | **Copilot** | `~/.copilot/config.json` | `COPILOT_CONFIG` |
 | **Antigravity** | `~/.gemini/antigravity-cli/antigravity-oauth-token` | `AGY_TOKEN` |
 
@@ -332,10 +332,14 @@ This lets you launch an agent, log in to the harness interactively (e.g. `claude
 (see below). Every bundle declares `no_auth.behavior: drop-to-shell` along with a message, and
 optionally a login command to run first. Copilot runs no command: it starts a shell with sign-in
 instructions. A harness-config can add environment variables for no-auth mode only, in a
-`no-auth-env.yaml` file next to its `config.yaml` with one `env` map. Copilot's sets
-`DBUS_SESSION_BUS_ADDRESS: unix:path=/home/scion/.scion/harness/no-session-bus`, so in that mode
-it runs with no session bus and keeps its sign-in in `~/.copilot/config.json`. Starts with
-credentials never get these variables.
+`no-auth-env.yaml` file next to its `config.yaml` with one `env` map; an entry never replaces a
+value already set, including one from the harness config's own `env`. Starts with credentials
+never get these variables. Copilot's `config.yaml` sets `DBUS_SESSION_BUS_ADDRESS: "disabled:"`
+by default for every start, so it runs with no session bus in every mode and keeps its sign-in in
+`~/.copilot/config.json`; its `no-auth-env.yaml` (a missing bus path) is only a fallback if that
+entry is removed. A value set for the agent, for example in
+`profiles.<profile>.harness_overrides.copilot.env`, replaces the default (see
+`harnesses/copilot/README.md`).
 
 The fallback applies only to **automatic** resolution. If you selected an auth type via the
 [Explicit Path](#the-explicit-path), the fallback is disabled — the required credentials must be
@@ -352,8 +356,8 @@ Broker cannot see (volumes, file secrets, a persistent home, pre-start hooks). A
 configs declare a no-auth fallback, so for them only an explicit auth type can fail this way.
 
 :::note[Git Credentials and GCP Service Accounts in No-Auth Fallback]
-* **Git Credentials Exemption**: During a no-auth fallback (when LLM credentials are not yet found or captured), Scion previously suppressed all secrets. Now, Git credentials (specifically `GITHUB_TOKEN`) are **exempt from suppression**. Scion will resolve `GITHUB_TOKEN` from project secrets (with a fallback to user-scoped secrets) so that repository cloning in `clone-per-agent` workspaces succeeds even when running in no-auth fallback mode.
-* **GCP Service Account Check**: To prevent false no-auth fallback triggers, Scion skips explicit environment variable checks for GCP-backed auth types when a verified Google Cloud Service Account (SA) is assigned to the agent.
+* **Strict Secret Suppression with Git Clone Exemption**: When an agent starts in `NoAuth` fallback mode (no LLM credentials resolved), the Hub withholds all Hub-resolved environment variables and secrets — including `always`-injected environment variables, `file` secrets, and harness credentials — except `GITHUB_TOKEN` (resolved from project secrets, or from the owner's user-scoped `GITHUB_TOKEN` when the agent's delegation chain is recorded to the owner) so repository cloning in `clone-per-agent` and `worktree-per-agent` workspaces still succeeds without exposing other secrets to an unauthenticated shell.
+* **GCP Service Account Check**: To prevent false no-auth fallback triggers, Scion skips explicit environment variable checks for GCP-backed auth types when a verified Google Cloud Service Account (SA) is assigned to the agent (unless the agent's resolved GCP identity mode is explicitly `block`, in which case any project default service account is ignored).
 :::
 
 ## Capturing Credentials from a Running Agent
@@ -368,7 +372,7 @@ After logging in interactively inside the agent (via `scion attach` or the termi
 
 Credential capture supports scoping captured credentials to either the **project** (visible to all agents in the project) or the **user** (personal secrets visible only to your own agents).
 
-*   **In the Web UI**: Clicking the **Capture Auth** button triggers an interactive dialog allowing you to choose between **Project** scope and **User** scope before executing the capture script.
+*   **In the Web UI**: Clicking the **Capture Auth** button triggers an interactive dialog allowing you to choose between **Project** scope and **User** scope before executing the capture script. If `~/.scion/harness/capture_auth.py` is absent in the container (for example when [`server.broker.allow_container_script_harnesses`](/scion/reference/server-config/#broker-settings-serverbroker) is `false` on the Runtime Broker), the terminal page shows a warning toast instead of sending the command.
 *   **Via CLI/Script**: The `capture_auth.py` script defaults to `user` scope with progeny enabled. You can optionally override this with `--scope project` to make the credential available to all users in the project:
     ```bash
     # Capture credentials to the user scope (default)
@@ -379,7 +383,7 @@ Credential capture supports scoping captured credentials to either the **project
     ```
 
 **Hub admins can restrict this to user scope only.** If the "Restrict agent-written secrets to
-profile scope" setting is on (Admin > Server Config, `agent_secrets.user_scope_only`), the hub
+profile scope" setting is on (Admin > Access Settings > Agent & Broker Access, `agent_secrets.user_scope_only`), the hub
 rejects any project-scope write an agent attempts — capture included — with a 403, whatever
 harness, flag, or `--force` is used. In the Web UI, the Project option in the Capture Auth dialog
 is disabled with an explanation and Profile is preselected while the setting is on; retrying a
@@ -393,7 +397,7 @@ The host generates a capture manifest (`inputs/capture-auth-config.json`) from t
 `auth.types.*.required_files` declarations — every credential file the harness can authenticate
 with that has a well-known path. `capture_auth.py` reads that manifest, locates each file the
 harness just wrote, and stores it as a secret by shelling out to
-`sciontool secret set <key> @<file> --type <type> --target <path> --scope <project|user> --allow-progeny`.
+`scion secret set <key> @<file> --type <type> --target <path> --scope <project|user> --allow-progeny`.
 
 By default, all capture paths use **user scope** with **progeny enabled** (`--allow-progeny`), meaning the credentials are kept private to your user identity but safely passed down to any child agents (progeny) your agent creates.
 
@@ -433,7 +437,7 @@ python3 ~/.scion/harness/capture_auth.py --scope project --force
 
 :::note
 There is currently no `scion auth capture` CLI wrapper; capture is performed by running
-`capture_auth.py` inside the agent (or clicking the button in the Web UI), which delegates to `sciontool secret set`.
+`capture_auth.py` inside the agent (or clicking the button in the Web UI), which delegates to `scion secret set`.
 :::
 
 ## Persistence Across Restarts
@@ -507,7 +511,7 @@ Two diagnostic commands help troubleshoot auth and connectivity:
 
 When an agent creates sub-agents (progeny), Scion enforces strict controls over which secrets those child agents can access.
 
-By default, child agents operate under a **granular secret access** model. They do not automatically inherit all secrets from the project or their parent. Instead, they only have access to the credentials necessary to perform their specific tasks, maintaining a least-privilege security boundary across the agent ancestry chain.
+By default, child agents operate under a **granular secret access** model. They do not automatically inherit all secrets from the project or their parent. Instead, they only have access to the credentials necessary to perform their specific tasks, maintaining a least-privilege security boundary across the agent ancestry chain. **Agent-scoped secrets** (gated by `hub.agent_secrets`) are bound to a single agent and never propagate to child agents (`allowProgeny` is rejected); see [Agent-Scoped Secrets](/scion/hosted/user/secrets/#agent-scoped-secrets).
 
 ### Propagation of User-Scoped Secrets (`--allow-progeny`)
 
@@ -553,7 +557,7 @@ Scion agents frequently need to interact with remote Git repositories to push ch
 
 ### GitHub App Integration (Recommended)
 
-Scion provides deep integration with GitHub Apps to manage Git credentials automatically, eliminating the need to manage static PATs.
+Scion provides deep integration with GitHub Apps to manage Git credentials automatically, eliminating the need to manage static PATs. A Hub admin sets up the App once; see [GitHub App Setup](/scion/hosted/single-node/github-app/).
 
 1. **Automated Token Refresh**: The Scion Hub maintains a background refresh loop that constantly mints valid installation tokens for your GitHub App.
 2. **Credential Helper**: Scion injects `sciontool` as a Git credential helper into the agent container (`git config --global credential.helper`).

@@ -28,6 +28,8 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
+
+	"github.com/GoogleCloudPlatform/scion/pkg/util/rootopen"
 )
 
 // ---------------------------------------------------------------------------
@@ -48,12 +50,6 @@ type AttachmentRef struct {
 	// artifact by newArtifactAttachmentRef, for delivery into an agent's
 	// home. Never serialized.
 	sha256 string
-	// projectedPath and projectedMount are the container path and shared
-	// dir of an artifact attachment's projection into the project's
-	// scratchpad (ptone/scion#5827), set by stageChatAttachments on
-	// the send path and carried into AttachmentDelivery. Never serialized.
-	projectedPath  string
-	projectedMount string
 }
 
 // AttachmentStore abstracts file storage for chat attachments.
@@ -146,27 +142,44 @@ var DangerousExtensions = map[string]bool{
 	// double-click.
 	".sh": true, ".bash": true, ".zsh": true, ".ksh": true, ".csh": true,
 	".command": true, ".desktop": true,
-	// Windows shortcut and settings files that can execute commands or modify
-	// the system on open — none has a legitimate chat attachment use.
-	".lnk": true, ".url": true, ".scf": true, ".reg": true,
-	".settingcontent-ms": true, ".cpl": true,
+	// Windows shell-integration, shortcut, setup, console, and settings files
+	// that trigger system actions or execute commands on open — none has a
+	// legitimate chat attachment use.
+	".lnk": true, ".url": true, ".website": true, ".scf": true,
+	".reg": true, ".inf": true, ".cpl": true, ".msc": true,
+	".settingcontent-ms": true, ".library-ms": true,
+	".searchconnector-ms": true, ".search-ms": true,
 	".application": true, ".appref-ms": true,
+	".theme": true, ".themepack": true, ".desktopthemepackfile": true,
+	".diagcab": true,
 }
 
-// attachmentExt returns the lower-cased extension that the blocklist above and
-// the classifier's text-like list both judge. It is deliberately the only such
-// parse: two copies of "lower-case filepath.Ext" is how two answers to the same
-// question begin to disagree.
+// attachmentExt returns the lower-cased extension after stripping any NTFS
+// alternate data stream suffix (":" and everything after it).
 //
 // The name is normalised first, because the blocklist is a claim about the file
 // a recipient ends up with rather than about the exact bytes of the upload's
-// filename. Windows drops trailing dots and spaces when it creates a file, so
-// "payload.sh " arrives on disk as "payload.sh"; a zero-width space or a NUL
+// filename. Windows drops trailing dots and spaces when it creates a file, and
+// treats ":" as an NTFS alternate data stream separator (so "payload.lnk::$DATA"
+// or "payload.lnk:stream.txt" names "payload.lnk"); a zero-width space or a NUL
 // inside the extension is invisible in every UI that will ever show the name.
-// Both spellings reached the disk as an accepted text file before this. Trailing
-// noise is trimmed and invisible runes are dropped so that every spelling of an
-// extension is judged as the extension it will behave as.
+// Stream suffixes and trailing noise are stripped and invisible runes are
+// dropped so that every spelling of an extension is judged as the extension it
+// will behave as.
+//
+// Blocklist refusal goes through refusedAttachmentExt (the single refusal gate
+// shared by SanitizeFilename and ClassifyAttachment), while text-like MIME
+// classification uses normalizeAttachmentExt on the full name.
 func attachmentExt(name string) string {
+	if before, _, ok := strings.Cut(name, ":"); ok {
+		name = before
+	}
+	return normalizeAttachmentExt(name)
+}
+
+// normalizeAttachmentExt extracts and lower-cases the extension after trimming
+// trailing dots and ignorable runes, without stripping ":" stream suffixes.
+func normalizeAttachmentExt(name string) string {
 	name = strings.TrimRightFunc(name, func(r rune) bool {
 		return r == '.' || isIgnorableFilenameRune(r)
 	})
@@ -176,6 +189,22 @@ func attachmentExt(name string) string {
 		}
 		return unicode.ToLower(r)
 	}, filepath.Ext(name))
+}
+
+// refusedAttachmentExt returns the canonical blocked extension when name
+// matches DangerousExtensions or refusedMarkupExtensions, checking both the
+// stream-stripped name (for NTFS alternate data stream spellings) and the full
+// name (for POSIX filenames containing ":" before a blocked extension).
+func refusedAttachmentExt(name string) (string, bool) {
+	if ext := attachmentExt(name); DangerousExtensions[ext] || refusedMarkupExtensions[ext] {
+		return ext, true
+	}
+	if strings.Contains(name, ":") {
+		if ext := normalizeAttachmentExt(name); DangerousExtensions[ext] || refusedMarkupExtensions[ext] {
+			return ext, true
+		}
+	}
+	return "", false
 }
 
 // isIgnorableFilenameRune reports whether a rune carries no visible weight in a
@@ -218,8 +247,7 @@ func SanitizeFilename(name string) (string, error) {
 	// Both lists share one refusal message. Markup is refused because it
 	// would be served back as its own document type; #1098 tracks
 	// re-admitting it safely.
-	switch ext := attachmentExt(name); {
-	case DangerousExtensions[ext], refusedMarkupExtensions[ext]:
+	if ext, refused := refusedAttachmentExt(name); refused {
 		return "", fmt.Errorf("files with a %s extension are not accepted", ext)
 	}
 	// Truncate if too long (preserve extension). This parse is about keeping a
@@ -236,6 +264,16 @@ func SanitizeFilename(name string) (string, error) {
 			base = base[:maxBase]
 		}
 		name = base + ext
+		if len(name) > MaxFilenameLength {
+			name = name[:MaxFilenameLength]
+		}
+	}
+	// Re-check the blocklist on the final stored name and the reduced delivery
+	// name so truncation cannot expose a refused extension.
+	for _, candidate := range []string{name, reduceAttachmentName(name)} {
+		if ext, refused := refusedAttachmentExt(candidate); refused {
+			return "", fmt.Errorf("files with a %s extension are not accepted", ext)
+		}
 	}
 	return name, nil
 }
@@ -255,15 +293,52 @@ func SanitizeFilename(name string) (string, error) {
 // shared-nothing replication.
 type LocalDiskAttachmentStore struct {
 	baseDir string
+	// maxSize is the explicit configured per-file cap in bytes when maxSizeFn
+	// is nil. Zero or negative means MaxAttachmentSize.
+	maxSize int64
+	// maxSizeFn, when non-nil, returns the current live configured per-file
+	// cap in bytes (e.g. from Layer-1 operational settings). Save enforces
+	// this cap directly and never trusts caller-supplied size to raise it.
+	maxSizeFn func() int64
 }
 
-// NewLocalDiskAttachmentStore creates a new local-disk attachment store.
+// NewLocalDiskAttachmentStore creates a new local-disk attachment store with
+// the default MaxAttachmentSize per-file cap.
 // The baseDir is created if it does not exist.
 func NewLocalDiskAttachmentStore(baseDir string) (*LocalDiskAttachmentStore, error) {
+	return NewLocalDiskAttachmentStoreWithMaxSize(baseDir, MaxAttachmentSize)
+}
+
+// NewLocalDiskAttachmentStoreWithMaxSize creates a new local-disk attachment
+// store enforcing maxSize bytes per file (falling back to MaxAttachmentSize
+// when maxSize <= 0). The baseDir is created if it does not exist.
+func NewLocalDiskAttachmentStoreWithMaxSize(baseDir string, maxSize int64) (*LocalDiskAttachmentStore, error) {
 	if err := os.MkdirAll(baseDir, 0o755); err != nil {
 		return nil, fmt.Errorf("attachment store: create base dir: %w", err)
 	}
-	return &LocalDiskAttachmentStore{baseDir: baseDir}, nil
+	return &LocalDiskAttachmentStore{baseDir: baseDir, maxSize: maxSize}, nil
+}
+
+// NewLocalDiskAttachmentStoreWithLimit creates a new local-disk attachment
+// store whose per-file cap is resolved live via limitFn on each Save (falling
+// back to MaxAttachmentSize when limitFn is nil or returns <= 0).
+func NewLocalDiskAttachmentStoreWithLimit(baseDir string, limitFn func() int64) (*LocalDiskAttachmentStore, error) {
+	if err := os.MkdirAll(baseDir, 0o755); err != nil {
+		return nil, fmt.Errorf("attachment store: create base dir: %w", err)
+	}
+	return &LocalDiskAttachmentStore{baseDir: baseDir, maxSizeFn: limitFn}, nil
+}
+
+func (s *LocalDiskAttachmentStore) effectiveMaxSize() int64 {
+	if s.maxSizeFn != nil {
+		if n := s.maxSizeFn(); n > 0 {
+			return n
+		}
+	}
+	if s.maxSize > 0 {
+		return s.maxSize
+	}
+	return MaxAttachmentSize
 }
 
 // Save stores file content to disk and returns the metadata.
@@ -271,8 +346,17 @@ func (s *LocalDiskAttachmentStore) Save(_ context.Context, projectID, filename s
 	id := uuid.New().String()
 	now := time.Now().UTC()
 
+	rel, err := storeRelDir(projectID, id)
+	if err != nil {
+		return AttachmentMeta{}, fmt.Errorf("attachment store: %w", err)
+	}
+	if err := validStagingComponent(filename); err != nil {
+		return AttachmentMeta{}, fmt.Errorf("attachment store: attachment filename: %w", err)
+	}
+
 	// Build storage path: <baseDir>/<projectID>/<uuid>/<filename>
-	dir := filepath.Join(s.baseDir, projectID, id)
+	// (or <baseDir>/<uuid>/<filename> for an upload with no project).
+	dir := filepath.Join(s.baseDir, rel)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return AttachmentMeta{}, fmt.Errorf("attachment store: create dir: %w", err)
 	}
@@ -286,15 +370,18 @@ func (s *LocalDiskAttachmentStore) Save(_ context.Context, projectID, filename s
 	}
 	defer func() { _ = f.Close() }()
 
-	written, err := io.Copy(f, io.LimitReader(content, MaxAttachmentSize+1))
+	// Enforce the store's explicit configured cap; never trust caller-supplied
+	// size to raise the limit.
+	limit := s.effectiveMaxSize()
+	written, err := io.Copy(f, io.LimitReader(content, limit+1))
 	if err != nil {
 		// Clean up on write failure.
 		_ = os.Remove(filePath)
 		return AttachmentMeta{}, fmt.Errorf("attachment store: write file: %w", err)
 	}
-	if written > MaxAttachmentSize {
+	if written > limit {
 		_ = os.Remove(filePath)
-		return AttachmentMeta{}, fmt.Errorf("file exceeds maximum size of %d bytes", MaxAttachmentSize)
+		return AttachmentMeta{}, fmt.Errorf("file exceeds maximum size of %d bytes", limit)
 	}
 
 	return AttachmentMeta{
@@ -338,7 +425,7 @@ func (s *LocalDiskAttachmentStore) Get(_ context.Context, projectID, id string) 
 	}
 	defer func() { _ = root.Close() }()
 
-	dir, err := root.Open(rel)
+	dir, err := rootopen.OpenDir(root, filepath.ToSlash(rel))
 	if err != nil {
 		return nil, AttachmentMeta{}, fmt.Errorf("attachment not found: %s", id)
 	}
@@ -349,27 +436,14 @@ func (s *LocalDiskAttachmentStore) Get(_ context.Context, projectID, id string) 
 	}
 
 	filename := entries[0].Name()
-	filePath := filepath.Join(rel, filename)
+	filePath := filepath.ToSlash(filepath.Join(rel, filename))
 
-	// Use Lstat (not Stat) to detect symlinks — refuse to open anything
-	// that is not a regular file.
-	info, err := root.Lstat(filePath)
+	f, info, err := rootopen.OpenRegularForRead(root, filePath, nil)
 	if err != nil {
-		return nil, AttachmentMeta{}, fmt.Errorf("attachment stat: %w", err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return nil, AttachmentMeta{}, fmt.Errorf("attachment not a regular file: %s", id)
-	}
-
-	f, err := root.Open(filePath)
-	if err != nil {
+		if errors.Is(err, rootopen.ErrRefused) {
+			return nil, AttachmentMeta{}, fmt.Errorf("attachment not a regular file: %s", id)
+		}
 		return nil, AttachmentMeta{}, fmt.Errorf("attachment open: %w", err)
-	}
-	// The open itself is checked again: the name could have been replaced
-	// between the Lstat and the open.
-	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() || !os.SameFile(fi, info) {
-		_ = f.Close()
-		return nil, AttachmentMeta{}, fmt.Errorf("attachment not a regular file: %s", id)
 	}
 
 	meta := AttachmentMeta{

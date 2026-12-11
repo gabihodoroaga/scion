@@ -17,8 +17,12 @@ package hubclient
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
+	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/apiclient"
 )
@@ -44,6 +48,10 @@ type ProjectService interface {
 	// the hub refuses (409) while the project has agents not yet deleted.
 	Delete(ctx context.Context, projectID string, opts *DeleteProjectOptions) error
 
+	// DeleteWithResult removes a project like Delete and returns any kept
+	// storage items when the Hub answers 200 OK instead of 204 No Content.
+	DeleteWithResult(ctx context.Context, projectID string, opts *DeleteProjectOptions) (*DeleteProjectResult, error)
+
 	// Leave removes the caller's own direct roles on the project
 	// (POST /api/v1/projects/{id}/leave). With dryRun the hub computes the
 	// result and changes nothing.
@@ -53,6 +61,14 @@ type ProjectService interface {
 	// whether the caller could grant each one through the members PUT
 	// (GET /api/v1/projects/{id}/members/assignable-roles).
 	AssignableRoles(ctx context.Context, projectID string) ([]AssignableProjectRole, error)
+
+	// GetApp returns the bound Scion Application and snapshot metadata for
+	// projectID (GET /api/v1/projects/{id}/app).
+	GetApp(ctx context.Context, projectID string) (*ProjectAppResponse, error)
+
+	// SyncApp re-snapshots a workstation-local (source_kind=local) Scion
+	// Application from disk (POST /api/v1/projects/{id}/app/sync).
+	SyncApp(ctx context.Context, projectID string, req *ProjectAppSyncRequest) (*ProjectAppSyncResponse, error)
 
 	// ListAgents returns agents in a project.
 	ListAgents(ctx context.Context, projectID string, opts *ListAgentsOptions) (*ListAgentsResponse, error)
@@ -100,6 +116,110 @@ type ProjectService interface {
 
 	// Clone creates a new project seeded from an existing project's configuration.
 	Clone(ctx context.Context, sourceID string, req CloneProjectRequest) (*Project, error)
+
+	// ExportInventory inspects a project's exportable and excluded items,
+	// dependency graph, requirements, and metadata defaults.
+	ExportInventory(ctx context.Context, projectID string, sel *ProjectBundleSelection) (*ExportProjectBundleInventory, error)
+
+	// Export downloads a portable .scion-project.tgz template bundle (or
+	// manifest YAML when ManifestOnly is set) for a project.
+	Export(ctx context.Context, projectID string, req *ExportProjectBundleRequest) (*ExportProjectBundleResult, error)
+
+	// ImportDryRun uploads a bundle with dryRun=true and returns the import plan.
+	ImportDryRun(ctx context.Context, req ImportProjectBundleRequest, bundle io.Reader) (*ImportProjectBundlePlan, error)
+
+	// Import uploads and imports a bundle into a new project.
+	Import(ctx context.Context, req ImportProjectBundleRequest, bundle io.Reader) (*ImportProjectBundleResponse, error)
+
+	// ImportChecklist re-derives the post-import setup checklist for a project.
+	ImportChecklist(ctx context.Context, projectID string) (*ImportProjectBundleChecklistResponse, error)
+
+	// GetGitHubTriggerSettings retrieves the project's GitHub trigger source
+	// settings, readiness, and repository routing status
+	// (GET /api/v1/projects/{id}/trigger-sources/github).
+	GetGitHubTriggerSettings(ctx context.Context, projectID string) (*ProjectGitHubTriggerSettings, error)
+
+	// UpdateGitHubTriggerSettings updates the project's GitHub trigger source
+	// settings (PUT /api/v1/projects/{id}/trigger-sources/github).
+	UpdateGitHubTriggerSettings(ctx context.Context, projectID string, req *UpdateProjectGitHubTriggerSettingsRequest) (*ProjectGitHubTriggerSettings, error)
+
+	// GetJiraTriggerSettings retrieves the project's Jira trigger source
+	// settings and readiness warnings
+	// (GET /api/v1/projects/{id}/trigger-sources/jira).
+	GetJiraTriggerSettings(ctx context.Context, projectID string) (*ProjectJiraTriggerSettings, error)
+
+	// UpdateJiraTriggerSettings updates the project's Jira trigger source
+	// settings (PUT /api/v1/projects/{id}/trigger-sources/jira).
+	UpdateJiraTriggerSettings(ctx context.Context, projectID string, req *UpdateProjectJiraTriggerSettingsRequest) (*ProjectJiraTriggerSettings, error)
+
+	// GetGitHub retrieves the project's GitHub App integration read model
+	// (GET /api/v1/projects/{id}/github).
+	GetGitHub(ctx context.Context, projectID string) (*ProjectGitHub, error)
+
+	// BindGitHubInstallation binds a GitHub App installation to a project
+	// (PUT /api/v1/projects/{id}/github-installation).
+	BindGitHubInstallation(ctx context.Context, projectID string, installationID int64) (*BindGitHubInstallationResponse, error)
+
+	// UnbindGitHubInstallation removes the GitHub App installation association
+	// from a project (DELETE /api/v1/projects/{id}/github-installation).
+	UnbindGitHubInstallation(ctx context.Context, projectID string) error
+
+	// SetGitHubPermissions replaces the project's custom GitHub App token
+	// permissions (PUT /api/v1/projects/{id}/github-permissions).
+	SetGitHubPermissions(ctx context.Context, projectID string, perms GitHubTokenPermissions) (*GitHubTokenPermissions, error)
+
+	// ResetGitHubPermissions resets the project's GitHub App token permissions
+	// back to defaults (DELETE /api/v1/projects/{id}/github-permissions).
+	ResetGitHubPermissions(ctx context.Context, projectID string) error
+
+	// SetGitHubExtraRepos replaces the project's extra read-only repositories
+	// list with compare-and-set version checking
+	// (PUT /api/v1/projects/{id}/github-extra-repos).
+	SetGitHubExtraRepos(ctx context.Context, projectID string, repos []string, expectedVersion string) (*ProjectGitHubExtraRepos, error)
+
+	// ClearGitHubExtraRepos removes all extra read-only repositories from a
+	// project (DELETE /api/v1/projects/{id}/github-extra-repos).
+	ClearGitHubExtraRepos(ctx context.Context, projectID string, expectedVersion string) (*ProjectGitHubExtraRepos, error)
+
+	// GetGitSSHKey retrieves the public metadata of the project's dedicated Git SSH key
+	// (GET /api/v1/projects/{id}/git/ssh-key).
+	GetGitSSHKey(ctx context.Context, projectID string) (*ProjectGitSSHKey, error)
+
+	// PutGitSSHKey generates or uploads the project's dedicated Git SSH key using
+	// optimistic concurrency (PUT /api/v1/projects/{id}/git/ssh-key).
+	PutGitSSHKey(ctx context.Context, projectID string, req *PutProjectGitSSHKeyRequest) (*ProjectGitSSHKey, error)
+
+	// DeleteGitSSHKey removes the project's dedicated Git SSH key
+	// (DELETE /api/v1/projects/{id}/git/ssh-key).
+	DeleteGitSSHKey(ctx context.Context, projectID string) error
+
+	// GetGitSSHKnownHosts retrieves the project's pinned known_hosts entries
+	// (GET /api/v1/projects/{id}/git/ssh-known-hosts).
+	GetGitSSHKnownHosts(ctx context.Context, projectID string) (*ProjectGitSSHKnownHosts, error)
+
+	// PutGitSSHKnownHosts updates the project's pinned known_hosts entries using
+	// optimistic concurrency (PUT /api/v1/projects/{id}/git/ssh-known-hosts).
+	PutGitSSHKnownHosts(ctx context.Context, projectID string, req *PutProjectGitSSHKnownHostsRequest) (*ProjectGitSSHKnownHosts, error)
+
+	// ScanGitSSHKnownHosts scans a remote SSH host for its host keys without persisting them
+	// (POST /api/v1/projects/{id}/git/ssh-known-hosts/scan).
+	ScanGitSSHKnownHosts(ctx context.Context, projectID string, req *ScanProjectGitSSHKnownHostsRequest) (*ScanProjectGitSSHKnownHostsResponse, error)
+
+	// StartWorkspaceMigration runs preflight (when DryRun is true) or starts an
+	// in-place workspace mode migration for a project
+	// (POST /api/v1/projects/{id}/workspace-migrations).
+	// When preflight blocks on a non-dry-run request (HTTP 409), it returns
+	// *WorkspaceMigrationPreflightError.
+	StartWorkspaceMigration(ctx context.Context, projectID string, req *StartWorkspaceMigrationRequest) (*WorkspaceMigrationResponse, error)
+
+	// GetLatestWorkspaceMigration returns the most recent workspace migration
+	// record for a project (GET /api/v1/projects/{id}/workspace-migrations/latest).
+	GetLatestWorkspaceMigration(ctx context.Context, projectID string) (*WorkspaceMigration, error)
+
+	// ReincarnateWorkspaceMigration starts a post-commit batch reincarnation for
+	// an existing workspace migration
+	// (POST /api/v1/projects/{id}/workspace-migrations/{mid}/reincarnate).
+	ReincarnateWorkspaceMigration(ctx context.Context, projectID, migrationID string, req *ReincarnateWorkspaceMigrationRequest) (*WorkspaceMigration, error)
 }
 
 // projectService is the implementation of ProjectService.
@@ -176,12 +296,17 @@ type CreateProjectRequest struct {
 }
 
 // UpdateProjectRequest is the request for updating a project.
+//
+// Labels uses RFC 7396 merge semantics: omitted keys keep their stored values,
+// non-nil string pointers set or replace the key, and nil values (JSON null)
+// delete the key. An empty or whitespace-only string also clears
+// scion.dev/default-branch back to the implicit "main" fallback.
 type UpdateProjectRequest struct {
-	Name                   string            `json:"name,omitempty"`
-	Slug                   string            `json:"slug,omitempty"`
-	Labels                 map[string]string `json:"labels,omitempty"`
-	Annotations            map[string]string `json:"annotations,omitempty"`
-	DefaultRuntimeBrokerID string            `json:"defaultRuntimeBrokerId,omitempty"`
+	Name                   string             `json:"name,omitempty"`
+	Slug                   string             `json:"slug,omitempty"`
+	Labels                 map[string]*string `json:"labels,omitempty"`
+	Annotations            map[string]string  `json:"annotations,omitempty"`
+	DefaultRuntimeBrokerID string             `json:"defaultRuntimeBrokerId,omitempty"`
 }
 
 // ListProvidersResponse is the response from listing project providers.
@@ -311,18 +436,44 @@ type DeleteProjectOptions struct {
 	Force bool
 }
 
+// StorageKeptItem describes a storage location kept when deleting a project
+// (for example shared project storage unreachable by the Hub, or a Runtime
+// Broker project directory kept with 409 because another instance or agent
+// still uses it).
+type StorageKeptItem struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+// DeleteProjectResult is the decoded outcome of DELETE /api/v1/projects/{id}.
+// StorageKept is empty when the Hub answered 204 No Content.
+type DeleteProjectResult struct {
+	StorageKept []StorageKeptItem `json:"storageKept,omitempty"`
+}
+
 // Delete removes a project and its agent records. Without opts.Force the
 // hub refuses while the project has agents that are not deleted yet.
 func (s *projectService) Delete(ctx context.Context, projectID string, opts *DeleteProjectOptions) error {
+	_, err := s.DeleteWithResult(ctx, projectID, opts)
+	return err
+}
+
+// DeleteWithResult removes a project and returns any kept-storage items
+// reported when the Hub responds 200 OK instead of 204 No Content.
+func (s *projectService) DeleteWithResult(ctx context.Context, projectID string, opts *DeleteProjectOptions) (*DeleteProjectResult, error) {
 	path := "/api/v1/projects/" + url.PathEscape(projectID)
 	if opts != nil && opts.Force {
 		path += "?force=true"
 	}
 	resp, err := s.c.delete(ctx, path, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return apiclient.CheckResponse(resp)
+	if resp.StatusCode == http.StatusNoContent {
+		_ = resp.Body.Close()
+		return &DeleteProjectResult{}, nil
+	}
+	return apiclient.DecodeRequired[DeleteProjectResult](resp)
 }
 
 // LeaveProjectResult is the response of POST /api/v1/projects/{id}/leave.
@@ -513,9 +664,11 @@ func (s *projectService) getBody(ctx context.Context, path string) (json.RawMess
 }
 
 // ProjectSettingsSaveResult is the Hub's answer to a project settings save:
-// the settings as stored, and advisory warnings about the saved values.
+// the settings as stored, the updated settings revision, and advisory warnings
+// about the saved values.
 type ProjectSettingsSaveResult struct {
 	ProjectSettings
+	Revision int64    `json:"revision"`
 	Warnings []string `json:"warnings,omitempty"`
 }
 
@@ -601,4 +754,176 @@ func (s *projectService) AssignableRoles(ctx context.Context, projectID string) 
 		return nil, err
 	}
 	return out.Items, nil
+}
+
+// ProjectAppBinding represents a project's bound Scion Application.
+type ProjectAppBinding struct {
+	ID         string    `json:"id"`
+	ProjectID  string    `json:"projectId"`
+	SourceKind string    `json:"sourceKind"`
+	SourceURL  string    `json:"sourceUrl,omitempty"`
+	Ref        string    `json:"ref,omitempty"`
+	Commit     string    `json:"commit,omitempty"`
+	Digest     string    `json:"digest"`
+	Name       string    `json:"name"`
+	Version    string    `json:"version,omitempty"`
+	MountName  string    `json:"mountName"`
+	PathOnPATH bool      `json:"pathOnPath"`
+	ApplyState string    `json:"applyState"`
+	Revision   int64     `json:"revision"`
+	CreatedAt  time.Time `json:"createdAt"`
+	UpdatedAt  time.Time `json:"updatedAt"`
+	UpdatedBy  string    `json:"updatedBy,omitempty"`
+}
+
+// AppSnapshotSummary represents metadata for a stored application snapshot.
+type AppSnapshotSummary struct {
+	Digest       string    `json:"digest"`
+	Name         string    `json:"name"`
+	Version      string    `json:"version,omitempty"`
+	MountName    string    `json:"mountName"`
+	TotalBytes   int64     `json:"totalBytes"`
+	FileCount    int       `json:"fileCount"`
+	HasBinaries  bool      `json:"hasBinaries"`
+	SourceURL    string    `json:"sourceUrl,omitempty"`
+	SourceCommit string    `json:"sourceCommit,omitempty"`
+	CreatedAt    time.Time `json:"createdAt"`
+}
+
+// ProjectAppResponse is returned by GET /api/v1/projects/{id}/app.
+type ProjectAppResponse struct {
+	Binding  *ProjectAppBinding  `json:"binding"`
+	Snapshot *AppSnapshotSummary `json:"snapshot,omitempty"`
+}
+
+// GetApp returns the bound Scion Application for projectID.
+func (s *projectService) GetApp(ctx context.Context, projectID string) (*ProjectAppResponse, error) {
+	resp, err := s.c.get(ctx, "/api/v1/projects/"+url.PathEscape(projectID)+"/app", nil)
+	if err != nil {
+		return nil, err
+	}
+	return apiclient.DecodeRequired[ProjectAppResponse](resp)
+}
+
+// GitHubTriggersProjectReadiness is the project-scoped GitHub App readiness
+// summary returned on trigger source settings.
+type GitHubTriggersProjectReadiness struct {
+	Ready              bool       `json:"ready"`
+	MissingEvents      []string   `json:"missing_events"`
+	MissingPermissions []string   `json:"missing_permissions"`
+	AppSlug            string     `json:"app_slug,omitempty"`
+	CheckedAt          *time.Time `json:"checked_at,omitempty"`
+	Error              string     `json:"error,omitempty"`
+}
+
+// ProjectGitHubTriggerPrimaryRef identifies the active primary project for a
+// shared repository.
+type ProjectGitHubTriggerPrimaryRef struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// ProjectGitHubTriggerRoutingView is the project-scoped repository routing
+// status returned on trigger source settings.
+type ProjectGitHubTriggerRoutingView struct {
+	PrimaryProject *ProjectGitHubTriggerPrimaryRef `json:"primary_project"`
+	IsPrimary      bool                            `json:"is_primary"`
+	OtherProjects  []string                        `json:"other_projects"`
+	Status         string                          `json:"status,omitempty"`
+}
+
+// ProjectGitHubTriggerSettings is the response payload of
+// GET/PUT /api/v1/projects/{id}/trigger-sources/github.
+type ProjectGitHubTriggerSettings struct {
+	UnmatchedCommandReply bool                            `json:"unmatched_command_reply"`
+	UnmatchedCommandText  string                          `json:"unmatched_command_text"`
+	Readiness             GitHubTriggersProjectReadiness  `json:"readiness"`
+	Routing               ProjectGitHubTriggerRoutingView `json:"routing"`
+	Warnings              []string                        `json:"warnings,omitempty"`
+}
+
+// UpdateProjectGitHubTriggerSettingsRequest is the request body for
+// PUT /api/v1/projects/{id}/trigger-sources/github.
+type UpdateProjectGitHubTriggerSettingsRequest struct {
+	UnmatchedCommandReply bool   `json:"unmatched_command_reply"`
+	UnmatchedCommandText  string `json:"unmatched_command_text"`
+}
+
+func projectGitHubTriggerSettingsPath(projectID string) string {
+	return "/api/v1/projects/" + url.PathEscape(projectID) + "/trigger-sources/github"
+}
+
+// GetGitHubTriggerSettings retrieves the project's GitHub trigger source
+// settings, readiness, and repository routing status.
+func (s *projectService) GetGitHubTriggerSettings(ctx context.Context, projectID string) (*ProjectGitHubTriggerSettings, error) {
+	if projectID == "" {
+		return nil, errors.New("project ID is required")
+	}
+	resp, err := s.c.get(ctx, projectGitHubTriggerSettingsPath(projectID), nil)
+	if err != nil {
+		return nil, err
+	}
+	return apiclient.DecodeRequired[ProjectGitHubTriggerSettings](resp)
+}
+
+// UpdateGitHubTriggerSettings updates the project's GitHub trigger source
+// settings.
+func (s *projectService) UpdateGitHubTriggerSettings(ctx context.Context, projectID string, req *UpdateProjectGitHubTriggerSettingsRequest) (*ProjectGitHubTriggerSettings, error) {
+	if projectID == "" {
+		return nil, errors.New("project ID is required")
+	}
+	if req == nil {
+		return nil, errors.New("github trigger settings update request is required")
+	}
+	resp, err := s.c.put(ctx, projectGitHubTriggerSettingsPath(projectID), req, nil)
+	if err != nil {
+		return nil, err
+	}
+	return apiclient.DecodeRequired[ProjectGitHubTriggerSettings](resp)
+}
+
+// ProjectJiraTriggerSettings is the response payload for
+// GET/PUT /api/v1/projects/{id}/trigger-sources/jira.
+type ProjectJiraTriggerSettings struct {
+	TriggersEnabled bool     `json:"triggers_enabled"`
+	Linked          bool     `json:"linked"`
+	Warnings        []string `json:"warnings,omitempty"`
+}
+
+// UpdateProjectJiraTriggerSettingsRequest is the request body for
+// PUT /api/v1/projects/{id}/trigger-sources/jira.
+type UpdateProjectJiraTriggerSettingsRequest struct {
+	TriggersEnabled *bool `json:"triggers_enabled"`
+}
+
+func projectJiraTriggerSettingsPath(projectID string) string {
+	return "/api/v1/projects/" + url.PathEscape(projectID) + "/trigger-sources/jira"
+}
+
+// GetJiraTriggerSettings retrieves the project's Jira trigger source settings
+// and readiness warnings.
+func (s *projectService) GetJiraTriggerSettings(ctx context.Context, projectID string) (*ProjectJiraTriggerSettings, error) {
+	if projectID == "" {
+		return nil, errors.New("project ID is required")
+	}
+	resp, err := s.c.get(ctx, projectJiraTriggerSettingsPath(projectID), nil)
+	if err != nil {
+		return nil, err
+	}
+	return apiclient.DecodeRequired[ProjectJiraTriggerSettings](resp)
+}
+
+// UpdateJiraTriggerSettings updates the project's Jira trigger source settings.
+func (s *projectService) UpdateJiraTriggerSettings(ctx context.Context, projectID string, req *UpdateProjectJiraTriggerSettingsRequest) (*ProjectJiraTriggerSettings, error) {
+	if projectID == "" {
+		return nil, errors.New("project ID is required")
+	}
+	if req == nil {
+		return nil, errors.New("jira trigger settings update request is required")
+	}
+	resp, err := s.c.put(ctx, projectJiraTriggerSettingsPath(projectID), req, nil)
+	if err != nil {
+		return nil, err
+	}
+	return apiclient.DecodeRequired[ProjectJiraTriggerSettings](resp)
 }

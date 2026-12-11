@@ -93,11 +93,11 @@ var accepted4480Sends = []struct {
 }{
 	{
 		name: "agent direct send", sender: "sender-agent", target: "'builder'", deferredName: "builder",
-		send: func(h *HubContext) error { return sendMessageViaHub(h, "builder", "hello", false, false, false) },
+		send: func(h *HubContext) error { return sendMessageViaHub(h, "builder", "hello", false, false) },
 	},
 	{
 		name: "human direct send", sender: "", target: "'builder'", deferredName: "builder",
-		send: func(h *HubContext) error { return sendMessageViaHub(h, "builder", "hello", false, false, false) },
+		send: func(h *HubContext) error { return sendMessageViaHub(h, "builder", "hello", false, false) },
 	},
 	{
 		name: "agent @agent ref", sender: "sender-agent", target: "'builder'", deferredName: "builder",
@@ -191,4 +191,17 @@ func TestAgentAcceptedLine(t *testing.T) {
 		agentAcceptedLine("'x'", &hubclient.MessageResponse{MessageID: "m1", Status: "ambiguous"}))
 	assert.Equal(t, "Message accepted for agent 'x'.",
 		agentAcceptedLine("'x'", &hubclient.MessageResponse{Status: "delivered_not_persisted"}))
+}
+
+func TestPrintAgentSendConfirmation_Held(t *testing.T) {
+	out := captureStdout(t, func() {
+		printAgentSendConfirmation("builder", "'builder'", &hubclient.MessageResponse{
+			MessageID: "m-held-1",
+			Status:    "dispatched",
+			Held:      true,
+		})
+	})
+	assert.Equal(t,
+		"Message accepted; it is held and will be delivered when the agent is ready (message m-held-1).",
+		lastLine(out))
 }

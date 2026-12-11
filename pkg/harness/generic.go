@@ -17,13 +17,159 @@ package harness
 import (
 	"context"
 	"embed"
+	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
+	"github.com/GoogleCloudPlatform/scion/pkg/scionfs"
 )
+
+// ErrEmptyGenericCommand is returned when starting a generic harness would
+// produce an empty command because neither a task, harness args, nor
+// command_args were provided.
+var ErrEmptyGenericCommand = errors.New("generic harness needs a task, harness args or command_args")
+
+// ErrGenericShellResumeUnsupported is returned when resuming a generic harness
+// configured with a shell-form command (e.g. "sh -c") without an explicit task,
+// which would otherwise invoke the shell with no command string and exit 2.
+var ErrGenericShellResumeUnsupported = errors.New("generic harness with shell-form command (sh -c) does not support resume without a task; start the agent fresh or pass a task explicitly")
+
+// ErrGenericShellCommandMissingScript is returned when starting a generic
+// harness configured with a shell-form command (e.g. "sh -c") and no command
+// string, which would otherwise invoke the shell with no script argument and
+// exit 2.
+var ErrGenericShellCommandMissingScript = errors.New("generic harness with shell-form command (sh -c) requires a task or command string")
+
+type commandValidator interface {
+	validateCommand(task string, resume bool, baseArgs []string) error
+}
+
+type modelFlagSupport interface {
+	supportsModelFlag() bool
+}
+
+// SupportsModelFlag reports whether h accepts a CLI "--model <name>" flag
+// prepended to CommandArgs. Container-script harnesses and non-generic
+// declarative harnesses with a non-shell command.base support it; Generic,
+// Shell, and generic/shell-based declarative harnesses do not (they still
+// receive SCION_MODEL in their environment).
+func SupportsModelFlag(h api.Harness) bool {
+	if s, ok := h.(modelFlagSupport); ok {
+		return s.supportsModelFlag()
+	}
+	return false
+}
+
+// isShellCommandBase reports whether base invokes a POSIX-style shell binary
+// (e.g. "sh", "/bin/sh", "bash"), which does not accept a "--model" flag.
+func isShellCommandBase(base []string) bool {
+	if len(base) == 0 {
+		return false
+	}
+	switch filepath.Base(base[0]) {
+	case "sh", "bash", "zsh", "dash", "ash":
+		return true
+	default:
+		return false
+	}
+}
+
+// HonoursSettingsArgs reports whether settings.yaml's
+// harness_configs.<name>.args field is applied for the given harness type.
+// Only the generic harness honours settings-level harness args; other
+// harnesses ignore the field (ptone/scion#5082, ptone/scion#8490).
+func HonoursSettingsArgs(harnessName string) bool {
+	return config.HarnessHonoursSettingsArgs(harnessName)
+}
+
+// shellCommandMissingScript reports whether argv invokes a POSIX-style shell
+// with a -c option (including combined short flags such as -lc or -ec) and no
+// command string operand, which always exits with status 2 at runtime.
+func shellCommandMissingScript(argv []string) bool {
+	if !isShellCommandBase(argv) {
+		return false
+	}
+	hasC := false
+	i := 1
+	for i < len(argv) {
+		arg := argv[i]
+		if arg == "--" {
+			i++
+			break
+		}
+		if arg == "-o" || arg == "+o" {
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(arg, "--") {
+			i++
+			continue
+		}
+		if len(arg) > 1 && arg[0] == '-' {
+			if strings.ContainsRune(arg[1:], 'c') {
+				hasC = true
+			}
+			i++
+			continue
+		}
+		if len(arg) > 1 && arg[0] == '+' {
+			i++
+			continue
+		}
+		break
+	}
+	return hasC && i >= len(argv)
+}
+
+func validateGenericCommand(builtin bool, cmd []string, resume bool) error {
+	if builtin && len(cmd) == 0 {
+		return ErrEmptyGenericCommand
+	}
+	if shellCommandMissingScript(cmd) {
+		if resume {
+			return ErrGenericShellResumeUnsupported
+		}
+		return ErrGenericShellCommandMissingScript
+	}
+	return nil
+}
+
+// ValidateCommand checks that h produces a valid command for the given start
+// inputs. The built-in generic harness has no executable of its own, so an
+// empty command is rejected with ErrEmptyGenericCommand; generic and
+// declarative-generic harnesses whose command is a bare POSIX shell -c
+// invocation with no command string are rejected with
+// ErrGenericShellResumeUnsupported (on resume) or
+// ErrGenericShellCommandMissingScript (on fresh start). The hermes
+// container-script harness, when no command.task_flag is configured, is
+// rejected with ErrHermesTaskStartUnsupported (on fresh start) or
+// ErrHermesResumeWithTaskUnsupported (on resume) if a task is provided. Other
+// harnesses are unaffected here (the runtime still guards against any empty
+// command line as defense in depth).
+func ValidateCommand(h api.Harness, task string, resume bool, baseArgs []string) error {
+	if v, ok := h.(commandValidator); ok {
+		return v.validateCommand(task, resume, baseArgs)
+	}
+	return nil
+}
+
+// ValidateEntryCommand checks the effective harness-config entry Resolve would
+// build from, without constructing a container-script harness (for preflight
+// admission checks that hold only an EffectiveConfig entry and its source).
+func ValidateEntryCommand(source config.HarnessConfigSource, entry config.HarnessConfigEntry, task string, resume bool, baseArgs []string) error {
+	if entry.Harness == config.ShellHarnessConfigName {
+		return nil
+	}
+	if entry.Provisioner != nil {
+		return validateContainerScriptCommand(entry, task, resume)
+	}
+	d := NewDeclarativeGenericHarness(entry)
+	d.builtin = source == config.HarnessConfigSourceBuiltin
+	return d.validateCommand(task, resume, baseArgs)
+}
 
 // Generic is the harness for a harness-config without a provisioner or
 // declarative metadata, and for names harness.New does not know.
@@ -31,6 +177,9 @@ type Generic struct {
 	// ready, when set, is the resolved ready spec of the harness-config
 	// entry Resolve built this harness from; nil uses the delay default.
 	ready *api.ReadySpec
+	// builtin is true when Resolve built this harness from the synthetic
+	// built-in "generic" harness-config entry (HarnessConfigSourceBuiltin).
+	builtin bool
 }
 
 func (g *Generic) Name() string {
@@ -68,12 +217,20 @@ func (g *Generic) GetEnv(agentName string, agentHome string, unixUsername string
 	return env
 }
 
+func (g *Generic) supportsModelFlag() bool {
+	return false
+}
+
 func (g *Generic) GetCommand(task string, resume bool, baseArgs []string) []string {
 	args := append([]string{}, baseArgs...)
 	if task != "" {
 		args = append(args, task)
 	}
 	return args
+}
+
+func (g *Generic) validateCommand(task string, resume bool, baseArgs []string) error {
+	return validateGenericCommand(g.builtin, g.GetCommand(task, resume, baseArgs), resume)
 }
 
 func (g *Generic) DefaultConfigDir() string {
@@ -123,8 +280,12 @@ func (g *Generic) GetTelemetryEnv() map[string]string {
 }
 
 func (g *Generic) InjectAgentInstructions(agentHome string, content []byte) error {
-	target := filepath.Join(agentHome, "agents.md")
-	return os.WriteFile(target, content, 0644)
+	dir, err := scionfs.Open(agentHome, scionfs.Options{Policy: scionfs.PolicyProjectReadOnly})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+	return dir.WriteFileAtomic("agents.md", content, 0o644)
 }
 
 func (g *Generic) ResolveAuth(auth api.AuthConfig) (*api.ResolvedAuth, error) {
@@ -160,10 +321,15 @@ func (g *Generic) ResolveAuth(auth api.AuthConfig) (*api.ResolvedAuth, error) {
 	return result, nil
 }
 
+// GenericSystemPromptRel is the default system prompt path written by the
+// generic harness, relative to the agent home.
+const GenericSystemPromptRel = ".scion/system_prompt.md"
+
 func (g *Generic) InjectSystemPrompt(agentHome string, content []byte) error {
-	target := filepath.Join(agentHome, ".scion", "system_prompt.md")
-	if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+	dir, err := scionfs.OpenCreate(agentHome, ".scion", 0o755, scionfs.Options{Policy: scionfs.PolicyProjectReadOnly})
+	if err != nil {
 		return fmt.Errorf("failed to create directory for system prompt: %w", err)
 	}
-	return os.WriteFile(target, content, 0644)
+	defer func() { _ = dir.Close() }()
+	return dir.WriteFileAtomic("system_prompt.md", content, 0o644)
 }

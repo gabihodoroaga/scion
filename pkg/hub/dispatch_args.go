@@ -17,7 +17,14 @@ package hub
 import (
 	"encoding/json"
 	"time"
+
+	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 )
+
+// brokerDispatchOpMessage is the broker_dispatch op for cross-node message
+// forwarding (ptone/scion#9944).
+const brokerDispatchOpMessage = "message"
 
 // StartDispatchArgs carries the parameters for a cross-node agent start.
 // Only fields that the owner's DispatchAgentStart cannot re-derive are
@@ -37,12 +44,27 @@ type StartDispatchArgs struct {
 	// the owner cannot read the prior phase from the row.
 	Kind       string `json:"kind,omitempty"`
 	PriorPhase string `json:"priorPhase,omitempty"`
+	// PriorStatus is the requester's pre-dispatch snapshot of the agent's
+	// last reported activity (ptone/scion#8900). The requester wrote starting
+	// before deferring, which clears any retained activity on the row, so the
+	// owner cannot re-read it from the store.
+	PriorStatus *api.PriorStatus `json:"priorStatus,omitempty"`
+	// WakeForMessage is true when the start was triggered by an incoming
+	// message waking a suspended agent (StartDispatchOptions.WakeForMessage).
+	WakeForMessage bool `json:"wakeForMessage,omitempty"`
+	// WakeReadyHoldTTL carries StartDispatchOptions.WakeReadyHoldTTL across
+	// cross-node start forwarding (ptone/scion#10921).
+	WakeReadyHoldTTL time.Duration `json:"wakeReadyHoldTTL,omitempty"`
 }
 
-// RestartDispatchArgs is intentionally empty — the owner's
-// DispatchAgentRestart re-resolves auth tokens and identity vars from the
-// shared store on the owning node.
-type RestartDispatchArgs struct{}
+// RestartDispatchArgs carries parameters for a cross-node agent restart that
+// the owner cannot re-derive from the shared store after the requester writes
+// starting. Auth tokens and identity vars are still re-resolved on the owner.
+type RestartDispatchArgs struct {
+	// PriorStatus is the requester's pre-dispatch snapshot of the agent's
+	// last reported activity (ptone/scion#8900).
+	PriorStatus *api.PriorStatus `json:"priorStatus,omitempty"`
+}
 
 // StopDispatchArgs carries the parameters for a queued stop. A stop needs
 // nothing beyond what the dispatch row already carries (agentID, projectID),
@@ -102,6 +124,12 @@ type DeleteDispatchArgs struct {
 	// agent's retained files (withPurgeRetained, ptone/scion#4744); the
 	// executing node sends the delete the same way.
 	PurgeRetained bool `json:"purgeRetained,omitempty"`
+	// Force marks a forced agent delete (ptone/scion#5597); the executing
+	// node sends the delete with force=true to the broker.
+	Force bool `json:"force,omitempty"`
+	// CaptureHold requests a Tokenomics P6.2 custody hold on cross-node
+	// deletes (ptone/scion#9254).
+	CaptureHold bool `json:"captureHold,omitempty"`
 }
 
 // DeleteIntentTarget is what a delete intent records about its agent so
@@ -131,14 +159,50 @@ type DeleteIntentPin struct {
 // dispatch row is sufficient for the owner to run the local check.
 type CheckPromptDispatchArgs struct{}
 
-// FinalizeEnvDispatchArgs carries the gathered env vars for cross-node finalize.
+// FinalizeEnvDispatchArgs carries the gathered env vars and any transient
+// create-only HomeFiles for cross-node finalize.
 type FinalizeEnvDispatchArgs struct {
-	Env map[string]string `json:"env,omitempty"`
+	Env       map[string]string `json:"env,omitempty"`
+	HomeFiles []api.HomeFile    `json:"homeFiles,omitempty"`
 }
 
-// CreateWithGatherDispatchArgs is intentionally empty — the owner rebuilds the
-// full RemoteCreateAgentRequest from the shared store (same pattern as start).
-type CreateWithGatherDispatchArgs struct{}
+// CreateWithGatherDispatchArgs carries transient create-only parameters (such
+// as HomeFiles) that are not stored on the agent record; the owner rebuilds the
+// rest of RemoteCreateAgentRequest from the shared store.
+type CreateWithGatherDispatchArgs struct {
+	HomeFiles []api.HomeFile `json:"homeFiles,omitempty"`
+}
+
+// MessageDispatchArgs carries the full payload for a cross-node message
+// dispatch (op "message", ptone/scion#9944). Stored in broker_dispatch.args
+// (never in the scion_broker_cmd NOTIFY payload, which stays a tiny
+// {broker_id, kind} wakeup signal). Hub-internal fields on StructuredMessage
+// (StoredMessageID and AttachmentPlan) are json:"-" on StructuredMessage and
+// therefore carried explicitly here so the owning hub preserves Conduit row
+// binding and issues fresh attachment capabilities.
+type MessageDispatchArgs struct {
+	MessageID       string                         `json:"messageId,omitempty"`
+	Message         string                         `json:"message"`
+	Interrupt       bool                           `json:"interrupt,omitempty"`
+	StructuredMsg   *messages.StructuredMessage    `json:"structuredMsg,omitempty"`
+	StoredMessageID string                         `json:"storedMessageId,omitempty"`
+	AttachmentPlan  []messages.AttachmentPlanEntry `json:"attachmentPlan,omitempty"`
+}
+
+// RehydratedStructuredMessage returns a copy of a.StructuredMsg with the
+// hub-internal json:"-" fields (StoredMessageID, AttachmentPlan) restored, or
+// nil when StructuredMsg is nil.
+func (a *MessageDispatchArgs) RehydratedStructuredMessage() *messages.StructuredMessage {
+	if a == nil || a.StructuredMsg == nil {
+		return nil
+	}
+	cp := *a.StructuredMsg
+	cp.StoredMessageID = a.StoredMessageID
+	if len(a.AttachmentPlan) > 0 {
+		cp.AttachmentPlan = append([]messages.AttachmentPlanEntry(nil), a.AttachmentPlan...)
+	}
+	return &cp
+}
 
 // CheckPromptResult is serialized into broker_dispatch.result by the owner.
 type CheckPromptResult struct {
@@ -155,6 +219,19 @@ type FinalizeEnvResult struct {
 	// the compensating delete of a run that landed after a delete won
 	// (ptone/scion#3456). The requester adds them to its own collector.
 	Warnings []string `json:"warnings,omitempty"`
+	// GatheredAsNeededKeys carries the key names (never values) of as_needed
+	// env vars and environment secrets admitted by the owner's second pass
+	// (ptone/scion#10706), so the requesting node persists them on
+	// AppliedConfig.
+	GatheredAsNeededKeys map[string]string `json:"gatheredAsNeededKeys,omitempty"`
+	// Phase, ContainerStatus, Activity, and RuntimeState carry the broker's
+	// synchronous post-dispatch status echo back to the requesting node so
+	// PersistSync inside createUnderClaim sees the fresh broker status
+	// (ptone/scion#2028 F1).
+	Phase           string `json:"phase,omitempty"`
+	ContainerStatus string `json:"containerStatus,omitempty"`
+	Activity        string `json:"activity,omitempty"`
+	RuntimeState    string `json:"runtimeState,omitempty"`
 }
 
 // CreateWithGatherResult is serialized into broker_dispatch.result by the owner.
@@ -165,6 +242,17 @@ type CreateWithGatherResult struct {
 	Launch *LaunchAccepted `json:"launch,omitempty"`
 	// Warnings are the owner's dispatch warnings (see FinalizeEnvResult).
 	Warnings []string `json:"warnings,omitempty"`
+	// GatheredAsNeededKeys carries the key names (never values) of as_needed
+	// env vars and environment secrets admitted by the owner's create gather
+	// (ptone/scion#10706).
+	GatheredAsNeededKeys map[string]string `json:"gatheredAsNeededKeys,omitempty"`
+	// Phase, ContainerStatus, Activity, and RuntimeState carry the broker's
+	// synchronous post-dispatch status echo back to the requesting node
+	// (ptone/scion#2028 F1).
+	Phase           string `json:"phase,omitempty"`
+	ContainerStatus string `json:"containerStatus,omitempty"`
+	Activity        string `json:"activity,omitempty"`
+	RuntimeState    string `json:"runtimeState,omitempty"`
 }
 
 // LifecycleDispatchResult is serialized into broker_dispatch.result by the
@@ -185,12 +273,15 @@ type LifecycleDispatchResult struct {
 	// The agent reaches its success phase only when the launch ends, so
 	// the requester stops waiting once the row is done with it.
 	Launch *LaunchAccepted `json:"launch,omitempty"`
+	// ContainerStatus carries the broker's fresh synchronous ContainerStatus
+	// echo back to the requesting node (ptone/scion#2028 F1/N4).
+	ContainerStatus string `json:"containerStatus,omitempty"`
 }
 
 // marshalLifecycleResult returns the result for a completed start or restart
 // row: "" when there is nothing to carry, as before.
 func marshalLifecycleResult(r LifecycleDispatchResult) string {
-	if len(r.Warnings) == 0 && !r.DeleteWon && r.Launch == nil {
+	if len(r.Warnings) == 0 && !r.DeleteWon && r.Launch == nil && r.ContainerStatus == "" {
 		return ""
 	}
 	b, err := json.Marshal(r)
@@ -229,6 +320,24 @@ func UnmarshalStartArgs(raw string) (*StartDispatchArgs, error) {
 	return &a, nil
 }
 
+// UnmarshalMessageArgs deserializes message dispatch args from the broker_dispatch row.
+func UnmarshalMessageArgs(raw string) (*MessageDispatchArgs, error) {
+	var a MessageDispatchArgs
+	if err := json.Unmarshal([]byte(raw), &a); err != nil {
+		return nil, err
+	}
+	return &a, nil
+}
+
+// UnmarshalRestartArgs deserializes restart dispatch args from the broker_dispatch row.
+func UnmarshalRestartArgs(raw string) (*RestartDispatchArgs, error) {
+	var a RestartDispatchArgs
+	if err := json.Unmarshal([]byte(raw), &a); err != nil {
+		return nil, err
+	}
+	return &a, nil
+}
+
 // UnmarshalStopArgs deserializes stop dispatch args from the broker_dispatch row.
 func UnmarshalStopArgs(raw string) (*StopDispatchArgs, error) {
 	var a StopDispatchArgs
@@ -250,6 +359,15 @@ func UnmarshalDeleteArgs(raw string) (*DeleteDispatchArgs, error) {
 // UnmarshalFinalizeEnvArgs deserializes finalize_env dispatch args.
 func UnmarshalFinalizeEnvArgs(raw string) (*FinalizeEnvDispatchArgs, error) {
 	var a FinalizeEnvDispatchArgs
+	if err := json.Unmarshal([]byte(raw), &a); err != nil {
+		return nil, err
+	}
+	return &a, nil
+}
+
+// UnmarshalCreateArgs deserializes create dispatch args.
+func UnmarshalCreateArgs(raw string) (*CreateWithGatherDispatchArgs, error) {
+	var a CreateWithGatherDispatchArgs
 	if err := json.Unmarshal([]byte(raw), &a); err != nil {
 		return nil, err
 	}

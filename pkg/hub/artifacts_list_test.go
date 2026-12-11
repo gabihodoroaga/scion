@@ -147,8 +147,7 @@ func TestArtifactsListMine(t *testing.T) {
 			noRead = append(noRead, sc)
 		}
 	}
-	noReadTok, err := srv.GetAgentTokenService().GenerateAgentToken(agent1.ID, p1.ID, noRead, nil)
-	require.NoError(t, err)
+	noReadTok := srv.generateRecordedAgentToken(t, agent1.ID, p1.ID, noRead, nil)
 	assert.Empty(t, agentList(noReadTok), "agent without project:artifact:read")
 
 	// The user leaves p1: the p1 artifact drops out; owned and granted stay.
@@ -165,7 +164,7 @@ func TestArtifactsListMine(t *testing.T) {
 	// No mine: 400. Experiment off: 404 like every artifact route.
 	rec := userArtifactRequest(t, srv, user, http.MethodGet, "/api/v1/artifacts", nil)
 	assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-	srv.experiments = experiments.Default() // hub.artifacts defaults off
+	setServerExperimentDefault(t, srv, experiments.Artifacts, false)
 	rec = userArtifactRequest(t, srv, user, http.MethodGet, artifactListPath, nil)
 	assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
 }

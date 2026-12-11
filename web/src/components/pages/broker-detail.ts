@@ -38,10 +38,20 @@ import {
   runtimeTargetRows,
 } from '../../shared/runtime-target.js';
 import { apiFetch, extractApiError } from '../../client/api.js';
+import { loadAdminStatus } from '../../client/admin-status.js';
+import type { AdminStatus } from '../../lib/admin-permissions.js';
+import { current } from '../../client/crumbs.js';
 import { dispatchPageTitle } from '../../client/page-title.js';
 import { stateManager } from '../../client/state.js';
 import { visibleInterval } from '../../client/visible-interval.js';
 import { brokerTypeBadgeStyles } from '../shared/resource-styles.js';
+import {
+  brokerPolicyStyles,
+  canManageBrokerApproval,
+  renderAdminManagedBadge,
+  renderPolicyBlockedTag,
+  updateBrokerAdminManaged,
+} from '../shared/broker-policy-badges.js';
 import { showConfirm } from '../shared/confirm-dialog.js';
 import { showToast } from '../../utils/toast.js';
 import '../shared/status-badge.js';
@@ -103,11 +113,17 @@ export class ScionPageBrokerDetail extends LitElement {
   @state()
   private brokerSettingsError: string | null = null;
 
+  @state()
+  private adminStatus: AdminStatus | null = null;
+
+  private adminStatusUserId: string | null = null;
+
   private boundOnBrokersUpdated = this.onBrokersUpdated.bind(this);
   private stopRelativeTimeTick: (() => void) | null = null;
 
   static override styles = [
     brokerTypeBadgeStyles,
+    brokerPolicyStyles,
     css`
       :host {
         display: block;
@@ -341,7 +357,7 @@ export class ScionPageBrokerDetail extends LitElement {
         display: flex;
         align-items: flex-start;
         justify-content: space-between;
-        margin-bottom: 0.75rem;
+        margin-bottom: 0.5rem;
         gap: 0.5rem;
         flex-wrap: wrap;
       }
@@ -385,7 +401,7 @@ export class ScionPageBrokerDetail extends LitElement {
       .agent-meta {
         font-size: 0.813rem;
         color: var(--scion-text-muted, #64748b);
-        margin-top: 0.25rem;
+        margin-top: 0;
       }
 
       .agent-meta sl-icon {
@@ -496,6 +512,7 @@ export class ScionPageBrokerDetail extends LitElement {
     }
 
     void this.loadData();
+    void this.loadAdminStatusForUser();
 
     if (this.brokerId) {
       stateManager.setScope({ type: 'broker-detail', brokerId: this.brokerId });
@@ -638,8 +655,48 @@ export class ScionPageBrokerDetail extends LitElement {
     return (dateString && formatInstantWithZone(dateString)) || '—';
   }
 
+  override updated(changedProperties: Map<string, unknown>): void {
+    if (changedProperties.has('pageData')) {
+      void this.loadAdminStatusForUser();
+    }
+  }
+
+  private async loadAdminStatusForUser(): Promise<void> {
+    const userId = this.pageData?.user?.id ?? null;
+    if (!userId) {
+      this.adminStatusUserId = null;
+      this.adminStatus = null;
+      return;
+    }
+    if (userId === this.adminStatusUserId) return;
+    this.adminStatusUserId = userId;
+    const status = await loadAdminStatus(userId);
+    if (this.adminStatusUserId === userId) {
+      this.adminStatus = status;
+    }
+  }
+
   private get isAdmin(): boolean {
-    return this.pageData?.user?.role === 'admin';
+    return this.adminStatus?.isAdmin === true;
+  }
+
+  @state()
+  private approvalLoading = false;
+
+  private async handleToggleApproval(): Promise<void> {
+    if (!this.broker || this.approvalLoading) return;
+    const next = !this.broker.adminManaged;
+    this.approvalLoading = true;
+    try {
+      const updated = await updateBrokerAdminManaged(this.broker.id, next);
+      this.broker = { ...this.broker, ...updated };
+      stateManager.seedBrokers([this.broker]);
+    } catch (err) {
+      console.error('Failed to update broker approval:', err);
+      showToast(err instanceof Error ? err.message : 'Failed to update broker approval', 'danger');
+    } finally {
+      this.approvalLoading = false;
+    }
   }
 
   private async handleUnregister(): Promise<void> {
@@ -705,9 +762,16 @@ export class ScionPageBrokerDetail extends LitElement {
 
     return html`
       <scion-detail-header heading=${this.broker.name}>
-        <scion-back-link slot="back" href="/brokers">Back to Brokers</scion-back-link>
+        <scion-breadcrumb
+          slot="back"
+          .crumbs=${[
+            { label: 'Brokers', href: '/brokers' },
+            current(this.broker.name || this.brokerId),
+          ]}
+        ></scion-breadcrumb>
         <sl-icon slot="icon" name="hdd-rack"></sl-icon>
-        ${this.renderBrokerTypeBadge()}
+        ${this.renderBrokerTypeBadge()} ${renderAdminManagedBadge(this.broker)}
+        ${renderPolicyBlockedTag(this.broker)}
         <scion-status-badge
           status=${this.getBrokerStatusVariant(this.broker.status)}
           label=${this.broker.status}
@@ -716,19 +780,41 @@ export class ScionPageBrokerDetail extends LitElement {
         ${subtitleParts.length > 0
           ? html`<div slot="meta" class="header-subtitle">${subtitleParts.join(' · ')}</div>`
           : ''}
-        ${this.isAdmin
+        ${this.isAdmin || canManageBrokerApproval(this.broker)
           ? html`
               <div slot="actions" class="header-actions">
-                <sl-button
-                  variant="danger"
-                  size="small"
-                  ?loading=${this.unregisterLoading}
-                  ?disabled=${this.unregisterLoading}
-                  @click=${() => this.handleUnregister()}
-                >
-                  <sl-icon slot="prefix" name="trash"></sl-icon>
-                  Unregister
-                </sl-button>
+                ${canManageBrokerApproval(this.broker)
+                  ? html`
+                      <sl-button
+                        variant=${this.broker.adminManaged ? 'default' : 'primary'}
+                        size="small"
+                        data-testid="broker-approval-action"
+                        ?loading=${this.approvalLoading}
+                        ?disabled=${this.approvalLoading}
+                        @click=${() => this.handleToggleApproval()}
+                      >
+                        <sl-icon
+                          slot="prefix"
+                          name=${this.broker.adminManaged ? 'shield-x' : 'shield-check'}
+                        ></sl-icon>
+                        ${this.broker.adminManaged ? 'Revoke' : 'Approve'}
+                      </sl-button>
+                    `
+                  : nothing}
+                ${this.isAdmin
+                  ? html`
+                      <sl-button
+                        variant="danger"
+                        size="small"
+                        ?loading=${this.unregisterLoading}
+                        ?disabled=${this.unregisterLoading}
+                        @click=${() => this.handleUnregister()}
+                      >
+                        <sl-icon slot="prefix" name="trash"></sl-icon>
+                        Unregister
+                      </sl-button>
+                    `
+                  : nothing}
               </div>
             `
           : ''}
@@ -925,7 +1011,7 @@ export class ScionPageBrokerDetail extends LitElement {
 
         ${this.brokerSettingsError
           ? html`<div
-              style="margin-bottom: 0.75rem; font-size: 0.8125rem; color: var(--scion-danger, #dc2626);"
+              style="margin-bottom: 0.75rem; font-size: 0.8125rem; color: var(--sl-color-danger-600, #dc2626);"
             >
               ${this.brokerSettingsError}
             </div>`
@@ -1152,10 +1238,10 @@ export class ScionPageBrokerDetail extends LitElement {
               <sl-icon name="cpu"></sl-icon>
               <span>${agent.name}</span>
             </h3>
-            <div class="agent-meta"><sl-icon name="code-square"></sl-icon> ${agent.template}</div>
           </div>
           ${agentStatusBadge(agent, { size: 'small' })}
         </div>
+        <div class="agent-meta"><sl-icon name="code-square"></sl-icon> ${agent.template}</div>
         ${agent.taskSummary ? html`<div class="agent-task">${agent.taskSummary}</div>` : ''}
       </a>
     `;
@@ -1163,6 +1249,7 @@ export class ScionPageBrokerDetail extends LitElement {
 
   private renderLoading() {
     return html`
+      <scion-breadcrumb .crumbs=${[{ label: 'Brokers', href: '/brokers' }]}></scion-breadcrumb>
       <div class="loading-state">
         <sl-spinner></sl-spinner>
         <p>Loading broker...</p>
@@ -1172,7 +1259,7 @@ export class ScionPageBrokerDetail extends LitElement {
 
   private renderError() {
     return html`
-      <scion-back-link href="/brokers">Back to Brokers</scion-back-link>
+      <scion-breadcrumb .crumbs=${[{ label: 'Brokers', href: '/brokers' }]}></scion-breadcrumb>
 
       <div class="error-state">
         <sl-icon name="exclamation-triangle"></sl-icon>

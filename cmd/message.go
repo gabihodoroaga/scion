@@ -19,11 +19,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -38,54 +38,154 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/messaging"
 	"github.com/GoogleCloudPlatform/scion/pkg/projectfs"
 	"github.com/GoogleCloudPlatform/scion/pkg/projectkeys"
+	"github.com/GoogleCloudPlatform/scion/pkg/util/pathcanon"
+	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 )
 
+// cliClientTimezone returns the host's local IANA time zone when running as a
+// human CLI user, or "" when running inside an agent container (where the
+// sender is an agent, not a person). The Hub uses this only when the user's
+// profile has no pinned time zone (ptone/scion#10366).
+func cliClientTimezone() string {
+	if os.Getenv("SCION_AGENT_NAME") != "" || hubProfileSelected() {
+		return ""
+	}
+	return clitime.DetectLocalIANA()
+}
+
 var msgInterrupt bool
-var msgIn string
-var msgAt string
-var msgPlain bool
 var msgAttach []string
-var msgNotify bool
 var msgWake bool
-var msgChannel string
-var msgThreadID string
-var msgCC []string
+var msgBody string
 var msgBodyFile string
+var msgWait string
+var msgWaitEnabled bool
+var msgWaitDuration time.Duration
+var msgWaitCtx context.Context
+
+func activeMessageWaitContext() context.Context {
+	if msgWaitCtx != nil {
+		return msgWaitCtx
+	}
+	return context.Background()
+}
+
+// messageSendWaitJSONResult is the single JSON document emitted by
+// `scion message <target> ... --wait --format json`. It always includes the
+// send response (message ID, mention_results, attachment/artifact warnings,
+// decision/secret/command-request IDs) alongside either the delivery projection
+// or the wait error, so callers never lose the sent message ID if waiting fails.
+type messageSendWaitJSONResult struct {
+	Send      any                              `json:"send"`
+	Delivery  *hubclient.MessageDeliveryStatus `json:"delivery,omitempty"`
+	WaitError string                           `json:"wait_error,omitempty"`
+}
+
+// finishMessageSend handles output and optional --wait polling after a
+// single-recipient send succeeds. When --wait is not enabled, it produces
+// identical output with zero additional Hub calls.
+func finishMessageSend(hubCtx *HubContext, messageID string, jsonPayload any, emitNilJSON bool, printText func()) error {
+	if !msgWaitEnabled {
+		if isJSONOutput() {
+			if jsonPayload != nil || emitNilJSON {
+				return outputJSON(jsonPayload)
+			}
+			return nil
+		}
+		printText()
+		return nil
+	}
+
+	if !isJSONOutput() {
+		printText()
+	}
+
+	var st *hubclient.MessageDeliveryStatus
+	var timedOut bool
+	var waitErr error
+	if messageID == "" {
+		waitErr = fmt.Errorf("cannot wait for delivery: Hub did not return a message ID")
+	} else {
+		st, timedOut, waitErr = waitForMessageDelivery(activeMessageWaitContext(), hubCtx.Client, messageID, msgWaitDuration, os.Stderr)
+	}
+
+	if isJSONOutput() {
+		doc := messageSendWaitJSONResult{
+			Send:     jsonPayload,
+			Delivery: st,
+		}
+		if waitErr != nil {
+			doc.WaitError = waitErr.Error()
+		}
+		if err := writeJSONTo(os.Stdout, doc); err != nil {
+			return err
+		}
+		if waitErr != nil {
+			msg := fmt.Sprintf("message was sent, but waiting for delivery failed: %v", waitErr)
+			if messageID != "" {
+				msg = fmt.Sprintf("message %s was sent, but waiting for delivery failed: %v", messageID, waitErr)
+			}
+			return &deliveryWaitExitError{
+				code:     exitCodeDeliveryError,
+				msg:      msg,
+				reported: true,
+			}
+		}
+		return deliveryWaitResultError(st, timedOut, true)
+	}
+
+	if waitErr != nil {
+		if messageID != "" {
+			return fmt.Errorf("message %s was sent, but waiting for delivery failed: %w", messageID, waitErr)
+		}
+		return fmt.Errorf("message was sent, but waiting for delivery failed: %w", waitErr)
+	}
+	return outputAndReturnMessageDeliveryWaitTo(os.Stdout, st, timedOut)
+}
 
 // errRawFlagRemoved is returned for any use of the removed --raw flag.
 var errRawFlagRemoved = fmt.Errorf("--raw has been removed from 'scion message': raw keystroke delivery through messages is no longer supported; " +
 	"send keystrokes with 'scion keys <agent-name> <keystrokes>' instead (see 'scion keys --help')")
 
-// emitDeprecationWarning prints a deprecation notice to stderr.
-func emitDeprecationWarning(flag, replacement string) {
-	fmt.Fprintf(os.Stderr, "Warning: --%s is deprecated: %s\n", flag, replacement)
-}
-
-// deprecationReplacements maps deprecated message-command flags to their
-// replacement guidance. Tests assert that every replacement mentioning a
-// conversation-reference form (@<, conv:, #<) is documented in Long.
-var deprecationReplacements = []struct {
+// removedFlagErrors maps retired message-command flags to their replacement
+// guidance. Each flag remains registered (hidden) so invoking it fails with
+// an actionable usage error instead of Cobra's "unknown flag". Tests assert
+// that every replacement mentioning a 'scion ...' command resolves against
+// rootCmd and every conversation-reference form (@<, conv:, #<) is documented
+// in messageCmd.Long.
+var removedFlagErrors = []struct {
 	Flag    string
 	Message string
 }{
-	{"plain", "--plain is deprecated and will be removed"},
+	{"plain", "plain-text delivery is no longer supported on 'scion message'; plain delivery remains available for triggers ('scion trigger create --plain')"},
 	{"notify", "use 'scion notifications subscribe' instead"},
 	{"in", "use 'scion schedule create --in' instead"},
 	{"at", "use 'scion schedule create --at' instead"},
-	{"channel", "address the conversation with conv:<uuid> (see 'scion conversation list'), or use @<name> to message an agent directly"},
-	{"thread-id", "address the conversation with conv:<uuid> (see 'scion conversation list'); for user: recipients on the web channel, the Hub rejects a thread ID that does not match an existing conversation"},
-	{"cc", "--cc is deprecated and will be removed"},
+	{"channel", "address the conversation with conv:<uuid> (see 'scion conversation list'), or use @<agent-name> to message an agent directly"},
+	{"thread-id", "address the conversation with conv:<uuid> (see 'scion conversation list')"},
+	{"cc", "use group[...] addressing or body @mentions instead"},
 }
 
-// emitDeprecationWarnings checks all deprecated flags and emits warnings
-// for any that were explicitly set.
-func emitDeprecationWarnings(cmd *cobra.Command) {
-	for _, d := range deprecationReplacements {
-		if cmd.Flags().Changed(d.Flag) {
-			emitDeprecationWarning(d.Flag, d.Message)
+// checkRemovedMessageFlags returns an actionable usage error if any retired
+// flag was passed on cmd.
+func checkRemovedMessageFlags(cmd *cobra.Command) error {
+	for _, r := range removedFlagErrors {
+		if cmd.Flags().Changed(r.Flag) {
+			return newUsageError("--%s has been removed from 'scion message'; %s", r.Flag, r.Message)
 		}
 	}
+	return nil
+}
+
+// messageToFlagError returns a short targeted hint when a caller passes
+// `--to <target>` to `scion message`, without dumping the full usage block.
+func messageToFlagError(cmd *cobra.Command) error {
+	toVal, _ := cmd.Flags().GetString("to")
+	if toVal != "" {
+		return newSilentUsageError("'scion message' does not take --to; pass the recipient as the first positional argument: scion message %s <message>", toVal)
+	}
+	return newSilentUsageError("'scion message' does not take --to; pass the recipient as the first positional argument: scion message <recipient> <message> (e.g. conv:<uuid> or @<agent>)")
 }
 
 // messageCmd represents the message command
@@ -94,6 +194,10 @@ var messageCmd = &cobra.Command{
 	Aliases: []string{"msg"},
 	Short:   "Send a message to an agent or user",
 	Long: `Sends a message to a running agent's harness or to a user's inbox.
+
+Agents: read the scion-messaging skill before sending. It covers what this
+help does not: choosing between a conversation and a direct message, who an
+@-mention notifies, where to send replies, and how to format messages for users.
 
 Recipients:
   <agent-name>       Send to an agent (default, same as agent:<name>)
@@ -135,18 +239,71 @@ the recipient argument (agent:x or user:x for one, group[...] for several).
 In the JSON, an accepted recipient has status "delivered" and is counted
 under "delivered".
 
-Choice prompts (--choices or --choices-file, from an agent to a user or a
+Decision prompts (--decisions or --decisions-file, from an agent to a user or a
 conversation) print one line per decision with its key and version. With
 --format json the output is the Hub's full send result: message_id and
 decisions, plus every other field of an ordinary send.
 
+` + fmt.Sprintf(`  Decision JSON schema (array of 1-%d objects):
+    [{"id":"deploy-target","question":"Where should this go?","choices":[{"id":"staging","label":"Staging","description":"Full suite"},"Canary"],"default":"staging","allow_other":false}]
+
+  Fields: question (required), choices (required; %d-%d string labels or
+  {"id"?, "label", "description"?} objects), id (optional key), default
+  (optional choice id or label), allow_other (optional bool, label string, or
+  {"label"?, "description"?, "placeholder"?}).
+  Hard limits (checked before sending; Hub is the authority): 1-%d decisions,
+  %d-%d choices/decision, id <= %d chars ([A-Za-z0-9_-]{1,%d} with a non-digit,
+  or a Hub-assigned number), question <= %d chars, choice label <= %d chars,
+  choice description <= %d chars, allow_other placeholder <= %d chars,
+  normalized payload <= %d KiB. --attach (at most %d files) and --artifact are
+  allowed; --wake is not.`,
+		messages.MaxDecisionsPerMessage,
+		messages.MinChoicesPerDecision, messages.MaxChoicesPerDecision,
+		messages.MaxDecisionsPerMessage,
+		messages.MinChoicesPerDecision, messages.MaxChoicesPerDecision,
+		messages.MaxDecisionKeyLen, messages.MaxDecisionKeyLen,
+		messages.MaxDecisionQuestionLen,
+		messages.MaxChoiceLabelLen,
+		messages.MaxChoiceDescriptionLen,
+		messages.MaxOtherPlaceholderLen,
+		messages.MaxDecisionsPayloadBytes/1024,
+		messages.MaxAttachments,
+	) + `
+
+Keep questions to one short sentence and choice labels to a few words, putting
+background details, links, and caveats in the message body; questions over
+200 characters or choice labels over 40 characters print a soft warning on
+stderr without blocking the send. With --update, only keys included in the new
+payload are replaced; to revise an unanswered multi-decision set on a single
+card, resend all still-pending keys of that set together.
+To retire a decision without a replacement, use scion decisions withdraw.
+
+Secret requests (--secret-request or --secret-request-file, from an agent to a
+user or a conversation) ask a human to supply one or more agent-scoped secrets
+through the Hub (never in chat). Requests default to type "on_demand" (fetched
+explicitly via 'scion secret get --value KEY', never placed in the container);
+use type "environment" only when a tool must find the value in its environment
+at the next restart, or "file" with a target path under ~/. They print one line
+per key with its version (and replaced version when --update replaces a pending
+request). With --format json the output is the Hub's full send result. Use
+scion secret request list and scion secret request withdraw to inspect or
+retire open requests.
+
 Exit codes:
-  0  Sent. For a group, every recipient was accepted or deferred.
-  1  Not sent. For a group, no recipient received the message, so the whole
-     send can be retried.
-  3  Group send partly succeeded: some recipients received the message (or
-     may have). Do not resend to the whole group; retry only the recipients
-     listed as failed.
+  0  Sent (or delivered when --wait is used). For a group, every recipient was
+     accepted or deferred.
+  1  Error. Without --wait: not sent (for a group, no recipient received the
+     message, so the whole send can be retried). With --wait: if a message ID
+     was printed, the message was sent and waiting failed (for example
+     hub.message_delivery_status is disabled, a network error occurred, or the
+     message was sent to a non-agent recipient whose delivery status is not
+     tracked) — check its status rather than resending.
+  2  With --wait: delivery failed.
+  3  With --wait: delivery unconfirmed (partial). For a group send: partly
+     succeeded (some recipients received the message or may have; do not resend
+     to the whole group, retry only the recipients listed as failed).
+  4  With --wait: timed out while still accepted.
+  5  With --wait: settled without live delivery (deferred to catch-up, or not_applicable).
 
 Examples:
   scion message my-agent "Please review the PR"
@@ -156,19 +313,36 @@ Examples:
   scion message my-agent --body-file /path/to/message.txt
   echo "message with backticks" | scion message my-agent -`,
 	Args: func(cmd *cobra.Command, args []string) error {
-		// --raw is removed. Reject it here, in argument validation, so the
-		// command fails before any hook, project resolution or network call
-		// runs: a --raw invocation never reaches the wire.
+		if cmd.Flags().Changed("to") {
+			return messageToFlagError(cmd)
+		}
+		// Removed flags: reject here, in argument validation, so the command
+		// fails before any hook, project resolution or network call runs.
 		if cmd.Flags().Changed("raw") {
 			return errRawFlagRemoved
 		}
-		// --body-file provides the message, so we only need recipient.
-		// With choices the body (the intro above the decisions) is optional.
+		if err := checkRemovedMessageFlags(cmd); err != nil {
+			return err
+		}
+		if err := checkSpaceSeparatedWaitArg(cmd, args, true); err != nil {
+			return err
+		}
+		// --message/-m or --body-file provides the message, so we only need recipient.
+		// With decisions or secret requests the body (the intro above the card) is optional.
 		bodyFile, _ := cmd.Flags().GetString("body-file")
-		withChoices := cmd.Flags().Changed("choices") || cmd.Flags().Changed("choices-file")
-		if bodyFile != "" || withChoices {
+		withMessageFlag := cmd.Flags().Changed("message")
+		withDecisions := cmd.Flags().Changed("decisions") || cmd.Flags().Changed("decisions-file")
+		withSecretRequests := cmd.Flags().Changed("secret-request") || cmd.Flags().Changed("secret-request-file")
+		withCommandRequest := cmd.Flags().Changed("command-request")
+		if withMessageFlag && bodyFile != "" {
+			return fmt.Errorf("--message/-m and --body-file are mutually exclusive")
+		}
+		if withMessageFlag || bodyFile != "" || withDecisions || withSecretRequests || withCommandRequest {
 			if len(args) < 1 {
 				return fmt.Errorf("recipient is required")
+			}
+			if len(args) > 1 && withMessageFlag {
+				return fmt.Errorf("--message/-m and positional message arguments are mutually exclusive")
 			}
 			if len(args) > 1 && bodyFile != "" {
 				return fmt.Errorf("--body-file and positional message arguments are mutually exclusive")
@@ -176,32 +350,40 @@ Examples:
 			return nil
 		}
 		if len(args) < 2 {
-			return fmt.Errorf("recipient and message are required unless --body-file is used")
+			return fmt.Errorf("recipient and message are required unless --message/-m or --body-file is used")
 		}
 		return nil
 	},
 	ValidArgsFunction: getAgentNames,
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if cmd.Flags().Changed("to") {
+			return messageToFlagError(cmd)
+		}
 		// Refuse removed flags with actionable errors.
-		// In agent mode, scion broadcast is not available (not in agentAllowed),
-		// so the error must not recommend it — tell agents to address recipients
-		// explicitly instead.
+		// Broadcasting has been removed — tell callers to address recipients
+		// explicitly or use a group conversation instead.
 		if cmd.Flags().Changed("broadcast") {
 			if resolveMode() == ModeAgent {
 				return newUsageError("--broadcast has been removed from 'scion message'; broadcasting is not available in agent mode — address your recipients explicitly (e.g. @agent-name)")
 			}
-			return newUsageError("--broadcast has been removed from 'scion message'; use 'scion broadcast' instead")
+			return newUsageError("--broadcast has been removed; project broadcast has been removed — address recipients explicitly (e.g. @agent-name, group[...]) or use a group conversation")
 		}
 		if cmd.Flags().Changed("all") {
 			if resolveMode() == ModeAgent {
 				return newUsageError("--all has been removed from 'scion message'; broadcasting is not available in agent mode — address your recipients explicitly (e.g. @agent-name)")
 			}
-			return newUsageError("--all has been removed from 'scion message'; use 'scion broadcast --all' instead")
+			return newUsageError("--all has been removed; project broadcast has been removed — address recipients explicitly (e.g. @agent-name, group[...]) or use a group conversation")
 		}
-
-		// Emit deprecation warnings for any deprecated flags in use.
-		// Deprecated flags still work — they warn AND succeed.
-		emitDeprecationWarnings(cmd)
+		// Guard direct RunE invocations (Cobra runs Args first).
+		if err := checkRemovedMessageFlags(cmd); err != nil {
+			return err
+		}
+		// A target-hub profile refuses local-file attachments and
+		// agent-only prompt flags before reading any files or sending
+		// requests (ptone/scion#7223).
+		if err := checkProfileAgentFlags(cmd); err != nil {
+			return err
+		}
 
 		var agentName string
 		var userRecipient string
@@ -228,32 +410,72 @@ Examples:
 			convRef = parsedRecip.convRef
 		}
 
-		// Validate --body-file conflicts
+		// Validate --message/-m and --body-file conflicts
+		withMessageFlag := cmd.Flags().Changed("message")
+		if withMessageFlag && msgBodyFile != "" {
+			return newUsageError("--message/-m and --body-file are mutually exclusive")
+		}
+		if withMessageFlag && len(args) > 1 {
+			return newUsageError("--message/-m and positional message arguments are mutually exclusive")
+		}
 		if msgBodyFile != "" && len(args) > 1 {
 			return newUsageError("--body-file and positional message arguments are mutually exclusive")
 		}
 
-		// Choice prompts (--choices, --choices-file, --update): checked and
-		// read before the body, so --choices-file - owns stdin. The JSON is
-		// parsed only for early errors; the hub is the authority.
-		msgChoicesPayload = nil
+		// Decision prompts (--decisions, --decisions-file, --update) and secret
+		// requests (--secret-request, --secret-description, --secret-request-file,
+		// --update): checked and read before the body, so -file - owns stdin. The
+		// JSON is parsed only for early errors; the hub is the authority.
+		msgDecisionsPayload = nil
+		msgSecretRequestsPayload = nil
+		msgCommandReqPayload = nil
 		agentTarget := agentName != "" || (convRef != nil && convRef.Kind == messaging.RefAgent)
-		if err := validateChoiceFlags(agentTarget, len(groupRecipients) > 0); err != nil {
+		// A #thread ref is always a thread and requires --approver; a conv:<id>
+		// ref may be a 1:1 DM (where the hub defaults the approver to the DM's
+		// human participant) or a group conversation (where the hub refuses
+		// missing --approver), so conv:<id> is resolved server-side.
+		threadTarget := convRef != nil && convRef.Kind == messaging.RefThread
+		if err := validateDecisionFlags(agentTarget, len(groupRecipients) > 0); err != nil {
 			return err
 		}
-		if choicesRequested() {
-			payload, err := loadChoicesPayload()
+		if err := validateSecretRequestFlags(agentTarget, len(groupRecipients) > 0); err != nil {
+			return err
+		}
+		if err := validateCommandRequestFlags(agentTarget, len(groupRecipients) > 0, threadTarget); err != nil {
+			return err
+		}
+		if decisionsRequested() {
+			payload, err := loadDecisionsPayload()
 			if err != nil {
 				return err
 			}
-			msgChoicesPayload = payload
+			msgDecisionsPayload = payload
+			warnDecisionLengths(os.Stderr, payload)
+		}
+		if secretRequestsRequested() {
+			payload, err := loadSecretRequestsPayload()
+			if err != nil {
+				return err
+			}
+			msgSecretRequestsPayload = payload
+		}
+		if commandRequestRequested() {
+			payload, err := loadCommandRequestPayload()
+			if err != nil {
+				return err
+			}
+			msgCommandReqPayload = payload
 		}
 
-		// Resolve body from --body-file or stdin
+		// Resolve body from --message/-m, --body-file, or stdin
 		var err error
-		message, err = resolveMessageBody(msgBodyFile, message)
-		if err != nil {
-			return err
+		if withMessageFlag {
+			message = msgBody
+		} else {
+			message, err = resolveMessageBody(msgBodyFile, message)
+			if err != nil {
+				return err
+			}
 		}
 		// ptone/scion#5132: rewrite "@agent:<slug>" mentions to "@<slug>"
 		// before sending, so the body renders by convention and the
@@ -261,67 +483,43 @@ Examples:
 		// the slug. Code spans and quoted lines are left unchanged.
 		message = messages.RewriteAgentMentions(message)
 
-		// Ensure we have a message body (optional with choices)
-		if message == "" && len(msgArtifacts) == 0 && msgChoicesPayload == nil {
+		// Ensure we have a message body (optional with decisions, secret requests, or command requests)
+		if message == "" && len(msgArtifacts) == 0 && msgDecisionsPayload == nil && msgSecretRequestsPayload == nil && msgCommandReqPayload == nil {
 			return fmt.Errorf("message body is empty; provide a message via positional args, --body-file, or pipe to stdin with '-'")
-		}
-
-		// Validate scheduling flags
-		if msgIn != "" && msgAt != "" {
-			return newUsageError("--in and --at are mutually exclusive")
-		}
-
-		// Validate --thread-id requires --channel
-		if msgThreadID != "" && msgChannel == "" {
-			return newUsageError("--thread-id requires --channel to be set")
-		}
-
-		// Validate --cc restrictions: parse first so empty-string values
-		// (e.g. --cc "") are handled correctly instead of triggering
-		// false-positive validation errors.
-		parsedCC := parseCCFlag(msgCC)
-		if len(parsedCC) > 0 {
-			if msgIn != "" || msgAt != "" {
-				return newUsageError("--cc cannot be combined with --in or --at")
-			}
-			if userRecipient != "" {
-				return newUsageError("--cc cannot be used with user recipients")
-			}
-		}
-
-		// Validate user-recipient restrictions
-		if userRecipient != "" {
-			if msgIn != "" || msgAt != "" {
-				return newUsageError("--in/--at cannot be used with user recipients")
-			}
-		}
-
-		// Validate group recipient restrictions
-		if len(groupRecipients) > 0 {
-			if msgIn != "" || msgAt != "" {
-				return newUsageError("--in/--at cannot be used with group[] recipients")
-			}
-			if msgNotify {
-				return newUsageError("--notify cannot be used with group[] recipients")
-			}
 		}
 
 		// Validate --wake restrictions
 		if msgWake {
-			if msgIn != "" || msgAt != "" {
-				return newUsageError("--wake cannot be combined with --in or --at")
-			}
 			if userRecipient != "" {
 				return newUsageError("--wake cannot be used with user recipients")
 			}
 		}
 
+		// Validate --wait restrictions before any network call
+		waitDur, waitEnabled, err := parseMessageWaitDuration(cmd, msgWait)
+		if err != nil {
+			return err
+		}
+		if waitEnabled {
+			if len(groupRecipients) > 0 {
+				return newUsageError("--wait cannot be used with group[] recipients")
+			}
+			if userRecipient != "" || (convRef != nil && convRef.Kind == messaging.RefEmail) {
+				return newUsageError("--wait cannot be used with user recipients")
+			}
+		}
+		msgWaitEnabled = waitEnabled
+		msgWaitDuration = waitDur
+		msgWaitCtx = cmdContext(cmd)
+		defer func() {
+			msgWaitEnabled = false
+			msgWaitDuration = 0
+			msgWaitCtx = nil
+		}()
+
 		// Validate attachments
 		if len(msgAttach) > messages.MaxAttachments {
 			return newUsageError("too many attachments: %d (max %d)", len(msgAttach), messages.MaxAttachments)
-		}
-		if len(msgAttach) > 0 && (msgIn != "" || msgAt != "") {
-			return newUsageError("--attach cannot be combined with --in or --at")
 		}
 
 		// Validate artifact references (ptone/scion#3223). They are carried
@@ -332,9 +530,6 @@ Examples:
 		}
 		msgArtifactRefs = artifactRefs
 		if len(artifactRefs) > 0 {
-			if msgIn != "" || msgAt != "" {
-				return newUsageError("--artifact cannot be combined with --in or --at")
-			}
 			if len(groupRecipients) > 0 {
 				return newUsageError("--artifact cannot be used with group[] recipients")
 			}
@@ -355,7 +550,7 @@ Examples:
 		var crossProjectTarget string
 		senderProjectPath := projectPath
 		hasAgentTarget := agentName != "" || (convRef != nil && convRef.Kind == messaging.RefAgent)
-		if hasAgentTarget {
+		if !hubProfileSelected() && hasAgentTarget {
 			crossProjectTarget = detectCrossProjectTarget(cmd)
 			if crossProjectTarget != "" {
 				senderProjectPath = "" // let hub context resolve from agent's own config
@@ -368,8 +563,10 @@ Examples:
 		// wrong. This intentionally does NOT reuse detectCrossProjectTarget:
 		// that helper treats an explicitly empty --project ("") as
 		// same-project, but this check must still reject it, matching
-		// pre-existing behavior.
-		if convRef != nil && convRef.Kind == messaging.RefConversation &&
+		// pre-existing behavior. Under a target-hub profile, --project
+		// always names the target project and SCION_AGENT_NAME /
+		// SCION_PROJECT belong to the runner's own hub, not the target.
+		if !hubProfileSelected() && convRef != nil && convRef.Kind == messaging.RefConversation &&
 			os.Getenv("SCION_AGENT_NAME") != "" && cmd.Flags().Changed("project") {
 			ownProjectSlug := os.Getenv("SCION_PROJECT")
 			ownProjectID := projectkeys.ProjectIDFromEnv(os.Getenv)
@@ -387,10 +584,7 @@ Examples:
 			return err
 		}
 
-		// Handle scheduled messages
-		if msgIn != "" || msgAt != "" {
-			return scheduleMessageViaHub(hubCtx, agentName, message, msgInterrupt, msgPlain)
-		}
+		warnInvalidBodyConvRefs(message)
 
 		// Attachments: ask the hub where uploads go first (ptone/scion#4596).
 		// With "artifact", the files are checked and uploaded for each
@@ -398,19 +592,20 @@ Examples:
 		// validation and staging run unchanged.
 		msgAttachUpload = nil
 		var attachFallback string
+		var attachMaxBytes int64
 		if len(msgAttach) > 0 {
 			toAgent := agentName != "" || (convRef != nil && convRef.Kind == messaging.RefAgent) || groupHasAgent(groupRecipients)
-			upload, staged, fallback, err := resolveAttachMode(hubCtx.Client, msgAttach, toAgent)
+			upload, staged, fallback, maxBytes, err := resolveAttachMode(hubCtx.Client, msgAttach, toAgent)
 			if err != nil {
 				return err
 			}
-			msgAttachUpload, msgAttach, attachFallback = upload, staged, fallback
+			msgAttachUpload, msgAttach, attachFallback, attachMaxBytes = upload, staged, fallback, maxBytes
 		}
 
 		// Stage attachments to shared volume; once staged, say why they were
 		// not uploaded.
 		if len(msgAttach) > 0 {
-			staged, err := stageAttachmentsWithWarning(msgAttach, attachFallback)
+			staged, err := stageAttachmentsWithWarning(msgAttach, attachFallback, attachMaxBytes)
 			if err != nil {
 				return fmt.Errorf("attachment staging failed: %w", err)
 			}
@@ -444,7 +639,7 @@ Examples:
 			return sendOutboundMessageViaHub(hubCtx, userRecipient, message, msgInterrupt)
 		}
 
-		return sendMessageViaHub(hubCtx, agentName, message, msgInterrupt, msgNotify, msgWake)
+		return sendMessageViaHub(hubCtx, agentName, message, msgInterrupt, msgWake)
 	},
 }
 
@@ -452,9 +647,12 @@ Examples:
 // In agent context (SCION_AGENT_NAME set), returns "agent:<name>".
 // In user context, queries Hub for the current user and returns "user:<displayName>".
 func resolveSenderIdentity(hubCtx *HubContext) string {
-	// Agent context
-	if agentName := os.Getenv("SCION_AGENT_NAME"); agentName != "" {
-		return "agent:" + agentName
+	// Agent context (never under a target-hub profile, where the caller is
+	// the profile's --as test user identity on the target hub).
+	if !hubCtx.profileLocalOnly() {
+		if agentName := os.Getenv("SCION_AGENT_NAME"); agentName != "" {
+			return "agent:" + agentName
+		}
 	}
 
 	// User context — try to resolve from Hub
@@ -476,18 +674,12 @@ func resolveSenderIdentity(hubCtx *HubContext) string {
 }
 
 // buildStructuredMessage constructs a StructuredMessage from CLI parameters.
-// plain and urgent are passed explicitly rather than read from the
-// message-command flag globals; channel and thread ID still come from the
-// deprecated --channel/--thread-id globals.
-func buildStructuredMessage(sender, recipient, message string, attachments []string, plain, urgent bool) *messages.StructuredMessage {
+func buildStructuredMessage(sender, recipient, message string, attachments []string, urgent bool) *messages.StructuredMessage {
 	msg := messages.NewInstruction(sender, recipient, message)
-	msg.Plain = plain
 	msg.Urgent = urgent
 	if len(attachments) > 0 {
 		msg.Attachments = attachments
 	}
-	msg.Channel = msgChannel
-	msg.ThreadID = msgThreadID
 	msg.Metadata = artifactRefsMetadata(msgArtifactRefs)
 	return msg
 }
@@ -551,6 +743,10 @@ func printAgentSendConfirmation(name, target string, resp *hubclient.MessageResp
 		fmt.Printf("agent %s is reincarnating; message saved to history and will be seen on catch-up%s.\n", name, receiptSuffix(resp.MessageID, resp.ConversationID))
 		return
 	}
+	if resp != nil && resp.Held {
+		fmt.Printf("Message accepted; it is held and will be delivered when the agent is ready%s.\n", receiptSuffix(resp.MessageID, resp.ConversationID))
+		return
+	}
 	fmt.Println(agentAcceptedLine(target, resp))
 }
 
@@ -572,6 +768,35 @@ func messageResponseConversationID(resp *hubclient.MessageResponse) string {
 	return resp.ConversationID
 }
 
+// isSendTimeoutError reports whether err represents a client-side request
+// timeout (context deadline exceeded or a net.Error with Timeout() == true,
+// such as http.Client.Timeout). Hub HTTP error responses (apiclient.APIError)
+// return false.
+func isSendTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr *apiclient.APIError
+	if errors.As(err, &apiErr) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// outboundMessageSendError formats a failed outbound-message send. When the
+// request timed out on the client, delivery status is unknown because the hub
+// may still finish persisting or delivering the message (ptone/scion#9757).
+func outboundMessageSendError(recipient string, err error) error {
+	if isSendTimeoutError(err) {
+		return wrapHubError(fmt.Errorf("timed out waiting for Hub confirmation sending message to %s; delivery status is unknown (the Hub may still deliver it). Check the conversation before resending: %w", recipient, err))
+	}
+	return wrapHubError(fmt.Errorf("failed to send message to %s: %w", recipient, err))
+}
+
 // agentMessageSendError renders a failed agent-message send. A 404 with the
 // hub's agent_not_found code means the recipient does not exist (deleted,
 // reaped, or misspelled), so the error states that plainly and names the
@@ -586,23 +811,19 @@ func agentMessageSendError(agentName string, err error) error {
 	if errors.As(err, &apiErr) && apiErr.IsNotFound() && apiErr.Code == apiclient.ErrCodeAgentNotFound {
 		return wrapHubError(fmt.Errorf("agent '%s' not found; message not sent: %w", agentName, err))
 	}
+	if isSendTimeoutError(err) {
+		return wrapHubError(fmt.Errorf("timed out waiting for Hub confirmation sending message to agent '%s'; delivery status is unknown (the Hub may still be waking the agent or delivering the message). Check the conversation before resending: %w", agentName, err))
+	}
 	return wrapHubError(fmt.Errorf("failed to send message to agent '%s' via Hub: %w", agentName, err))
 }
 
-func sendMessageViaHub(hubCtx *HubContext, agentName string, message string, interrupt bool, notify bool, wake bool) error {
+func sendMessageViaHub(hubCtx *HubContext, agentName string, message string, interrupt bool, wake bool) error {
 	if !isJSONOutput() {
 		PrintUsingHub(hubCtx.Endpoint)
 	}
 
 	// Resolve sender identity for structured messages
 	sender := resolveSenderIdentity(hubCtx)
-
-	// Validate --channel against registered channels
-	if msgChannel != "" {
-		if err := validateChannel(hubCtx, msgChannel); err != nil {
-			return err
-		}
-	}
 
 	// Single agent: direct message
 	projectID, err := GetProjectID(hubCtx)
@@ -615,59 +836,49 @@ func sendMessageViaHub(hubCtx *HubContext, agentName string, message string, int
 		fmt.Printf("Sending message to agent '%s'...\n", agentName)
 	}
 
-	msg := buildStructuredMessage(sender, "agent:"+agentName, message, msgAttach, msgPlain, interrupt)
+	msg := buildStructuredMessage(sender, "agent:"+agentName, message, msgAttach, interrupt)
 	// Validate through the new envelope choke point (Phase 7, AC-8).
-	if err := messaging.ValidateLegacyMessage(msg); err != nil {
+	if err := messaging.ValidateStructured(msg); err != nil {
 		return fmt.Errorf("message validation failed: %w", err)
 	}
 
 	// Server-side @mention fan-out: the hub parses the body itself and
 	// delivers each mention, so the CLI sends a single request. It still
-	// sends an explicit mentions list — unioned with --cc — so a hub that
-	// only fans out from the explicit field still delivers it. Filtering
-	// self and the primary here matters because such a hub does not
-	// exclude the sender.
+	// sends an explicit mentions list so a hub that only fans out from the
+	// explicit field still delivers it. Filtering self and the primary here
+	// matters because such a hub does not exclude the sender.
 	mentions := filterMentionNames(
-		messages.DedupMentionNames(extractMentions(message), parseCCFlag(msgCC)),
+		messages.DedupMentionNames(extractMentions(message)),
 		strings.TrimPrefix(sender, "agent:"), agentName)
 
-	attachmentIDs, sendCtx, sendCancel, err := uploadThenSendContext(context.Background())
+	attachmentIDs, sendCtx, sendCancel, err := uploadThenWakeSendContext(context.Background())
 	if err != nil {
 		return err
 	}
 	defer sendCancel()
 	resp, err := agentSvc.SendStructuredMessageWithOptions(sendCtx, agentName, msg, hubclient.SendMessageOptions{
-		Interrupt:     interrupt,
-		Notify:        notify,
-		Wake:          wake,
-		Mentions:      mentions,
-		AttachmentIDs: attachmentIDs,
+		Interrupt:      interrupt,
+		Wake:           wake,
+		Mentions:       mentions,
+		AttachmentIDs:  attachmentIDs,
+		ClientTimezone: cliClientTimezone(),
 	})
 	if err != nil {
 		return agentMessageSendError(agentName, err)
 	}
 
-	if isJSONOutput() {
+	return finishMessageSend(hubCtx, messageResponseID(resp), resp, false, func() {
+		// Mention outcomes print before the confirmation so the last line
+		// reports the send itself; a skipped mention never means a failed send.
 		if resp != nil {
-			return outputJSON(resp)
+			printMentionResults(resp.MentionResults)
+			printArtifactWarning(resp.ArtifactWarning)
 		}
-		return nil
-	}
-	// Mention outcomes print before the confirmation so the last line
-	// reports the send itself; a skipped mention never means a failed send.
-	if resp != nil {
-		printMentionResults(resp.MentionResults)
-		printArtifactWarning(resp.ArtifactWarning)
-	}
-	printAgentSendConfirmation(agentName, fmt.Sprintf("'%s'", agentName), resp)
-	if notify {
-		fmt.Printf("Subscribed to notifications for agent '%s'.\n", agentName)
-	}
-	if resp != nil {
-		printAttachmentWarnings(resp.AttachmentWarnings)
-	}
-
-	return nil
+		printAgentSendConfirmation(agentName, fmt.Sprintf("'%s'", agentName), resp)
+		if resp != nil {
+			printAttachmentWarnings(resp.AttachmentWarnings)
+		}
+	})
 }
 
 // sendCrossProjectMessage resolves a target agent in a foreign project and
@@ -697,8 +908,8 @@ func sendCrossProjectMessage(hubCtx *HubContext, targetProject, agentSlug, messa
 
 	// Step 2: Build the structured message with the sender's identity.
 	sender := resolveSenderIdentity(hubCtx)
-	msg := buildStructuredMessage(sender, "agent:"+agentSlug, message, attachments, msgPlain, interrupt)
-	if err := messaging.ValidateLegacyMessage(msg); err != nil {
+	msg := buildStructuredMessage(sender, "agent:"+agentSlug, message, attachments, interrupt)
+	if err := messaging.ValidateStructured(msg); err != nil {
 		return fmt.Errorf("message validation failed: %w", err)
 	}
 
@@ -706,37 +917,32 @@ func sendCrossProjectMessage(hubCtx *HubContext, targetProject, agentSlug, messa
 	// ProjectAgents("") produces /api/v1/agents/{uuid}/message which bypasses
 	// the project-scoped slug lookup and its project isolation check.
 	agentSvc := hubCtx.Client.ProjectAgents("")
-	attachmentIDs, sendCtx, sendCancel, err := uploadThenSendContext(context.Background())
+	attachmentIDs, sendCtx, sendCancel, err := uploadThenWakeSendContext(context.Background())
 	if err != nil {
 		return err
 	}
 	defer sendCancel()
 	resp, err := agentSvc.SendStructuredMessageWithOptions(sendCtx, result.Agent.ID, msg, hubclient.SendMessageOptions{
-		Interrupt: interrupt, Wake: wake, AttachmentIDs: attachmentIDs,
+		Interrupt: interrupt, Wake: wake, AttachmentIDs: attachmentIDs, ClientTimezone: cliClientTimezone(),
 	})
 	if err != nil {
+		if isSendTimeoutError(err) {
+			return wrapHubError(fmt.Errorf("timed out waiting for Hub confirmation sending cross-project message to agent '%s'; delivery status is unknown (the Hub may still be waking the agent or delivering the message). Check the conversation before resending: %w", agentSlug, err))
+		}
 		return wrapHubError(fmt.Errorf("failed to send cross-project message to agent '%s': %w", agentSlug, err))
 	}
 
 	// The hub fans body @mentions out for this path too, the same as any
 	// other agent message; report the results the same way the other send
 	// paths do.
-	if isJSONOutput() {
+	return finishMessageSend(hubCtx, messageResponseID(resp), resp, false, func() {
 		if resp != nil {
-			return outputJSON(resp)
+			printMentionResults(resp.MentionResults)
+			printArtifactWarning(resp.ArtifactWarning)
+			printAttachmentWarnings(resp.AttachmentWarnings)
 		}
-		return nil
-	}
-	// No attachment warnings here: an agent sender's cross-project send
-	// with attachments is rejected with a 422, and a human sender's
-	// attachments are not ingested, so neither case carries warnings.
-	if resp != nil {
-		printMentionResults(resp.MentionResults)
-		printArtifactWarning(resp.ArtifactWarning)
-	}
-	printAgentSendConfirmation(fmt.Sprintf("%s in project '%s'", agentSlug, targetProject), fmt.Sprintf("'%s' in project '%s'", agentSlug, targetProject), resp)
-
-	return nil
+		printAgentSendConfirmation(fmt.Sprintf("%s in project '%s'", agentSlug, targetProject), fmt.Sprintf("'%s' in project '%s'", agentSlug, targetProject), resp)
+	})
 }
 
 // sendMessageViaConversation sends a message to a conversation reference.
@@ -771,7 +977,10 @@ func sendMessageViaConversation(hubCtx *HubContext, ref *messaging.Reference, me
 	// CPM cutover (#1693): conv: references now route through the outbound
 	// endpoint like @email and #thread, eliminating the duplicate conversation
 	// send API path. Wake and attachments are fully supported.
-	senderAgent := os.Getenv("SCION_AGENT_NAME")
+	senderAgent := ""
+	if !hubCtx.profileLocalOnly() {
+		senderAgent = os.Getenv("SCION_AGENT_NAME")
+	}
 	if senderAgent != "" {
 		// DEF-164: agent-to-agent messages use the structured message
 		// endpoint, not the outbound (user-only) endpoint. The outbound
@@ -781,15 +990,15 @@ func sendMessageViaConversation(hubCtx *HubContext, ref *messaging.Reference, me
 		// and the orphan rows.
 		if ref.Kind == messaging.RefAgent {
 			sender := "agent:" + senderAgent
-			agentMsg := buildStructuredMessage(sender, "agent:"+ref.Value, message, attachments, msgPlain, interrupt)
-			if err := messaging.ValidateLegacyMessage(agentMsg); err != nil {
+			agentMsg := buildStructuredMessage(sender, "agent:"+ref.Value, message, attachments, interrupt)
+			if err := messaging.ValidateStructured(agentMsg); err != nil {
 				return fmt.Errorf("message validation failed: %w", err)
 			}
 			// Server-side @mention fan-out: no --cc here (not accepted on
 			// this path), just the body's @mentions, filtered of the sender
 			// and the primary for old-hub compatibility.
 			mentions := filterMentionNames(extractMentions(message), senderAgent, ref.Value)
-			attachmentIDs, sendCtx, sendCancel, err := uploadThenSendContext(context.Background())
+			attachmentIDs, sendCtx, sendCancel, err := uploadThenWakeSendContext(context.Background())
 			if err != nil {
 				return err
 			}
@@ -802,21 +1011,16 @@ func sendMessageViaConversation(hubCtx *HubContext, ref *messaging.Reference, me
 			if err != nil {
 				return agentMessageSendError(ref.Value, err)
 			}
-			if isJSONOutput() {
+			return finishMessageSend(hubCtx, messageResponseID(resp), resp, false, func() {
 				if resp != nil {
-					return outputJSON(resp)
+					printMentionResults(resp.MentionResults)
+					printArtifactWarning(resp.ArtifactWarning)
 				}
-				return nil
-			}
-			if resp != nil {
-				printMentionResults(resp.MentionResults)
-				printArtifactWarning(resp.ArtifactWarning)
-			}
-			printAgentSendConfirmation(ref.Value, fmt.Sprintf("'%s'", ref.Value), resp)
-			if resp != nil {
-				printAttachmentWarnings(resp.AttachmentWarnings)
-			}
-			return nil
+				printAgentSendConfirmation(ref.Value, fmt.Sprintf("'%s'", ref.Value), resp)
+				if resp != nil {
+					printAttachmentWarnings(resp.AttachmentWarnings)
+				}
+			})
 		}
 
 		// All non-agent ref kinds (conv:, @email, #thread) route through
@@ -834,7 +1038,9 @@ func sendMessageViaConversation(hubCtx *HubContext, ref *messaging.Reference, me
 		if ref.Kind == messaging.RefEmail {
 			outMsg.Recipient = "user:" + ref.Value
 		}
-		applyChoicesToOutbound(outMsg)
+		applyDecisionsToOutbound(outMsg)
+		applySecretRequestsToOutbound(outMsg)
+		applyCommandRequestToOutbound(outMsg)
 
 		// DEF-51 principle: the validated probe must match the sent envelope
 		// by construction. Fields the outbound path does not send (Channel,
@@ -850,15 +1056,16 @@ func sendMessageViaConversation(hubCtx *HubContext, ref *messaging.Reference, me
 		if ref.Kind == messaging.RefEmail {
 			probe.Recipient = outMsg.Recipient
 		}
-		// A choice prompt's type and body are the hub's to set (the body
-		// may be empty), so only an ordinary message is probed.
-		if msgChoicesPayload == nil {
-			if err := messaging.ValidateLegacyMessage(probe); err != nil {
+		// A decision, secret-request, or command-request prompt's type and body
+		// are the hub's to set (the body may be empty), so only an ordinary
+		// message is probed.
+		if msgDecisionsPayload == nil && msgSecretRequestsPayload == nil && msgCommandReqPayload == nil {
+			if err := messaging.ValidateStructured(probe); err != nil {
 				return fmt.Errorf("message validation failed: %w", err)
 			}
 		}
 
-		ids, sendCtx, sendCancel, err := uploadThenSendContext(context.Background())
+		ids, sendCtx, sendCancel, err := uploadThenWakeSendContext(context.Background())
 		if err != nil {
 			return err
 		}
@@ -866,51 +1073,59 @@ func sendMessageViaConversation(hubCtx *HubContext, ref *messaging.Reference, me
 		outMsg.AttachmentIDs = ids
 		result, err := agentSvc.SendOutboundMessage(sendCtx, senderAgent, outMsg)
 		if err != nil {
-			return wrapHubError(fmt.Errorf("failed to send message to %s: %w", ref.Raw, err))
+			return formatCommandRequestSendError(ref.Raw, err)
 		}
-		// The hub stored the prompt: mark the agent waiting for input.
-		defer afterChoicesSent()
-		if isJSONOutput() {
-			// JSON output with full result (MentionResults included, if any).
-			// outputJSON encodes a nil *OutboundMessageResult as JSON null,
-			// which is valid output and does not panic.
-			return outputJSON(result)
+		// The hub stored the prompt: mark the agent waiting for input before
+		// any optional --wait polling so status updates are not delayed.
+		afterDecisionsSent()
+		var outMsgID string
+		if result != nil {
+			outMsgID = result.MessageID
 		}
-		// apiclient.DecodeResponse returns (nil, nil) on 204 No Content, so
-		// result can be nil with a nil err; print the minimal confirmation
-		// instead of dereferencing a nil result.
-		if result == nil {
-			fmt.Printf("Message dispatched to %s.\n", ref.Raw)
-			return nil
-		}
-		// Mention outcomes first, so the confirmation is the last line.
-		printMentionResults(result.MentionResults)
-		printArtifactWarning(result.ArtifactWarning)
-		printNoAgentWoken(result)
-		// Distinguish accepted dispatch from confirmed delivery.
-		switch result.Status {
-		case "sent":
-			fmt.Printf("Message sent to %s%s.\n", ref.Raw, receiptSuffix(result.MessageID, result.ConversationID))
-		case "deferred":
-			// Design agent-reincarnate §3.7: the recipient is mid-`scion
-			// reincarnate`. The message was saved to history, not dropped.
-			fmt.Printf("agent %s is reincarnating; message saved to history and will be seen on catch-up%s.\n", ref.Raw, receiptSuffix(result.MessageID, result.ConversationID))
-		default:
-			fmt.Printf("Message dispatched to %s%s (status: %s).\n", ref.Raw, receiptSuffix(result.MessageID, result.ConversationID), result.Status)
-		}
-		// A choice prompt's decisions, whatever the status.
-		printChoiceDecisions(result)
-		printAttachmentWarnings(result.AttachmentWarnings)
-		return nil
+		return finishMessageSend(hubCtx, outMsgID, result, true, func() {
+			// apiclient.DecodeResponse returns (nil, nil) on 204 No Content, so
+			// result can be nil with a nil err; print the minimal confirmation
+			// instead of dereferencing a nil result.
+			if result == nil {
+				fmt.Printf("Message dispatched to %s.\n", ref.Raw)
+				return
+			}
+			// Mention outcomes first, so the confirmation is the last line.
+			printMentionResults(result.MentionResults)
+			printArtifactWarning(result.ArtifactWarning)
+			printNoAgentWoken(result)
+			// Distinguish accepted dispatch from confirmed delivery.
+			switch result.Status {
+			case "sent":
+				fmt.Printf("Message sent to %s%s.\n", ref.Raw, receiptSuffix(result.MessageID, result.ConversationID))
+			case "deferred":
+				// Design agent-reincarnate §3.7: the recipient is mid-`scion
+				// reincarnate`. The message was saved to history, not dropped.
+				fmt.Printf("agent %s is reincarnating; message saved to history and will be seen on catch-up%s.\n", ref.Raw, receiptSuffix(result.MessageID, result.ConversationID))
+			default:
+				fmt.Printf("Message dispatched to %s%s (status: %s).\n", ref.Raw, receiptSuffix(result.MessageID, result.ConversationID), result.Status)
+			}
+			// A decision or secret-request prompt's items, whatever the status.
+			printSentDecisions(result)
+			printSentSecretRequests(result)
+			printSentCommandRequest(result)
+			printAttachmentWarnings(result.AttachmentWarnings)
+		})
 	}
 
 	// Human CLI context — only @agent is supported without an agent identity.
 	// @email, conv:<uuid>, and #<thread> require SCION_AGENT_NAME because the
 	// server needs a sender principal to resolve the conversation.
 	if ref.Kind == messaging.RefEmail {
+		if hubCtx.profileLocalOnly() {
+			return fmt.Errorf("@<email> addressing requires an agent identity on the target hub; with a hub profile (%q) the CLI acts as a test user identity", hubCtx.TargetProfile)
+		}
 		return fmt.Errorf("@<email> addressing requires an agent identity; it works inside an agent container where SCION_AGENT_NAME is set")
 	}
 	if ref.Kind != messaging.RefAgent {
+		if hubCtx.profileLocalOnly() {
+			return fmt.Errorf("%s addressing requires an agent identity on the target hub; with a hub profile (%q) the CLI acts as a test user identity", ref.Raw, hubCtx.TargetProfile)
+		}
 		return fmt.Errorf("%s addressing requires an agent identity; it works inside an agent container where SCION_AGENT_NAME is set", ref.Raw)
 	}
 
@@ -918,67 +1133,29 @@ func sendMessageViaConversation(hubCtx *HubContext, ref *messaging.Reference, me
 	// message endpoint. The server derives the conversation from the
 	// sender/recipient principals (DEF-138 Rule 3).
 	sender := resolveSenderIdentity(hubCtx)
-	agentMsg := buildStructuredMessage(sender, "agent:"+ref.Value, message, attachments, msgPlain, interrupt)
-	if err := messaging.ValidateLegacyMessage(agentMsg); err != nil {
+	agentMsg := buildStructuredMessage(sender, "agent:"+ref.Value, message, attachments, interrupt)
+	if err := messaging.ValidateStructured(agentMsg); err != nil {
 		return fmt.Errorf("message validation failed: %w", err)
 	}
 
-	// The hub ingests attachments, and so reports attachment warnings,
-	// only for agent senders; this human path has none to print. It can
-	// report an artifact warning.
-	attachmentIDs, sendCtx, sendCancel, err := uploadThenSendContext(context.Background())
+	attachmentIDs, sendCtx, sendCancel, err := uploadThenWakeSendContext(context.Background())
 	if err != nil {
 		return err
 	}
 	defer sendCancel()
 	humanResp, err := agentSvc.SendStructuredMessageWithOptions(sendCtx, ref.Value, agentMsg, hubclient.SendMessageOptions{
-		Interrupt: interrupt, Wake: wake, AttachmentIDs: attachmentIDs,
+		Interrupt: interrupt, Wake: wake, AttachmentIDs: attachmentIDs, ClientTimezone: cliClientTimezone(),
 	})
 	if err != nil {
 		return agentMessageSendError(ref.Value, err)
 	}
-	// This path prints no JSON body, so the warning goes to stderr in
-	// either output mode.
-	if humanResp != nil {
-		printArtifactWarning(humanResp.ArtifactWarning)
-	}
-	if !isJSONOutput() {
+	return finishMessageSend(hubCtx, messageResponseID(humanResp), humanResp, false, func() {
+		if humanResp != nil {
+			printArtifactWarning(humanResp.ArtifactWarning)
+			printAttachmentWarnings(humanResp.AttachmentWarnings)
+		}
 		printAgentSendConfirmation(ref.Value, fmt.Sprintf("'%s'", ref.Value), humanResp)
-	}
-	return nil
-}
-
-func printBroadcastAccepted(resp *hubclient.BroadcastResponse) {
-	if resp == nil {
-		fmt.Println("Broadcast accepted.")
-		return
-	}
-	if resp.Targeted == 0 {
-		if resp.Skipped > 0 {
-			fmt.Printf("No running agents to broadcast to (%d agents skipped).\n", resp.Skipped)
-		} else {
-			fmt.Println("No running agents found to broadcast to.")
-		}
-		return
-	}
-	if resp.Skipped > 0 {
-		phases := make([]string, 0, len(resp.SkippedBreakdown))
-		for phase := range resp.SkippedBreakdown {
-			phases = append(phases, phase)
-		}
-		sort.Strings(phases)
-		parts := make([]string, 0, len(phases))
-		for _, phase := range phases {
-			parts = append(parts, fmt.Sprintf("%d %s", resp.SkippedBreakdown[phase], phase))
-		}
-		fmt.Printf("Broadcast accepted (%d running agents targeted, %d skipped: %s).\n",
-			resp.Targeted, resp.Skipped, strings.Join(parts, ", "))
-	} else {
-		fmt.Printf("Broadcast accepted (%d running agents targeted).\n", resp.Targeted)
-	}
-	if resp.Starting > 0 {
-		fmt.Printf("%d targeted agent(s) still starting; the message is held until they are ready.\n", resp.Starting)
-	}
+	})
 }
 
 func sendOutboundMessageViaHub(hubCtx *HubContext, userRecipient string, message string, urgent bool) error {
@@ -986,15 +1163,11 @@ func sendOutboundMessageViaHub(hubCtx *HubContext, userRecipient string, message
 		PrintUsingHub(hubCtx.Endpoint)
 	}
 
-	// Validate --channel against registered channels
-	if msgChannel != "" {
-		if err := validateChannel(hubCtx, msgChannel); err != nil {
-			return err
-		}
-	}
-
 	// Determine the sending agent's name. User-targeted messages require an
 	// agent identity so the server can attribute and route the message.
+	if hubCtx.profileLocalOnly() {
+		return fmt.Errorf("user messaging requires an agent identity on the target hub; with a hub profile (%q) the CLI acts as a test user identity", hubCtx.TargetProfile)
+	}
 	senderAgent := os.Getenv("SCION_AGENT_NAME")
 	if senderAgent == "" {
 		return fmt.Errorf("user messaging requires an agent identity; it works inside an agent container where SCION_AGENT_NAME is set")
@@ -1012,11 +1185,11 @@ func sendOutboundMessageViaHub(hubCtx *HubContext, userRecipient string, message
 		Type:        "instruction",
 		Urgent:      urgent,
 		Attachments: msgAttach,
-		Channel:     msgChannel,
-		ThreadID:    msgThreadID,
 		Metadata:    artifactRefsMetadata(msgArtifactRefs),
 	}
-	applyChoicesToOutbound(outMsg)
+	applyDecisionsToOutbound(outMsg)
+	applySecretRequestsToOutbound(outMsg)
+	applyCommandRequestToOutbound(outMsg)
 
 	attachmentIDs, sendCtx, sendCancel, err := uploadThenSendContext(context.Background())
 	if err != nil {
@@ -1026,36 +1199,38 @@ func sendOutboundMessageViaHub(hubCtx *HubContext, userRecipient string, message
 	outMsg.AttachmentIDs = attachmentIDs
 	result, err := agentSvc.SendOutboundMessage(sendCtx, senderAgent, outMsg)
 	if err != nil {
-		return wrapHubError(fmt.Errorf("failed to send message to %s: %w", userRecipient, err))
+		return formatCommandRequestSendError(userRecipient, err)
 	}
-	// The hub stored the prompt: mark the agent waiting for input.
-	defer afterChoicesSent()
+	// The hub stored the prompt: mark the agent waiting for input before
+	// any optional --wait polling so status updates are not delayed.
+	afterDecisionsSent()
 
-	if isJSONOutput() {
+	var outMsgID string
+	if result != nil {
+		outMsgID = result.MessageID
+	}
+	return finishMessageSend(hubCtx, outMsgID, result, false, func() {
 		if result != nil {
-			return outputJSON(result)
+			printMentionResults(result.MentionResults)
+			printArtifactWarning(result.ArtifactWarning)
+			printNoAgentWoken(result)
 		}
-		return nil
-	}
-	if result != nil {
-		printMentionResults(result.MentionResults)
-		printArtifactWarning(result.ArtifactWarning)
-		printNoAgentWoken(result)
-	}
-	// #2026: name the conversation the message landed in when the hub
-	// reports it, so a send with --channel/--thread-id shows where it went.
-	// ptone/scion#3881: also name the created message when the hub
-	// reports its ID.
-	if result != nil {
-		fmt.Printf("Message sent to %s via Hub%s.\n", userRecipient, receiptSuffix(result.MessageID, result.ConversationID))
-		printChoiceDecisions(result)
-	} else {
-		fmt.Printf("Message sent to %s via Hub.\n", userRecipient)
-	}
-	if result != nil {
-		printAttachmentWarnings(result.AttachmentWarnings)
-	}
-	return nil
+		// #2026: name the conversation the message landed in when the hub
+		// reports it, so a send with --channel/--thread-id shows where it went.
+		// ptone/scion#3881: also name the created message when the hub
+		// reports its ID.
+		if result != nil {
+			fmt.Printf("Message sent to %s via Hub%s.\n", userRecipient, receiptSuffix(result.MessageID, result.ConversationID))
+			printSentDecisions(result)
+			printSentSecretRequests(result)
+			printSentCommandRequest(result)
+		} else {
+			fmt.Printf("Message sent to %s via Hub.\n", userRecipient)
+		}
+		if result != nil {
+			printAttachmentWarnings(result.AttachmentWarnings)
+		}
+	})
 }
 
 // Group send result statuses. "delivered", "deferred" and "failed" match the
@@ -1130,6 +1305,16 @@ func parseRecipientArg(recipient string) (recipientArg, error) {
 	// Try parsing as an S4 conversation reference first.
 	// This catches conv:<uuid>, @<agent-slug>, @<email>, #<thread>.
 	if ref, err := messaging.ParseReference(recipient); err == nil {
+		// Normalize @<agent> names to lowercase slugs to match Hub storage
+		// (consistent with bare agent names, agent:<name>, and group[...]).
+		if ref.Kind == messaging.RefAgent {
+			slug := api.Slugify(ref.Value)
+			if slug == "" {
+				return recipientArg{}, newUsageError("invalid agent reference %q: agent name must contain at least one letter or digit", recipient)
+			}
+			ref.Value = slug
+			ref.Raw = "@" + slug
+		}
 		// DEF-138: conv:<uuid> and #<thread> are now fully supported.
 		// Delivery routing through explicit conversation assertion
 		// (P-1..P-3) means the conversation_id survives to the
@@ -1262,7 +1447,8 @@ func sendGroupMessageViaHubCtx(hubCtx *HubContext, recipients []messages.GroupRe
 	}
 	agentSvc := hubCtx.Client.ProjectAgents(projectID)
 
-	// Build the recipients string once before the fan-out loop.
+	// Build the recipients string once before the fan-out loop (used for
+	// user-recipient metadata and @mention source formatting).
 	recipientStrs := make([]string, len(recipients))
 	for i, r := range recipients {
 		recipientStrs[i] = r.String()
@@ -1356,9 +1542,8 @@ func sendGroupMessageViaHubCtx(hubCtx *HubContext, recipients []messages.GroupRe
 		switch recip.Kind {
 		case messages.RecipientAgent:
 			slug := api.Slugify(recip.Name)
-			msg := buildStructuredMessage(sender, "agent:"+slug, message, msgAttach, msgPlain, interrupt)
+			msg := buildStructuredMessage(sender, "agent:"+slug, message, msgAttach, interrupt)
 			msg.Type = messages.TypeGroupSet
-			msg.Recipients = recipientsStr
 			msg.Metadata = map[string]string{"group_id": groupID}
 			attachmentIDs, sendCtx, sendCancel, err := uploadThenSendContext(fanCtx)
 			if err != nil {
@@ -1367,7 +1552,7 @@ func sendGroupMessageViaHubCtx(hubCtx *HubContext, recipients []messages.GroupRe
 			}
 			defer sendCancel()
 			sendResp, err := agentSvc.SendStructuredMessageWithOptions(sendCtx, slug, msg, hubclient.SendMessageOptions{
-				Interrupt: interrupt, AttachmentIDs: attachmentIDs,
+				Interrupt: interrupt, AttachmentIDs: attachmentIDs, ClientTimezone: cliClientTimezone(),
 			})
 			if err != nil {
 				recordErr(idx, recipStr, err)
@@ -1388,6 +1573,11 @@ func sendGroupMessageViaHubCtx(hubCtx *HubContext, recipients []messages.GroupRe
 			record(idx, groupRecipientResult{Recipient: recipStr, Status: groupStatusDelivered, MessageID: messageResponseID(sendResp), ConversationID: messageResponseConversationID(sendResp), AttachmentWarnings: warnings})
 
 		case messages.RecipientUser:
+			if hubCtx.profileLocalOnly() {
+				record(idx, groupRecipientResult{Recipient: recipStr, Status: groupStatusFailed,
+					Error: fmt.Sprintf("sending to users requires an agent identity on the target hub; with a hub profile (%q) the CLI acts as a test user identity", hubCtx.TargetProfile)})
+				return
+			}
 			senderAgent := os.Getenv("SCION_AGENT_NAME")
 			if senderAgent == "" {
 				record(idx, groupRecipientResult{Recipient: recipStr, Status: groupStatusFailed,
@@ -1404,8 +1594,6 @@ func sendGroupMessageViaHubCtx(hubCtx *HubContext, recipients []messages.GroupRe
 				Type:        messages.TypeGroupSet,
 				Urgent:      interrupt,
 				Attachments: msgAttach,
-				Channel:     msgChannel,
-				ThreadID:    msgThreadID,
 				Metadata:    map[string]string{"recipients": recipientsStr, "group_id": groupID},
 			}
 			ids, sendCtx, sendCancel, err := uploadThenSendContext(fanCtx)
@@ -1475,38 +1663,48 @@ func sendGroupMessageViaHubCtx(hubCtx *HubContext, recipients []messages.GroupRe
 		}
 	}
 
-	// @mention and --cc fan-out for group messages: mentioned agents that are
+	// @mention fan-out for group messages: mentioned agents that are
 	// not already group recipients receive a TypeMention notification.
 	// This runs regardless of partial delivery — mention recipients are
 	// independent of the group — but not after an interrupt was received.
-	var mentionNames []string
-	mentionNames = append(mentionNames, extractMentions(message)...)
-	mentionNames = append(mentionNames, parseCCFlag(msgCC)...)
+	mentionNames := extractMentions(message)
 	if len(mentionNames) > 0 && signalled {
-		fmt.Fprintln(os.Stderr, "Interrupted: @mention and --cc notifications were not sent.")
+		fmt.Fprintln(os.Stderr, "Interrupted: @mention notifications were not sent.")
 	}
 	if len(mentionNames) > 0 && !signalled {
 		// Build a mention source that reflects the group
 		mentionSource := "group[" + strings.Join(recipientStrs, ",") + "]"
 
-		// Collect group recipient slugs to exclude from mentions
-		groupSlugs := make(map[string]bool)
+		// Collect group agent slugs (already receiving the group send) separately
+		// from group user handles. Only agent slugs are excluded pre-lookup;
+		// user handles are checked only when a mention does not match any
+		// project agent, so an agent always wins a handle collision (mirroring
+		// hub dropHumanMentionResults).
+		groupAgentSlugs := make(map[string]bool)
+		groupUserHandles := make(map[string]bool)
 		for _, r := range recipients {
-			if r.Kind == messages.RecipientAgent {
-				groupSlugs[api.Slugify(r.Name)] = true
+			switch r.Kind {
+			case messages.RecipientAgent:
+				groupAgentSlugs[api.Slugify(r.Name)] = true
+			case messages.RecipientUser:
+				lower := strings.ToLower(r.Name)
+				groupUserHandles[lower] = true
+				if at := strings.IndexByte(lower, '@'); at > 0 {
+					groupUserHandles[lower[:at]] = true
+				}
 			}
 		}
 
-		// Filter out names already in the group
+		// Filter out agents already in the group
 		var filtered []string
 		for _, name := range mentionNames {
-			if !groupSlugs[api.Slugify(name)] {
+			if !groupAgentSlugs[api.Slugify(name)] {
 				filtered = append(filtered, name)
 			}
 		}
 
 		if len(filtered) > 0 {
-			sendMentionMessages(hubCtx, sender, mentionSource, message, filtered, agentSvc)
+			sendMentionMessages(hubCtx, sender, mentionSource, message, filtered, groupUserHandles, agentSvc)
 		}
 	}
 
@@ -1632,45 +1830,6 @@ func printGroupSendSummary(s groupSendResult, interrupted bool) {
 	}
 }
 
-func scheduleMessageViaHub(hubCtx *HubContext, agentName string, message string, interrupt bool, plain bool) error {
-	if !isJSONOutput() {
-		PrintUsingHub(hubCtx.Endpoint)
-	}
-
-	projectID, err := GetProjectID(hubCtx)
-	if err != nil {
-		return wrapHubError(err)
-	}
-
-	req := &hubclient.CreateScheduledEventRequest{
-		EventType: "message",
-		AgentName: agentName,
-		Message:   message,
-		Interrupt: interrupt,
-		Plain:     plain,
-	}
-
-	if msgIn != "" {
-		req.FireIn = msgIn
-	} else {
-		req.FireAt = msgAt
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	evt, err := hubCtx.Client.ScheduledEvents(projectID).Create(ctx, req)
-	if err != nil {
-		return wrapHubError(fmt.Errorf("failed to schedule message: %w", err))
-	}
-
-	if !isJSONOutput() {
-		fmt.Printf("Message to agent '%s' scheduled for %s\n", agentName, clitime.Format(evt.FireAt, clitime.Full))
-	}
-
-	return nil
-}
-
 var messageChannelsCmd = &cobra.Command{
 	Use:   "channels",
 	Short: "List available message channels",
@@ -1715,33 +1874,6 @@ var messageChannelsCmd = &cobra.Command{
 	},
 }
 
-// validateChannel checks that the given channel name is registered with the Hub.
-func validateChannel(hubCtx *HubContext, channel string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	channels, err := hubCtx.Client.Messages().ListChannels(ctx)
-	if err != nil {
-		return wrapHubError(fmt.Errorf("failed to list channels: %w", err))
-	}
-
-	for _, ch := range channels {
-		if ch.Name == channel {
-			return nil
-		}
-	}
-
-	available := make([]string, len(channels))
-	for i, ch := range channels {
-		available[i] = ch.Name
-	}
-
-	if len(available) == 0 {
-		return fmt.Errorf("channel %q is not registered; no channels are currently available", channel)
-	}
-	return fmt.Errorf("channel %q is not registered; available channels: %s", channel, strings.Join(available, ", "))
-}
-
 // extractMentions delegates to the shared messages.ExtractProseMentions, so
 // an @-mention inside a fenced code block, an inline backtick span, or a
 // quoted '>' line is not treated as an address. Agent bodies pasting logs or
@@ -1749,12 +1881,6 @@ func validateChannel(hubCtx *HubContext, channel string) error {
 // explicit-mentions list, same as it does for the server's body parsing.
 func extractMentions(text string) []string {
 	return messages.ExtractProseMentions(text)
-}
-
-// parseCCFlag delegates to the shared messages.ParseCCFlags. The --cc flag is
-// repeatable and each occurrence may itself be a comma-separated list.
-func parseCCFlag(cc []string) []string {
-	return messages.ParseCCFlags(cc)
 }
 
 // maxMentionRecipients is an alias for the shared constant.
@@ -1788,14 +1914,118 @@ func printNoAgentWoken(result *hubclient.OutboundMessageResult) {
 		return
 	}
 	if d := result.DefaultAgentResult; d != nil {
+		reason := defaultAgentNotWokenReason(d)
 		if d.Slug == "" {
-			fmt.Fprintf(os.Stderr, "No agent was woken: the default agent could not be reached (%s).\n", d.Status)
+			fmt.Fprintf(os.Stderr, "No agent was woken: the default agent could not be reached (%s).\n", reason)
 		} else {
-			fmt.Fprintf(os.Stderr, "No agent was woken: default agent @%s was not reached (%s).\n", d.Slug, d.Status)
+			fmt.Fprintf(os.Stderr, "No agent was woken: default agent @%s was not reached (%s).\n", d.Slug, reason)
 		}
 		return
 	}
 	fmt.Fprintln(os.Stderr, "No agent was woken by this post.")
+}
+
+func defaultAgentNotWokenReason(d *messages.MentionResult) string {
+	var stateDesc string
+	if d.AgentPhase != "" {
+		stateDesc = "state: " + suspendedPhaseLabel(d.AgentPhase, d.SuspendReason)
+	}
+
+	switch {
+	case stateDesc != "" && d.Error != "":
+		if d.Status != "" && d.Status != "error" {
+			return fmt.Sprintf("%s; %s: %s", stateDesc, d.Status, d.Error)
+		}
+		return fmt.Sprintf("%s; %s", stateDesc, d.Error)
+	case stateDesc != "":
+		if d.Status != "" && d.Status != "error" {
+			return fmt.Sprintf("%s; %s", d.Status, stateDesc)
+		}
+		return stateDesc
+	case d.Error != "":
+		if d.Status != "" {
+			return fmt.Sprintf("%s: %s", d.Status, d.Error)
+		}
+		return d.Error
+	default:
+		return d.Status
+	}
+}
+
+// warnInvalidBodyConvRefs emits a stderr warning at send time when the message
+// body contains a truncated or malformed conv:<id> reference (for example
+// conv:69e36cbf or conv:69e36cbf... in a brief), so the sender sees the mistake
+// before the recipient fails to resolve it (ptone/scion#8469).
+func warnInvalidBodyConvRefs(text string) {
+	if isJSONOutput() {
+		return
+	}
+	for _, bad := range findInvalidBodyConvRefs(text) {
+		fmt.Fprintf(os.Stderr, "Warning: message body contains truncated or invalid conversation reference %q; use a full 36-character UUID (conv:<uuid>) so recipients can resolve it.\n", bad)
+	}
+}
+
+func findInvalidBodyConvRefs(text string) []string {
+	const prefix = "conv:"
+	var out []string
+	seen := make(map[string]bool)
+	offset := 0
+	for offset < len(text) {
+		rel := strings.Index(text[offset:], prefix)
+		if rel < 0 {
+			break
+		}
+		idx := offset + rel
+		if idx > 0 {
+			prev := text[idx-1]
+			if (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z') ||
+				(prev >= '0' && prev <= '9') || prev == '/' || prev == ':' ||
+				prev == '_' || prev == '-' || prev == '.' {
+				offset = idx + len(prefix)
+				continue
+			}
+		}
+		after := text[idx+len(prefix):]
+		end := 0
+		hexCount := 0
+		for end < len(after) {
+			c := after[end]
+			if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') {
+				hexCount++
+				end++
+				continue
+			}
+			if c == '-' {
+				end++
+				continue
+			}
+			break
+		}
+		offset = idx + len(prefix) + end
+		if end == 0 || hexCount < 4 {
+			continue
+		}
+		// Ignore hex prefixes of non-hex words such as "conv:default".
+		if end < len(after) {
+			next := after[end]
+			if (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') ||
+				(next >= '0' && next <= '9') || next == '_' {
+				continue
+			}
+		}
+		tok := after[:end]
+		if len(tok) == 36 {
+			if _, err := uuid.Parse(tok); err == nil {
+				continue
+			}
+		}
+		candidate := prefix + tok
+		if !seen[candidate] {
+			seen[candidate] = true
+			out = append(out, candidate)
+		}
+	}
+	return out
 }
 
 // printMentionResults prints one line per mention result to stderr,
@@ -1820,6 +2050,8 @@ func printMentionResults(results []messages.MentionResult) {
 			} else {
 				fmt.Fprintf(os.Stderr, "Mention notification sent to @%s.\n", r.Slug)
 			}
+		case "held":
+			fmt.Fprintf(os.Stderr, "@%s is suspended; mention is queued and will be delivered on resume.\n", r.Slug)
 		case "not_found":
 			fmt.Fprintf(os.Stderr, "Note: @%s is not an agent in this project; no agent was notified.\n", r.Slug)
 		case "unauthorized":
@@ -1843,21 +2075,20 @@ func printMentionResults(results []messages.MentionResult) {
 }
 
 // printAttachmentWarnings prints one stderr line per attachment the hub
-// could not record on a sent message (ptone/scion#3667). The message itself
-// was sent, so this is a warning and the exit status is unchanged. Skipped
-// under --json output, where the warnings are part of the JSON response.
-//
-// The hub ingests attachments only when the sender is an agent: an agent
-// DM to another agent (including each per-recipient send of a CLI group
-// fan-out) and an agent's outbound message. Human sends and cross-project
-// sends never carry warnings. Paths shared by humans and agents still call
-// this; for a human sender the list is simply empty.
+// could not record or bind on a sent message (ptone/scion#3667,
+// ptone/scion#6766). The message itself was sent, so this is a warning and the
+// exit status is unchanged. Skipped under --json output, where the warnings
+// are part of the JSON response.
 func printAttachmentWarnings(warnings []hubclient.AttachmentWarning) {
 	if isJSONOutput() {
 		return
 	}
 	for _, w := range warnings {
-		fmt.Fprintf(os.Stderr, "Warning: attachment %s was not delivered: %s\n", w.Path, w.Reason)
+		name := w.Path
+		if name == "" {
+			name = w.ID
+		}
+		fmt.Fprintf(os.Stderr, "Warning: attachment %s was not delivered: %s\n", name, w.Reason)
 	}
 }
 
@@ -1865,7 +2096,7 @@ func printAttachmentWarnings(warnings []hubclient.AttachmentWarning) {
 // and sends TypeMention messages to each resolved agent. The primary recipient
 // is excluded from mentions. Unresolved names produce a non-fatal stderr note
 // and do not fail the primary send.
-func sendMentionMessages(hubCtx *HubContext, sender, primaryRecipient, messageText string, mentionNames []string, agentSvc hubclient.AgentService) {
+func sendMentionMessages(hubCtx *HubContext, sender, primaryRecipient, messageText string, mentionNames []string, groupUserHandles map[string]bool, agentSvc hubclient.AgentService) {
 	if len(mentionNames) == 0 {
 		return
 	}
@@ -1913,6 +2144,12 @@ func sendMentionMessages(hubCtx *HubContext, sender, primaryRecipient, messageTe
 
 		slug, ok := knownAgents[lower]
 		if !ok {
+			// A raw-email @mention or a RecipientUser handle from group[...]
+			// addresses a human rather than an agent (mirroring hub
+			// dropHumanMentionResults), so omit the note.
+			if strings.Contains(name, "@") || groupUserHandles[lower] {
+				continue
+			}
 			fmt.Fprintf(os.Stderr, "Note: @%s is not an agent in this project; no agent was notified.\n", name)
 			continue
 		}
@@ -1933,7 +2170,9 @@ func sendMentionMessages(hubCtx *HubContext, sender, primaryRecipient, messageTe
 			defer cancel()
 
 			mentionMsg := messages.NewMention(sender, "agent:"+agentSlug, messageText, primaryRecipient)
-			if _, err := agentSvc.SendStructuredMessage(ctx, agentSlug, mentionMsg, false, false, false); err != nil {
+			if _, err := agentSvc.SendStructuredMessageWithOptions(ctx, agentSlug, mentionMsg, hubclient.SendMessageOptions{
+				ClientTimezone: cliClientTimezone(),
+			}); err != nil {
 				fmt.Fprintf(os.Stderr, "Warning: failed to send mention to @%s: %s\n", agentSlug, err)
 				return
 			}
@@ -1947,7 +2186,11 @@ func sendMentionMessages(hubCtx *HubContext, sender, primaryRecipient, messageTe
 
 // resolveMessageBody determines the message body from flags or positional args.
 // Priority: --body-file > positional args. A positional body of exactly "-",
-// or --body-file -, reads the body from stdin.
+// a single-line positional body of one or more @mentions followed by a lone "-",
+// or --body-file -, reads the body from stdin. When mentions precede "-", the
+// mentions are prepended to the stdin body on a leading line; if stdin is empty
+// after trimming trailing CR/LF characters, "" is returned (matching stdin-only
+// "-") so RunE rejects an empty body rather than sending bare mentions.
 //
 // Newline rule (the same for every non-positional source): trailing CR/LF
 // characters are trimmed, so the newline that echo, a heredoc, or an editor
@@ -1972,7 +2215,41 @@ func resolveMessageBody(bodyFile string, positionalBody string) (string, error) 
 	if positionalBody == "-" {
 		return readMessageBody(os.Stdin, "stdin")
 	}
+	if prefix, ok := splitMentionsStdinPrefix(positionalBody); ok {
+		body, err := readMessageBody(os.Stdin, "stdin")
+		if err != nil {
+			return "", err
+		}
+		if body == "" {
+			return "", nil
+		}
+		combined := prefix + "\n" + body
+		if len(combined) > messages.MaxMsgSize {
+			return "", fmt.Errorf("message body from stdin exceeds maximum size of %d bytes", messages.MaxMsgSize)
+		}
+		return combined, nil
+	}
 	return positionalBody, nil
+}
+
+// splitMentionsStdinPrefix reports whether positionalBody is a single-line
+// sequence of one or more @mention tokens followed by a standalone "-" token.
+// When true, it returns the space-joined mention tokens without the trailing "-".
+func splitMentionsStdinPrefix(positionalBody string) (string, bool) {
+	if strings.ContainsAny(positionalBody, "\r\n") {
+		return "", false
+	}
+	fields := strings.Fields(positionalBody)
+	if len(fields) < 2 || fields[len(fields)-1] != "-" {
+		return "", false
+	}
+	mentions := fields[:len(fields)-1]
+	for _, tok := range mentions {
+		if len(messages.ExtractMentions(tok)) != 1 {
+			return "", false
+		}
+	}
+	return strings.Join(mentions, " "), true
 }
 
 // readMessageBody reads up to messages.MaxMsgSize+1 bytes from r and rejects
@@ -1995,30 +2272,43 @@ func init() {
 	// Retained flags (core message functionality)
 	messageCmd.Flags().BoolVarP(&msgInterrupt, "interrupt", "i", false, "Interrupt the harness before sending the message")
 	messageCmd.Flags().BoolVarP(&msgWake, "wake", "w", false, "Resume a suspended agent before delivering the message")
+	messageCmd.Flags().StringVar(&msgWait, "wait", "", "Wait for delivery to settle after sending (optional duration with '=', e.g. --wait or --wait=2m; default 120s, max 10m; requires hub.message_delivery_status)")
+	messageCmd.Flags().Lookup("wait").NoOptDefVal = messageWaitDefaultSentinel
 	messageCmd.Flags().StringArrayVar(&msgArtifacts, "artifact", nil, "Reference a published artifact (work product to review, version or find later; use --attach for a file that is part of this message) (scion://artifact/<id>[@<seq>]), repeatable, at most 10. The reference is added to the message text and the recipient is shown how to fetch it; the hub attaches only artifacts you can read.")
-	messageCmd.Flags().StringArrayVar(&msgAttach, "attach", nil, "Attach a file as part of this message, repeatable (use --artifact for work product to review, version or find later). When the hub stores attachments as artifacts, the file is uploaded and an agent recipient gets it in ~/.scion/inbox/<message-id>/; HTML and SVG are refused. Otherwise use paths under /workspace or /scion-volumes (bare relative paths resolve to /workspace); attachments the hub cannot read are reported as warnings after an agent's send.")
+	messageCmd.Flags().StringArrayVar(&msgAttach, "attach", nil, fmt.Sprintf("Attach a file as part of this message, repeatable, at most %d (use --artifact for work product to review, version or find later). Files exceeding the hub's per-file size limit for the active attachment path are refused before uploading or staging. When the hub stores attachments as artifacts, the file is uploaded and an agent recipient gets it in ~/.scion/inbox/<message-id>/; HTML and SVG are refused. Otherwise use paths under /workspace or /scion-volumes (bare relative paths resolve to /workspace); attachments the hub cannot read are reported as warnings after an agent's send.", messages.MaxAttachments))
+	messageCmd.Flags().StringVarP(&msgBody, "message", "m", "", "Message body (alternative to positional args or --body-file)")
 	messageCmd.Flags().StringVar(&msgBodyFile, "body-file", "", "Read message body from a file instead of positional args ('-' reads stdin; trailing CR/LF characters are trimmed)")
-	messageCmd.Flags().StringVar(&msgChoices, "choices", "", "Send a choice prompt: a JSON array of decisions for a user or conversation to answer (agents only; needs the web.chat_choices experiment). The body becomes the optional intro")
-	messageCmd.Flags().StringVar(&msgChoicesFile, "choices-file", "", "Read the --choices JSON from a file ('-' reads stdin, which then excludes --body-file -)")
-	messageCmd.Flags().BoolVar(&msgChoicesUpdate, "update", false, "With choices: replace decisions whose ids already exist (a new version each); without it, reusing an id is refused")
+	messageCmd.Flags().StringVar(&msgDecisions, "decisions", "", "Send a decision prompt: a JSON array of {id?, question, choices, default?, allow_other?} objects for a user or conversation to answer (agents only; needs the web.decisions experiment; see Decision prompts above for schema and limits). The body becomes the optional intro")
+	messageCmd.Flags().StringVar(&msgDecisionsFile, "decisions-file", "", "Read the --decisions JSON from a file ('-' reads stdin, which then excludes --body-file -)")
+	messageCmd.Flags().StringArrayVar(&msgSecretRequests, "secret-request", nil, "Request an agent-scoped secret key from a user or conversation (repeatable; defaults to type on_demand; agents only; needs the hub.agent_secrets experiment). The body becomes the optional intro")
+	messageCmd.Flags().StringVar(&msgSecretDescription, "secret-description", "", "With a single --secret-request: description explaining what the secret is for")
+	messageCmd.Flags().StringVar(&msgSecretRequestFile, "secret-request-file", "", "Read secret request entries (JSON array of {key, description, type, target}; type defaults to on_demand — use environment only when a tool must find it in env at next restart, or file with target) from a file ('-' reads stdin, which then excludes --body-file -)")
+	messageCmd.Flags().StringVar(&msgCommandRequestKey, "command-request", "", "Propose a command to run in the approver's execution container (user DM or group conversation/thread with --approver; agents only; needs the hub.command_requests experiment)")
+	messageCmd.Flags().StringVar(&msgCommandInline, "command", "", "With --command-request: inline shell command/script to propose")
+	messageCmd.Flags().StringVar(&msgCommandFile, "command-file", "", "With --command-request: read the proposed shell script from a file ('-' reads stdin, which then excludes --body-file -)")
+	messageCmd.Flags().StringVar(&msgCommandDescription, "description", "", "With --command-request: plain-text description of what the command does")
+	messageCmd.Flags().StringVar(&msgCommandWorkdir, "workdir", "", "With --command-request: absolute working directory inside the execution container (defaults to $HOME)")
+	messageCmd.Flags().StringVar(&msgCommandTimeout, "timeout", "", "With --command-request: execution timeout duration (e.g. 15m, 90s; default 10m, max 60m)")
+	messageCmd.Flags().BoolVar(&msgCommandShareOutput, "share-output", false, "With --command-request: ask the approver to share a redacted <= 4 KiB output tail back on completion")
+	messageCmd.Flags().StringVar(&msgCommandApprover, "approver", "", "With --command-request: named human approver (e.g. @alice@example.com); required when targeting a group conversation or thread (defaults to the human participant in a 1:1 DM)")
+	messageCmd.Flags().BoolVar(&msgDecisionsUpdate, "update", false, "With --decisions/--decisions-file or --secret-request/--secret-request-file: replace items whose keys already exist (a new version each); without it, reusing an id or pending key is refused. To revise an unanswered set on one card, resend all still-pending keys of that set. To retire without a replacement, use 'scion decisions withdraw' or 'scion secret request withdraw'")
 
-	// Deprecated flags — still functional, emit warnings when used.
-	// These flags are hidden from help output to guide users toward
-	// the new subcommands, but they continue to work identically.
-	messageCmd.Flags().BoolP("broadcast", "b", false, "Removed: use 'scion broadcast' instead")
-	messageCmd.Flags().BoolP("all", "a", false, "Removed: use 'scion broadcast --all' instead")
-	messageCmd.Flags().StringVar(&msgIn, "in", "", "Deprecated: use 'scion schedule create --in' instead")
-	messageCmd.Flags().StringVar(&msgAt, "at", "", "Deprecated: use 'scion schedule create --at' instead")
-	messageCmd.Flags().BoolVar(&msgPlain, "plain", false, "Deprecated: --plain is deprecated and will be removed")
-	// --raw is removed; the flag is kept (hidden) only so its use gets
-	// actionable guidance instead of an unknown-flag error. See Args.
+	// Removed flags — kept (hidden) only so their use gets actionable
+	// guidance instead of an unknown-flag error. See Args and RunE.
+	messageCmd.Flags().String("to", "", "Not a flag: pass the recipient as the first positional argument")
+	messageCmd.Flags().BoolP("broadcast", "b", false, "Removed: address recipients explicitly or use a group conversation instead")
+	messageCmd.Flags().BoolP("all", "a", false, "Removed: address recipients explicitly or use a group conversation instead")
+	messageCmd.Flags().String("in", "", "Removed: use 'scion schedule create --in' instead")
+	messageCmd.Flags().String("at", "", "Removed: use 'scion schedule create --at' instead")
+	messageCmd.Flags().Bool("plain", false, "Removed: plain-text delivery is no longer supported on 'scion message'")
 	messageCmd.Flags().Bool("raw", false, "Removed: use 'scion keys' instead")
-	messageCmd.Flags().BoolVar(&msgNotify, "notify", false, "Deprecated: use 'scion notifications subscribe' instead")
-	messageCmd.Flags().StringVar(&msgChannel, "channel", "", "Deprecated: use conversation references instead")
-	messageCmd.Flags().StringVar(&msgThreadID, "thread-id", "", "Deprecated: use conversation references instead")
-	messageCmd.Flags().StringArrayVar(&msgCC, "cc", nil, "Deprecated: --cc is deprecated and will be removed")
+	messageCmd.Flags().Bool("notify", false, "Removed: use 'scion notifications subscribe' instead")
+	messageCmd.Flags().String("channel", "", "Removed: address conversations with conv:<uuid> or @<agent-name> instead")
+	messageCmd.Flags().String("thread-id", "", "Removed: address conversations with conv:<uuid> instead")
+	messageCmd.Flags().StringArray("cc", nil, "Removed: use group[...] addressing or body @mentions instead")
 
-	// Hide deprecated flags from help
+	// Hide removed and hint-only flags from help
+	_ = messageCmd.Flags().MarkHidden("to")
 	_ = messageCmd.Flags().MarkHidden("broadcast")
 	_ = messageCmd.Flags().MarkHidden("all")
 	_ = messageCmd.Flags().MarkHidden("in")
@@ -2039,12 +2329,53 @@ func init() {
 // directory.
 var attachmentRoots = []string{"/workspace", "/scion-volumes"}
 
+// isRelativeAttachmentPath reports whether p is a bare relative path that
+// should be joined against attachmentRoots[0]. On Windows, root-relative paths
+// starting with '/' or '\' (e.g. "/pkg/api/types.go", `\workspace\report.txt`)
+// and drive-relative paths with a volume prefix (e.g. "C:report.txt") return
+// false from filepath.IsAbs; treating them as non-relative prevents them from
+// being silently re-rooted under attachmentRoots[0].
+func isRelativeAttachmentPath(p string) bool {
+	if p == "" || filepath.IsAbs(p) || os.IsPathSeparator(p[0]) || filepath.VolumeName(p) != "" {
+		return false
+	}
+	return true
+}
+
+// isDOSDriveVolume reports whether vol is a two-byte Windows drive volume
+// prefix such as "C:" (as opposed to a UNC share like `\\server\share` or a
+// device namespace prefix).
+func isDOSDriveVolume(vol string) bool {
+	return len(vol) == 2 && vol[1] == ':' &&
+		((vol[0] >= 'a' && vol[0] <= 'z') || (vol[0] >= 'A' && vol[0] <= 'Z'))
+}
+
+// attachmentCheckRoot qualifies a drive-less rooted attachment root (such as
+// the default "/workspace" or "/scion-volumes" on Windows) with resolved's DOS
+// drive volume when resolved carries one. This avoids resolving a drive-less
+// root against a different process-CWD drive, while leaving drive-qualified
+// roots, relative roots, and non-drive volumes (e.g. UNC shares) unchanged.
+func attachmentCheckRoot(root, resolved string) string {
+	if filepath.VolumeName(root) == "" && len(root) > 0 && os.IsPathSeparator(root[0]) {
+		if vol := filepath.VolumeName(resolved); isDOSDriveVolume(vol) {
+			return vol + root
+		}
+	}
+	return root
+}
+
 // resolveAttachmentPath resolves a relative or absolute attachment path.
 // Relative paths are resolved relative to the first of the attachment roots
 // (attachmentRoots). Absolute paths outside the attachment roots are filtered
 // out with a warning. Returns "" for filtered paths.
 func resolveAttachmentPath(p string) string {
-	if !filepath.IsAbs(p) {
+	if err := pathcanon.ValidInputPath(p); err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: attachment path %q is outside allowed roots "+
+			"(/workspace, /scion-volumes); skipping\n", p)
+		return ""
+	}
+
+	if isRelativeAttachmentPath(p) {
 		p = filepath.Join(attachmentRoots[0], p)
 	}
 
@@ -2056,7 +2387,8 @@ func resolveAttachmentPath(p string) string {
 	}
 
 	for _, root := range attachmentRoots {
-		if strings.HasPrefix(resolved, root+"/") || resolved == root {
+		checkRoot := attachmentCheckRoot(root, resolved)
+		if ok, err := pathcanon.Within(checkRoot, resolved); err == nil && ok {
 			return resolved
 		}
 	}
@@ -2142,6 +2474,14 @@ func findScratchpad() string {
 // and returns the new paths. Returns an error if the scratchpad is not
 // available — attachments require shared storage for cross-agent delivery.
 func stageAttachments(paths []string) (staged []string, err error) {
+	return stageAttachmentsWithLimit(paths, 0)
+}
+
+// stageAttachmentsWithLimit copies attachment files to the scratchpad shared
+// volume and returns the new paths. When maxBytes > 0, any file whose target
+// size exceeds maxBytes is rejected before any file is copied, and the
+// staging directory is cleaned up.
+func stageAttachmentsWithLimit(paths []string, maxBytes int64) (staged []string, err error) {
 	scratchpad := findScratchpad()
 
 	// Check scratchpad availability — hard error if absent
@@ -2176,7 +2516,11 @@ func stageAttachments(paths []string) (staged []string, err error) {
 		}
 	}()
 
-	staged = make([]string, 0, len(paths))
+	type resolvedAttachment struct {
+		orig     string
+		resolved string
+	}
+	validated := make([]resolvedAttachment, 0, len(paths))
 	for _, p := range paths {
 		// Resolve path
 		resolved := resolveAttachmentPath(p)
@@ -2184,7 +2528,9 @@ func stageAttachments(paths []string) (staged []string, err error) {
 			continue // filtered out (warning already printed)
 		}
 
-		// Validate file exists and is a regular file
+		// Validate file exists, is a regular file, and fits the hub's advertised limit.
+		// resolveAttachmentPath already resolved symlinks via filepath.EvalSymlinks,
+		// so resolved points to the target file whose size is checked here.
 		info, err := os.Stat(resolved)
 		if err != nil {
 			return nil, fmt.Errorf("attachment %q: %w", p, err)
@@ -2192,14 +2538,21 @@ func stageAttachments(paths []string) (staged []string, err error) {
 		if !info.Mode().IsRegular() {
 			return nil, fmt.Errorf("attachment %q: not a regular file", p)
 		}
-
-		// Copy to staging directory (handle duplicate basenames)
-		dest, err := uniqueDest(stageDir, filepath.Base(resolved))
-		if err != nil {
-			return nil, fmt.Errorf("failed to determine destination for attachment %q: %w", p, err)
+		if err := checkAttachmentSize(p, info.Size(), maxBytes); err != nil {
+			return nil, err
 		}
-		if err := copyFile(resolved, dest); err != nil {
-			return nil, fmt.Errorf("failed to stage attachment %q: %w", p, err)
+		validated = append(validated, resolvedAttachment{orig: p, resolved: resolved})
+	}
+
+	staged = make([]string, 0, len(validated))
+	for _, item := range validated {
+		// Copy to staging directory (handle duplicate basenames)
+		dest, err := uniqueDest(stageDir, filepath.Base(item.resolved))
+		if err != nil {
+			return nil, fmt.Errorf("failed to determine destination for attachment %q: %w", item.orig, err)
+		}
+		if err := copyFile(item.resolved, dest); err != nil {
+			return nil, fmt.Errorf("failed to stage attachment %q: %w", item.orig, err)
 		}
 		staged = append(staged, dest)
 	}

@@ -16,7 +16,6 @@ package cmd
 
 import (
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
@@ -50,7 +49,7 @@ type containerHubEndpointInputs struct {
 	PublicHubEndpointSource hubEndpointSource
 	// HubListenPort is resolveHubListenPort.
 	HubListenPort int
-	// ForceHostNetwork is true when SCION_FORCE_HOST_NETWORK is set.
+	// ForceHostNetwork is true when SCION_FORCE_HOST_NETWORK is enabled.
 	ForceHostNetwork bool
 	// HostGatewaySupported reports whether the Docker daemon supports
 	// host-gateway. It is called at most once, and only when host
@@ -65,6 +64,12 @@ type containerHubEndpointInputs struct {
 type containerHubEndpointResult struct {
 	// Endpoint becomes runtimebroker.ServerConfig.ContainerHubEndpoint.
 	Endpoint string
+	// Configured becomes
+	// runtimebroker.ServerConfig.ContainerHubEndpointConfigured: Endpoint is
+	// the operator's runtime_broker.container_hub_endpoint, not a computed
+	// value, so the broker also applies it to non-loopback Hub endpoints of
+	// docker and podman agents.
+	Configured bool
 	// ColocatedPublicHubEndpoint becomes
 	// runtimebroker.ServerConfig.ColocatedPublicHubEndpoint: the public URL
 	// the broker rewrites for docker and podman agents.
@@ -83,6 +88,7 @@ type containerHubEndpointResult struct {
 // startRuntimeBroker cannot forward one field and drop another.
 func (r containerHubEndpointResult) applyTo(cfg *runtimebroker.ServerConfig) {
 	cfg.ContainerHubEndpoint = r.Endpoint
+	cfg.ContainerHubEndpointConfigured = r.Configured
 	cfg.ColocatedPublicHubEndpoint = r.ColocatedPublicHubEndpoint
 	cfg.ColocatedRuntimeHubEndpoints = r.ColocatedRuntimeHubEndpoints
 	cfg.HubListenPort = r.HubListenPort
@@ -117,7 +123,7 @@ func brokerContainerHubConfig(cfg *config.GlobalConfig, p brokerContainerHubPara
 		PublicHubEndpoint:       p.PublicHubEndpoint,
 		PublicHubEndpointSource: p.PublicHubEndpointSource,
 		HubListenPort:           resolveHubListenPort(cfg),
-		ForceHostNetwork:        os.Getenv(runtime.ForceHostNetworkEnvVar) != "",
+		ForceHostNetwork:        runtime.ForceHostNetworking(),
 		HostGatewaySupported:    p.HostGatewayProbe,
 	}
 	return computeContainerHubEndpoint(in, logf)
@@ -149,8 +155,11 @@ func computeContainerHubEndpoint(in containerHubEndpointInputs, logf func(format
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	if in.Configured != "" || !in.HubEnabled || in.BrokerHubEndpoint == "" || in.RuntimeName == "" {
-		return containerHubEndpointResult{Endpoint: in.Configured, HubListenPort: in.HubListenPort}
+	if in.Configured != "" {
+		return containerHubEndpointResult{Endpoint: in.Configured, Configured: true, HubListenPort: in.HubListenPort}
+	}
+	if !in.HubEnabled || in.BrokerHubEndpoint == "" || in.RuntimeName == "" {
+		return containerHubEndpointResult{HubListenPort: in.HubListenPort}
 	}
 
 	publicDomain := ""

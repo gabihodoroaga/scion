@@ -181,39 +181,20 @@ func (s *Server) handleProjectClone(w http.ResponseWriter, r *http.Request, proj
 				clone.Annotations[key] = v
 			}
 		}
+		// Reset standalone System One evaluation opt-in on clone
+		// (ptone/scion#10138, design §4.11): absent == "off". Copied subset
+		// and default remain inert while mode is off and are re-intersected at
+		// read time.
+		delete(clone.Annotations, projectSettingSystemOneEvaluation)
 		if len(clone.Annotations) == 0 {
 			clone.Annotations = nil
 		}
 	}
 
-	// Skip system labels (scion.io/* prefix). Project settings annotations
-	// live in project.Annotations, not Labels, and are copied separately
-	// via projectSettingKeys above. scion.dev/* labels are copied.
-	// workspace-mode is re-derived below, not copied raw.
-	if src.Labels != nil {
-		clone.Labels = make(map[string]string)
-		for k, v := range src.Labels {
-			if strings.HasPrefix(k, "scion.io/") {
-				continue // system markers — not propagated
-			}
-			if k == store.LabelWorkspaceMode {
-				continue // re-derived, not copied raw
-			}
-			if k == store.LabelProjectOrigin {
-				continue // set below: a clone is created on the hub
-			}
-			if remoteOverridden && isGitSourceLabel(k) {
-				continue // describe the template's repo; re-derived below
-			}
-			clone.Labels[k] = v
-		}
-		// Labels copied from the source may predate write-time validation.
-		sanitizeSourceURLLabel(clone.Labels)
-		sanitizeCopiedCloneURLLabel(clone.Labels)
-		if len(clone.Labels) == 0 {
-			clone.Labels = nil
-		}
-	}
+	// Skip system labels (scion.io/* prefix) and derived workspace/origin
+	// labels. Project settings annotations live in project.Annotations, not
+	// Labels, and are copied separately via projectSettingKeys above.
+	clone.Labels = filterPortableProjectLabels(src.Labels, remoteOverridden)
 
 	// When the git remote is overridden, the template's clone-url/source-url/
 	// default-branch labels describe the wrong repository. clone-url takes
@@ -282,11 +263,35 @@ func (s *Server) handleProjectClone(w http.ResponseWriter, r *http.Request, proj
 		}
 	}()
 
+	// Check source application binding before creating anything: cloning a
+	// project whose app binding is mid-apply or failed is refused with
+	// 409 app_apply_incomplete (design-app.md §4.7).
+	var srcAppBinding *store.ProjectAppBinding
+	if binding, bindErr := s.store.GetProjectAppBinding(ctx, src.ID); bindErr == nil && binding != nil {
+		if binding.ApplyState != store.AppApplyStateOK {
+			writeError(w, http.StatusConflict, ErrCodeAppApplyIncomplete,
+				fmt.Sprintf("source project application binding is in state %q; retry upgrade or rollback before cloning", binding.ApplyState), nil)
+			return
+		}
+		srcAppBinding = binding
+	} else if bindErr != nil && !errors.Is(bindErr, store.ErrNotFound) {
+		writeErrorFromErr(w, bindErr, "")
+		return
+	}
+
 	// The caller becomes the clone's owner: the request credential must
 	// cover the owner role before anything is written.
 	if !s.authorizeProjectOwnerGrant(w, ctx) {
 		return
 	}
+
+	// Quota enforcement: check and reserve max_projects_per_user before
+	// writing anything; released automatically on any rollback.
+	releaseQuota, ok := s.reserveProjectCreateQuota(ctx, w, callerID, clone.ID)
+	if !ok {
+		return
+	}
+	rollback = append(rollback, releaseQuota)
 
 	// ── Steps 4 and 5: Create project row and owner role binding ─────────
 	// The clone creator becomes the project owner via a direct role binding
@@ -397,6 +402,39 @@ func (s *Server) handleProjectClone(w http.ResponseWriter, r *http.Request, proj
 	// No explicit rollback for step 12 — hook is cleaned up transitively by
 	// step 4's DeleteProject. See design doc §5.5.
 
+	// ── Step 12b: Copy application binding (design-app.md §4.7) ──────────
+	if srcAppBinding != nil {
+		if _, err := s.store.CreateProjectAppBinding(ctx, &store.ProjectAppBinding{
+			ProjectID:      clone.ID,
+			SourceKind:     srcAppBinding.SourceKind,
+			SourceURL:      srcAppBinding.SourceURL,
+			Ref:            srcAppBinding.Ref,
+			Commit:         srcAppBinding.Commit,
+			Digest:         srcAppBinding.Digest,
+			Name:           srcAppBinding.Name,
+			Version:        srcAppBinding.Version,
+			MountName:      srcAppBinding.MountName,
+			PathOnPATH:     srcAppBinding.PathOnPATH,
+			DefaultsDigest: srcAppBinding.DefaultsDigest,
+			ApplyState:     store.AppApplyStateOK,
+			History:        nil, // clone starts with empty history (design-app.md §4.7)
+			UpdatedBy:      callerID,
+		}); err != nil {
+			slog.Error("project clone: app binding copy failed",
+				"source_id", src.ID, "clone_id", clone.ID, "error", err)
+			writeError(w, http.StatusInternalServerError, ErrCodeInternalError,
+				"Failed to copy application binding: "+err.Error(), nil)
+			return
+		}
+		rollback = append(rollback, func() {
+			rbCtx := context.WithoutCancel(ctx)
+			if delErr := s.store.DeleteProjectAppBinding(rbCtx, clone.ID); delErr != nil {
+				slog.Warn("project clone rollback: failed to delete app binding",
+					"clone_id", clone.ID, "error", delErr)
+			}
+		})
+	}
+
 	// ── Step 13: Auto-associate GitHub installation (best-effort) ────────
 
 	if clone.GitRemote != "" && clone.GitHubInstallationID == nil {
@@ -461,8 +499,12 @@ func (s *Server) handleProjectClone(w http.ResponseWriter, r *http.Request, proj
 }
 
 // authorizeProjectClone checks, before any source content is read or
-// copied, that the caller can read the source project and create projects
-// at hub scope. The create check is projectCreateDecision, the same
+// copied, that the caller can update the source project and create projects
+// at hub scope. A clone copies the source's Sensitive environment variables,
+// its active pre-start hook, and its templates and harness configs into a
+// project the caller owns, so read access (a viewer or member) is not
+// enough: the caller needs project.update on the source, which its owners
+// and admins and hub admins hold. The create check is projectCreateDecision, the same
 // admission project create and project register apply. A user access token
 // must also carry the project:clone selector, eligible for its boundary; a
 // session needs no project.clone binding. It writes the HTTP error response
@@ -480,16 +522,16 @@ func (s *Server) authorizeProjectClone(ctx context.Context, w http.ResponseWrite
 		return errors.New("non-user identity")
 	}
 
-	// 1. Caller must be able to read the source project.
+	// 1. Caller must be able to update the source project.
 	decision := s.authzService.CheckAccess(ctx, userIdent, Resource{
 		Type:    "project",
 		ID:      src.ID,
 		OwnerID: src.OwnerID,
-	}, ActionRead)
+	}, ActionUpdate)
 	if !decision.Allowed {
 		writeError(w, http.StatusForbidden, ErrCodeForbidden,
-			"Insufficient permission to read source project", nil)
-		return errors.New("forbidden: cannot read source")
+			"Insufficient permission to clone the source project: cloning needs project owner or admin access to it", nil)
+		return errors.New("forbidden: cannot update source")
 	}
 
 	// 2. A token must carry project:clone (see projectCloneTokenDenial).
@@ -514,7 +556,7 @@ func (s *Server) authorizeProjectClone(ctx context.Context, w http.ResponseWrite
 // project.clone and project.clone must be eligible for the token's boundary
 // kind. The check reads only the token's ceiling and boundary; it does not
 // look up a project.clone binding. authorizeProjectClone makes the live
-// checks: project.read on the source and project.create at the hub. Other
+// checks: project.update on the source and project.create at the hub. Other
 // identities return "".
 func projectCloneTokenDenial(identity Identity) string {
 	scoped, ok := identity.(*ScopedUserIdentity)
@@ -568,6 +610,16 @@ func (s *Server) cloneProjectHarnessConfigs(ctx context.Context, srcProjectID st
 	})
 
 	for _, srcHC := range result.Items {
+		// A source config that shadows a global one (created before such
+		// slugs and names were refused) is not carried into the clone.
+		if err := s.checkHarnessConfigNotGlobal(ctx, store.HarnessConfigScopeProject, srcHC.Name, srcHC.Slug); err != nil {
+			if !errors.Is(err, errGlobalNameReserved) {
+				return err
+			}
+			slog.Warn("project clone: skipping harness config that shadows a global one",
+				"source_project_id", srcProjectID, "clone_id", clone.ID, "name", srcHC.Name, "slug", srcHC.Slug)
+			continue
+		}
 		// Harness is the fallback for a config.yaml that sets none; Config
 		// is never copied: the commit below re-derives Harness and Config
 		// from the copied files (ptone/scion#4219).
@@ -581,6 +633,8 @@ func (s *Server) cloneProjectHarnessConfigs(ctx context.Context, srcProjectID st
 			Scope:       store.HarnessConfigScopeProject,
 			ScopeID:     clone.ID,
 			Status:      srcHC.Status,
+			ManagedBy:   srcHC.ManagedBy,
+			AppSlug:     srcHC.AppSlug,
 		}
 
 		// The clone is created in the blob layout with a row-unique path
@@ -657,6 +711,16 @@ func (s *Server) cloneProjectTemplates(ctx context.Context, srcProjectID string,
 	})
 
 	for _, srcTmpl := range result.Items {
+		// A source template that shadows a global one (created before such
+		// slugs and names were refused) is not carried into the clone.
+		if err := s.checkTemplateNotGlobal(ctx, store.TemplateScopeProject, srcTmpl.Name, srcTmpl.Slug); err != nil {
+			if !errors.Is(err, errGlobalNameReserved) {
+				return err
+			}
+			slog.Warn("project clone: skipping template that shadows a global one",
+				"source_project_id", srcProjectID, "clone_id", clone.ID, "name", srcTmpl.Name, "slug", srcTmpl.Slug)
+			continue
+		}
 		newTmpl := &store.Template{
 			ID:           api.NewUUID(),
 			Name:         srcTmpl.Name,
@@ -667,6 +731,8 @@ func (s *Server) cloneProjectTemplates(ctx context.Context, srcProjectID string,
 			ScopeID:      clone.ID,
 			Status:       srcTmpl.Status,
 			BaseTemplate: srcTmpl.BaseTemplate,
+			ManagedBy:    srcTmpl.ManagedBy,
+			AppSlug:      srcTmpl.AppSlug,
 		}
 
 		// The clone is created in the blob layout with a row-unique path
@@ -739,6 +805,8 @@ func (s *Server) cloneProjectEnvVars(ctx context.Context, srcProjectID, clonePro
 			Sensitive:     ev.Sensitive, // Sensitive rows ARE copied
 			InjectionMode: ev.InjectionMode,
 			CreatedBy:     callerID,
+			ManagedBy:     ev.ManagedBy,
+			AppSlug:       ev.AppSlug,
 		}
 
 		if err := s.store.CreateEnvVar(ctx, newEV); err != nil {
@@ -791,7 +859,20 @@ func (s *Server) cloneProjectGCPServiceAccounts(ctx context.Context, srcProjectI
 		}
 	})
 
+	brokerHostEmails, err := s.brokerHostServiceAccountEmailSet(ctx)
+	if err != nil {
+		return fmt.Errorf("load broker host service accounts: %w", err)
+	}
+
+	srcToClonedID := make(map[string]string, len(accounts))
+	skippedIDs := make(map[string]bool)
 	for _, sa := range accounts {
+		if s.isHubOwnServiceAccountEmail(sa.Email) || isEmailInSet(brokerHostEmails, sa.Email) {
+			slog.Warn("project clone skipped reserved GCP service account",
+				"src_project_id", srcProjectID, "clone_id", clone.ID, "sa_id", sa.ID, "email", sa.Email)
+			skippedIDs[sa.ID] = true
+			continue
+		}
 		newSA := &store.GCPServiceAccount{
 			ID:            api.NewUUID(),
 			Scope:         store.ScopeProject,
@@ -810,19 +891,21 @@ func (s *Server) cloneProjectGCPServiceAccounts(ctx context.Context, srcProjectI
 			return err
 		}
 		clonedIDs = append(clonedIDs, newSA.ID)
+		srcToClonedID[sa.ID] = newSA.ID
 	}
 
 	// Remap the per-profile default SA map's entries that reference a
-	// source SA. Entries naming other (hub-scoped) accounts are kept.
+	// source SA. Entries naming other (hub-scoped) accounts are kept;
+	// entries naming a skipped reserved account are dropped.
 	if byProfile := profileDefaultSAIDsFromAnnotations(clone.Annotations); len(byProfile) > 0 {
 		changed := false
 		for profile, saID := range byProfile {
-			for i, srcSA := range accounts {
-				if srcSA.ID == saID {
-					byProfile[profile] = clonedIDs[i]
-					changed = true
-					break
-				}
+			if newID, ok := srcToClonedID[saID]; ok {
+				byProfile[profile] = newID
+				changed = true
+			} else if skippedIDs[saID] {
+				delete(byProfile, profile)
+				changed = true
 			}
 		}
 		if changed {
@@ -833,17 +916,38 @@ func (s *Server) cloneProjectGCPServiceAccounts(ctx context.Context, srcProjectI
 		}
 	}
 
+	// Remap the per-broker default SA map's entries that reference a source SA.
+	if byBroker := brokerDefaultSAIDsFromAnnotations(clone.Annotations); len(byBroker) > 0 {
+		changed := false
+		for brokerID, saID := range byBroker {
+			if newID, ok := srcToClonedID[saID]; ok {
+				byBroker[brokerID] = newID
+				changed = true
+			} else if skippedIDs[saID] {
+				delete(byBroker, brokerID)
+				changed = true
+			}
+		}
+		if changed {
+			setBrokerDefaultSAIDsAnnotation(clone.Annotations, byBroker)
+			if err := s.store.UpdateProject(ctx, clone); err != nil {
+				return fmt.Errorf("remap per-broker default SA annotation: %w", err)
+			}
+		}
+	}
+
 	// Remap default SA annotation if it references a source SA.
 	defaultSAID, ok := clone.Annotations[projectSettingDefaultGCPIdentitySAID]
 	if ok && defaultSAID != "" {
-		for i, srcSA := range accounts {
-			if srcSA.ID == defaultSAID {
-				clone.Annotations[projectSettingDefaultGCPIdentitySAID] = clonedIDs[i]
-				// Update the persisted project row.
-				if err := s.store.UpdateProject(ctx, clone); err != nil {
-					return fmt.Errorf("remap default SA annotation: %w", err)
-				}
-				break
+		if newID, remapped := srcToClonedID[defaultSAID]; remapped {
+			clone.Annotations[projectSettingDefaultGCPIdentitySAID] = newID
+			if err := s.store.UpdateProject(ctx, clone); err != nil {
+				return fmt.Errorf("remap default SA annotation: %w", err)
+			}
+		} else if skippedIDs[defaultSAID] {
+			delete(clone.Annotations, projectSettingDefaultGCPIdentitySAID)
+			if err := s.store.UpdateProject(ctx, clone); err != nil {
+				return fmt.Errorf("clear skipped default SA annotation: %w", err)
 			}
 		}
 	}
@@ -871,6 +975,8 @@ func (s *Server) cloneProjectSkillInjections(ctx context.Context, srcProjectID, 
 			SkillAs:   si.SkillAs,
 			Optional:  si.Optional,
 			SortOrder: si.SortOrder,
+			ManagedBy: si.ManagedBy,
+			AppSlug:   si.AppSlug,
 		}
 	}
 
@@ -910,6 +1016,8 @@ func (s *Server) cloneProjectPreStartHook(ctx context.Context, srcProjectID, clo
 		Script:      srcHook.Script,
 		Status:      store.ProjectPreStartHookStatusActive,
 		CreatedBy:   callerID,
+		ManagedBy:   srcHook.ManagedBy,
+		AppSlug:     srcHook.AppSlug,
 	}
 
 	if _, err := s.store.CreateProjectPreStartHook(ctx, newHook); err != nil {
@@ -1236,6 +1344,41 @@ func isGitSourceLabel(k string) bool {
 	return false
 }
 
+// filterPortableProjectLabels copies custom project labels, stripping system
+// markers (scion.io/*) and server-derived workspace/origin labels. When
+// stripGitSource is true (e.g., clone with gitRemote override, or portable
+// bundle export where git remote and default branch live in project.workspace),
+// derived git-source labels (scion.dev/clone-url, source-url, default-branch)
+// are stripped as well. Any remaining source/clone URL labels are sanitized.
+func filterPortableProjectLabels(labels map[string]string, stripGitSource bool) map[string]string {
+	if len(labels) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(labels))
+	for k, v := range labels {
+		if strings.HasPrefix(k, "scion.io/") {
+			continue // system markers — not propagated
+		}
+		if k == store.LabelWorkspaceMode {
+			continue // re-derived, not copied raw
+		}
+		if k == store.LabelProjectOrigin {
+			continue // set by server on create/clone/import
+		}
+		if stripGitSource && isGitSourceLabel(k) {
+			continue // describe the source repo; re-derived on target
+		}
+		out[k] = v
+	}
+	// Labels copied from the source may predate write-time validation.
+	sanitizeSourceURLLabel(out)
+	sanitizeCopiedCloneURLLabel(out)
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // autoLinkClonedProviders auto-links the auto-provide brokers to a new clone
 // and settles its default runtime broker. A default runtime broker must be
 // a provider of the project: the default copied from the source is kept
@@ -1346,18 +1489,36 @@ func sanitizeSourceURLLabel(labels map[string]string) {
 	}
 }
 
+// normalizeADOCloneURLLabel strips an erroneous trailing ".git" from an Azure
+// DevOps clone-url label so the Hub stores canonical ADO URLs on create,
+// register, clone, and PATCH. Non-ADO labels are left unchanged.
+func normalizeADOCloneURLLabel(labels map[string]string) {
+	v, ok := labels[store.LabelCloneURL]
+	if !ok || v == "" {
+		return
+	}
+	if normalized := util.StripADOCloneURLGitSuffix(v); normalized != v {
+		labels[store.LabelCloneURL] = normalized
+	}
+}
+
 // sanitizeCopiedCloneURLLabel makes a clone-url label copied from another
 // project (which may predate write-time validation) acceptable to
 // validateCloneURLLabelValue: a value that fails validation is replaced by its
 // sanitized form, or removed when that is still not a plain repository URL.
+// Azure DevOps labels also have any trailing ".git" stripped.
 // labels is modified in place.
 func sanitizeCopiedCloneURLLabel(labels map[string]string) {
 	v, ok := labels[store.LabelCloneURL]
-	if !ok || util.ValidateCloneURLLabel(v) == nil {
+	if !ok {
+		return
+	}
+	if util.ValidateCloneURLLabel(v) == nil {
+		normalizeADOCloneURLLabel(labels)
 		return
 	}
 	if clean := util.SanitizeGitSourceURL(v); clean != "" && util.ValidateCloneURLLabel(clean) == nil {
-		labels[store.LabelCloneURL] = clean
+		labels[store.LabelCloneURL] = util.StripADOCloneURLGitSuffix(clean)
 	} else {
 		delete(labels, store.LabelCloneURL)
 	}

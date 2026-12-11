@@ -83,6 +83,7 @@
         },
         "hub": { "$ref": "#/$defs/serverHub" },
         "relay": { "$ref": "#/$defs/serverRelay" },
+        "mcp": { "$ref": "#/$defs/serverMCP" },
         "broker": { "$ref": "#/$defs/serverBroker" },
         "database": { "$ref": "#/$defs/serverDatabase" },
         "auth": { "$ref": "#/$defs/serverAuth" },
@@ -127,6 +128,7 @@
           "x-since": "1"
         },
         "scheduler": { "$ref": "#/$defs/serverScheduler" },
+        "reincarnate": { "$ref": "#/$defs/serverReincarnate" },
         "mode": {
           "type": "string",
           "enum": ["", "workstation", "hosted", "production"],
@@ -155,6 +157,8 @@
         },
         "plugins": { "$ref": "#/$defs/serverPlugins" },
         "github_app": { "$ref": "#/$defs/serverGitHubApp" },
+        "jira": { "$ref": "#/$defs/serverJira" },
+        "scim": { "$ref": "#/$defs/serverSCIM" },
         "oidc_login": { "$ref": "#/$defs/serverOIDCLogin" },
         "oidc": { "$ref": "#/$defs/serverOIDCProvider" },
         "federation": { "$ref": "#/$defs/serverFederation" }
@@ -349,6 +353,13 @@
       "x-scope": "any",
       "x-since": "1"
     },
+    "default_installation_agent_role": {
+      "type": "string",
+      "enum": ["none", "readonly", "baseline", "full"],
+      "description": "Default role assigned to GitHub installation-token trigger agents when agentRole is omitted (defaults to baseline when unset).",
+      "x-scope": "any",
+      "x-since": "1"
+    },
     "default_gcp_identity_mode": {
       "type": "string",
       "enum": ["", "block", "passthrough", "assign"],
@@ -384,6 +395,19 @@
         "user_scope_only": {
           "type": "boolean",
           "description": "When true, agents may only write user (profile) scope secrets. The hub rejects agent writes at project scope, including harness auth capture. User-originated writes are unaffected. Default false."
+        }
+      },
+      "additionalProperties": false
+    },
+    "broker_policy": {
+      "type": "object",
+      "description": "Hub-level policy for Runtime Brokers. Global-only.",
+      "x-scope": "global",
+      "x-since": "1",
+      "properties": {
+        "admin_managed_only": {
+          "type": "boolean",
+          "description": "When true (and experiment hub.admin_managed_brokers is enabled), restricts Runtime Broker registration, attachment, placement, and agent starts to admin-managed brokers. Default false."
         }
       },
       "additionalProperties": false
@@ -512,6 +536,29 @@
       "description": "Inject the host's harness credential files (for example OAuth login files) into agent containers when the broker is co-located with a workstation hub on loopback using dev auth. Defaults to true in workstation mode; ignored in hosted mode. Hub secrets take precedence.",
       "x-scope": "global",
       "x-since": "1"
+    },
+    "agent_policy": {
+      "type": "object",
+      "description": "Operator agent policy, enforced on the final resolved configuration of every agent this host starts, whatever set each value. Read only from the global settings file: a project's settings, the Hub settings overlay and SCION_* environment variables never set it. Absent or empty means no policy.",
+      "x-scope": "global",
+      "x-since": "1",
+      "properties": {
+        "allowed_image_prefixes": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "When non-empty, the agent's image must start with one of these prefixes. References are compared fully qualified (a short name is read as docker.io/library/...). A prefix that does not end in '/' matches only at a reference boundary."
+        },
+        "max_resources": {
+          "type": "object",
+          "description": "Maximum CPU and memory requests and limits. A missing limit is set to the maximum.",
+          "properties": {
+            "cpu": { "type": "string", "description": "Maximum CPU, e.g. \"8\" or \"500m\"." },
+            "memory": { "type": "string", "description": "Maximum memory, e.g. \"8Gi\"." }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
     }
   },
   "additionalProperties": false,
@@ -606,18 +653,18 @@
           "description": "Substrate-specific settings when type is \"substrate\".",
           "properties": {
             "api_endpoint": { "type": "string", "description": "ateapi Control gRPC endpoint, e.g. \"api.ate-system.svc:443\"." },
-            "router_endpoint": { "type": "string", "description": "atenet-router inbound endpoint, e.g. \"http://atenet-router.ate-system.svc:80\"." },
+            "router_endpoint": { "type": "string", "description": "atenet-router HTTPS (mTLS) base URL reaching actor port 80, e.g. \"https://atenet-router.ate-system.svc\"." },
             "token_audience": { "type": "string", "description": "TokenRequest audience for ateapi auth. Defaults to \"api.ate-system.svc\"." },
-            "ca_file": { "type": "string", "description": "Path to a PEM CA bundle verifying the ateapi Control gRPC dial. Used when cluster_trust_bundle is empty." },
-            "cluster_trust_bundle": { "type": "string", "description": "Name of a certificates.k8s.io ClusterTrustBundle verifying the ateapi Control gRPC dial. Takes precedence over ca_file." },
-            "sandbox_class": { "type": "string", "enum": ["gvisor", "microvm"], "default": "gvisor" },
-            "sandbox_config_name": { "type": "string", "description": "Name of the Substrate SandboxConfig CRD instance used by actor templates." },
+            "ca_file": { "type": "string", "description": "Path to a PEM CA bundle verifying ateapi (and atenet-router when router_ca_file is empty), re-read when its content changes. Used when cluster_trust_bundle is empty." },
+            "cluster_trust_bundle": { "type": "string", "description": "Name of a certificates.k8s.io ClusterTrustBundle verifying ateapi (and atenet-router when router_ca_file is empty), refreshed periodically. Takes precedence over ca_file." },
+            "sandbox_class": { "type": "string", "enum": ["gvisor", "microvm"], "description": "Deprecated and rejected: Substrate v1 selects the sandbox class through the WorkerPool's spec.sandboxClasses; pin the pool with worker_selector." },
+            "sandbox_config_name": { "type": "string", "description": "Deprecated and rejected: Substrate v1 takes the SandboxConfig from the WorkerPool's spec.sandboxClasses[].configRef; pin the pool with worker_selector." },
             "worker_selector": {
               "type": "object",
               "additionalProperties": { "type": "string" },
               "description": "matchLabels copied into the ActorTemplate's workerSelector."
             },
-            "snapshot_storage": { "type": "string", "description": "Object-storage base URI for actor snapshots, e.g. \"gs://bucket/prefix/\"." },
+            "snapshot_storage": { "type": "string", "description": "Object-storage base URI for actor snapshots, e.g. \"gs://bucket/prefix/\". Sent as the template's snapshot_config.storage_location, which Substrate v1 accepts only with its PerTemplateSnapshotLocation preview gate; leave empty to use the ate-api server's --snapshot-location." },
             "egress_allow": {
               "type": "array",
               "items": { "type": "string" },
@@ -628,7 +675,12 @@
               "enum": ["", "egress-mitm.ate.dev"],
               "description": "Name of a Substrate trust bundle to project into every actor so it can validate the egress gateway's own TLS certificate. Required iff the cluster runs the sdsmint egress gateway and the actor makes any HTTPS/TLS request; setting it on a plain (non-sdsmint) install breaks every actor. Empty (the default) is off. The only value Substrate currently supports is \"egress-mitm.ate.dev\" (see V1SubstrateConfig.EgressTrustBundle and ValidateEgressTrustBundle)."
             },
-            "template_ready_timeout": { "type": "string", "description": "Go duration string bounding how long Run waits for a new ActorTemplate's golden snapshot. Defaults to 10m." }
+            "template_ready_timeout": { "type": "string", "description": "Go duration string bounding how long Run waits for a new ActorTemplate's golden snapshot. Defaults to 10m." },
+            "router_ca_file": { "type": "string", "description": "PEM CA bundle verifying the atenet-router serving certificate. Defaults to the ateapi trust source." },
+            "router_client_cert_file": { "type": "string", "description": "PEM credential bundle presented to atenet-router for mTLS. Defaults to \"/run/podidentity.podcert.ate.dev/credential-bundle.pem\"." },
+            "router_server_name": { "type": "string", "description": "TLS server name verified on atenet-router. Defaults to router_endpoint's host." },
+            "router_connect_endpoint": { "type": "string", "description": "atenet-router CONNECT-over-TLS host:port for actor ports other than 80. Defaults to router_endpoint's host on port 8444." },
+            "api_client_cert_file": { "type": "string", "description": "Optional PEM credential bundle presented to ateapi for mTLS. TokenRequest RBAC remains required because substrate.Dial attaches per-RPC ServiceAccount bearer credentials alongside mTLS." }
           },
           "additionalProperties": false
         },
@@ -690,13 +742,22 @@
             "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
             "maxLength": 253
           },
-          "description": "Maps a lowercase GCP service account email to the Kubernetes ServiceAccount (KSA) name it is bound to via Workload Identity, for GCP identity mode 'assign' on the Kubernetes runtime. Scion does not create, annotate, or bind the KSA; it must already be pre-provisioned by the operator. Only settings the broker itself resolves (this runtime entry, or a same-keyed entry in a profile defined in the same operator-controlled settings) are consulted; a project's own settings.yaml cannot add or override entries here. A same-keyed entry in the active profile overrides this one."
+          "description": "Maps a lowercase GCP service account email to the Kubernetes ServiceAccount (KSA) name it is bound to via Workload Identity, for GCP identity mode 'assign' on the Kubernetes runtime. Scion does not create, annotate, or bind KSAs listed here; each mapped KSA must already be pre-provisioned by the operator (for opt-in creation of the conventional KSA for Hub-minted GSAs, see create_service_accounts). Only settings the broker itself resolves (this runtime entry, or a same-keyed entry in a profile defined in the same operator-controlled settings) are consulted; a project's own settings.yaml cannot add or override entries here. A same-keyed entry in the active profile overrides this one."
         },
         "kubernetes_block_service_account": {
           "type": "string",
           "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
           "maxLength": 253,
           "description": "Kubernetes only. The Kubernetes ServiceAccount (KSA) a pod runs as when its GCP identity mode resolves to 'block'. It must be a dedicated KSA the operator provisions with no Workload Identity annotation and no IAM grants, so it is zero-privilege; Scion does not create or check it. Empty or unset means a block pod runs as the namespace's default ServiceAccount. Block pods also get automountServiceAccountToken false and a node selector for Workload Identity nodes. A profile value wins over this one. Read only from the broker's own operator-controlled settings."
+        },
+        "workload_identity_pool": {
+          "type": "string",
+          "pattern": "^$|^[a-z][a-z0-9-]{4,28}[a-z0-9]\\.svc\\.id\\.goog$",
+          "description": "Kubernetes only. The GKE Workload Identity pool of this entry's cluster, <cluster-project-id>.svc.id.goog. The broker reports it with the entry's namespace, and when the hub.k8s_workload_identity_setup experiment is on, a GCP service account the Hub mints is bound (roles/iam.workloadIdentityUser) to the Kubernetes ServiceAccount named after its account ID in that namespace. Read only from the broker's own operator-controlled settings, never from a project's settings.yaml."
+        },
+        "create_service_accounts": {
+          "type": "boolean",
+          "description": "Kubernetes only. When true (default false) and the hub.k8s_workload_identity_setup experiment is on, the broker creates the conventional Kubernetes ServiceAccount (<gsa-account-id>) in this entry's namespace on GCP identity mode 'assign' start of a Hub-minted GCP service account when no mapping or discovered annotation matches. Requires get, list, and create on serviceaccounts in the agent namespace. Read only from the broker's own operator-controlled settings, never from a project's settings.yaml."
         }
       },
       "additionalProperties": false
@@ -865,6 +926,38 @@
           "type": "string",
           "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|ms|s|m|h))+$",
           "description": "Go duration deadline from launch for the hook strategy, 10s to 10m. Default 90s. Not allowed with strategy delay."
+        },
+        "pane_pattern": {
+          "type": "string",
+          "maxLength": 512,
+          "description": "Optional Go RE2 regular expression that the tmux pane capture must match before the harness counts as ready (AND-ed with strategy)."
+        },
+        "pane_diagnostics": {
+          "type": "array",
+          "maxItems": 4,
+          "items": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_]{0,47}$",
+                "description": "Machine-stable reason code emitted when pattern matches on a pane_pattern mismatch."
+              },
+              "pattern": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512,
+                "description": "Go RE2 regular expression matched against the tmux pane capture."
+              },
+              "clear": {
+                "type": "boolean",
+                "description": "Whether this diagnostic is eligible for automatic whitespace clearing (requires a (?P<clear>...) named group)."
+              }
+            },
+            "required": ["code", "pattern"],
+            "additionalProperties": false
+          },
+          "description": "Optional harness-declared pane diagnostic patterns evaluated in order when pane_pattern does not match."
         }
       },
       "additionalProperties": false
@@ -894,6 +987,34 @@
           "type": "string",
           "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|ms|s|m|h))+$",
           "description": "Go duration to wait before each extra submit, 0 to 5s. Default 300ms."
+        },
+        "escape_json_slash_commands": {
+          "type": "boolean",
+          "description": "Escape whitespace-preceded slash-plus-letter tokens as \\/ inside JSON message envelopes before pasting into the harness terminal, preventing TUI inline slash-command expansion while keeping JSON valid. Plain (non-envelope) deliveries are left untouched. Default false."
+        },
+        "verify": {
+          "type": "string",
+          "enum": ["none", "hook"],
+          "description": "Post-paste delivery confirmation strategy: 'none' (default, unverified paste) or 'hook' (confirm via /tmp/scion-prompt-events)."
+        },
+        "verify_events": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["prompt-submit", "model-start"]
+          },
+          "description": "Normalised hook events that confirm delivery when verify is 'hook'."
+        },
+        "verify_timeout": {
+          "type": "string",
+          "pattern": "^([0-9]+(\\.[0-9]+)?(ns|us|ms|s|m|h))+$",
+          "description": "Go duration to wait for a confirmation hook event after submit, 1s to 60s. Default 10s."
+        },
+        "retries": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3,
+          "description": "Maximum number of re-paste retries when unconfirmed and the harness stayed idle, 0 to 3. Default 1."
         }
       },
       "additionalProperties": false
@@ -1391,6 +1512,73 @@
         }
       }
     },
+    "serverMCP": {
+      "type": "object",
+      "description": "MCP server listener settings (ptone/scion#8137). Read at startup.",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable the MCP server listener (equivalent to --enable-mcp).",
+          "x-env-var": "SCION_SERVER_MCP_ENABLED",
+          "x-since": "1"
+        },
+        "host": {
+          "type": "string",
+          "description": "Listen address for the MCP server listener (defaults to server.hub.host).",
+          "x-env-var": "SCION_SERVER_MCP_HOST",
+          "x-since": "1"
+        },
+        "port": {
+          "type": "integer",
+          "default": 9820,
+          "description": "Listen port for the MCP server listener.",
+          "x-env-var": "SCION_SERVER_MCP_PORT",
+          "x-since": "1"
+        },
+        "path": {
+          "type": "string",
+          "default": "/mcp",
+          "description": "HTTP path for the MCP streamable HTTP endpoint.",
+          "x-env-var": "SCION_SERVER_MCP_PATH",
+          "x-since": "1"
+        },
+        "public_url": {
+          "type": "string",
+          "description": "Public URL of the MCP server (used in logs; RFC 9728 resource ID in Increment 2).",
+          "x-env-var": "SCION_SERVER_MCP_PUBLICURL",
+          "x-since": "1"
+        },
+        "hub_endpoint": {
+          "type": "string",
+          "description": "Hub API base URL when running MCP in standalone mode without the hub in-process.",
+          "x-env-var": "SCION_SERVER_MCP_HUBENDPOINT",
+          "x-since": "1"
+        },
+        "allowed_origins": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Browser Origin values accepted on MCP requests (requests without an Origin header are allowed).",
+          "x-env-var": "SCION_SERVER_MCP_ALLOWEDORIGINS",
+          "x-since": "1"
+        },
+        "max_streams_per_principal": {
+          "type": "integer",
+          "default": 8,
+          "description": "Maximum concurrent events/stream and wait_for_messages requests per principal per replica.",
+          "x-env-var": "SCION_SERVER_MCP_MAXSTREAMSPERPRINCIPAL",
+          "x-since": "1"
+        },
+        "stream_wait": {
+          "type": "string",
+          "default": "30s",
+          "description": "Hub long-poll wait duration per events/stream iteration (heartbeat cadence).",
+          "x-env-var": "SCION_SERVER_MCP_STREAMWAIT",
+          "x-since": "1"
+        }
+      }
+    },
     "serverHub": {
       "type": "object",
       "description": "Hub API server settings (for running scion-server).",
@@ -1435,6 +1623,33 @@
           "description": "Optional override of public_url used only for the Hub URL injected into agents (SCION_HUB_ENDPOINT). It is injected into agents on every runtime broker attached to this Hub, including remote brokers, so only set it if every broker's agents can reach the address and it is this Hub on each of those networks. Invite links, chat-bridge links, the OIDC issuer default, and the cloudrun_invoker audience default keep using public_url. Must be scheme://host[:port] only: http or https, an IP literal or a hostname of letters, digits, '_', '-', and '.', no path, query, fragment, or credentials (a trailing / is stripped); the Hub fails to start otherwise. When unset, agents receive the Hub's regular endpoint (public_url, or the endpoint the Hub resolves when public_url is unset). In file mode this key can also be set through the admin server-config API (admin only), validated the same way, and takes effect at the next restart. Security: with an http:// value, agent bearer tokens and the secrets and tokens agents fetch from the Hub travel unencrypted between agents and the Hub; use https:// unless that network is trusted and isolated.",
           "x-env-var": "SCION_SERVER_HUB_AGENTENDPOINT",
           "x-since": "1"
+        },
+        "internal_url": {
+          "type": "string",
+          "format": "uri",
+          "description": "Optional Hub URL that hub-managed broker plugins call the Hub API on (the hub_url they receive), for deployments where public_url goes through an auth proxy or reverse proxy the plugins cannot pass (for example http://127.0.0.1:8080). It is not a public endpoint, and no other use reads this key. Plugins also receive public_url, but no plugin reads it yet: Slack, Teams, Telegram and Discord still build registration links from hub_url, so setting this key puts its address into those links (Discord's register_url overrides it; the others have no override yet). When unset, plugins receive public_url as hub_url too. Must be scheme://host[:port] only, by the rules of agent_endpoint; the Hub fails to start otherwise. Read once at startup. Settable only in the settings file or environment: the server-config API refuses this key in every mode. Security: with an http:// value off loopback, plugin API traffic travels unencrypted.",
+          "x-env-var": "SCION_SERVER_HUB_INTERNALURL"
+        },
+        "public_ingress": {
+          "type": "object",
+          "description": "Operator-only configuration for the Hub's public unauthenticated ingress origin on the shared :8080 listener (ptone/scion#11037). Active only when the hub.public_ingress experiment is enabled and url is set. Read once at startup; settable only in the settings file or environment (the server-config API refuses writes in every mode and blanks it on GET).",
+          "additionalProperties": false,
+          "properties": {
+            "url": {
+              "type": "string",
+              "format": "uri",
+              "description": "External origin (https://host[:port], or http for loopback only; no path, query, fragment, or userinfo) confined by the public_ingress role of the host-role guard. Must use a host name distinct from public_url, content_url, and agent_endpoint.",
+              "x-env-var": "SCION_SERVER_HUB_PUBLICINGRESS_URL"
+            },
+            "disabled_categories": {
+              "type": "array",
+              "description": "Optional list of public-ingress route categories to disable (narrowing only; allowed values: health, oidc, webhooks).",
+              "items": {
+                "type": "string",
+                "enum": ["health", "oidc", "webhooks"]
+              }
+            }
+          }
         },
         "class": {
           "type": "string",
@@ -1483,6 +1698,29 @@
           "description": "Email addresses to auto-promote to admin role.",
           "x-env-var": "SCION_SERVER_HUB_ADMINEMAILS"
         },
+        "allowed_import_sources": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Sources, beyond https://github.com URLs, that a hosted Hub may fetch on its own host when it imports or discovers templates and harness-configs (import, discover, harness-config reimport). Each entry is an https:// URL prefix (no username, password, port other than 443, query or fragment) or a Google Cloud Storage prefix, gs://<bucket>/<prefix> or :gcs:<bucket>/<prefix>. Entries match on whole path segments. Plain http, the rclone local backend, other rclone backends and rclone connection strings with inline options can never be allowed. HTTP downloads reach public addresses only; redirects are blocked on allowlisted non-GitHub https:// sources. Unset, a hosted Hub fetches only https://github.com URLs. Workstation hubs are exempt. The Hub fails to start with an invalid entry. Read once at startup. Settable only in the settings file (no environment variable): the server-config API refuses this key in every mode."
+        },
+        "import_fetch_max_concurrent": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 64,
+          "description": "Maximum concurrent remote import fetches running hub-wide at once (default 4; 0 means the default; maximum 64, higher values are clamped). Requests beyond the limit receive 429 import_fetch_busy with Retry-After. Read at startup; restart required to change.",
+          "x-env-var": "SCION_SERVER_HUB_IMPORTFETCHMAXCONCURRENT",
+          "x-since": "1"
+        },
+        "experiments": {
+          "type": "object",
+          "description": "Initial hub-wide experiment overrides seeded into the Hub database at startup (keyed by experiment name, e.g. 'hub.artifacts': true). Applied only when no admin-managed overrides exist in the database; persisted admin overrides always win. Can also be seeded via SCION_SEED_SERVER_HUB_EXPERIMENTS (comma-separated name=bool pairs, which take precedence over this map).",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$": {
+              "type": "boolean"
+            }
+          }
+        },
         "soft_delete_retention": {
           "type": "string",
           "description": "How long soft-deleted agents are retained before permanent cleanup (e.g., '72h').",
@@ -1524,6 +1762,66 @@
           },
           "x-since": "1"
         },
+        "uploads": {
+          "type": "object",
+          "description": "Web upload limits, in bytes; 0 or unset means the default. Layer-1 operational setting (section: uploads), applied live across replicas without a restart.",
+          "additionalProperties": false,
+          "properties": {
+            "max_attachment_size": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 104857600,
+              "description": "Per-file limit of a chat attachment stored by the hub's attachment store (default 10485760, 10 MiB; max 104857600, 100 MiB). Attachments stored in the artifact service keep that service's file size limit.",
+              "x-env-var": "SCION_SERVER_HUB_UPLOADS_MAXATTACHMENTSIZE",
+              "x-since": "1"
+            },
+            "max_workspace_file_size": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1073741824,
+              "description": "Per-file limit of an upload to a project workspace or shared directory (default 52428800, 50 MiB; max 1073741824, 1 GiB). Legacy single-request multipart uploads remain clamped to 100 MiB; larger files use resumable chunked uploads.",
+              "x-env-var": "SCION_SERVER_HUB_UPLOADS_MAXWORKSPACEFILESIZE",
+              "x-since": "1"
+            },
+            "chunk_bytes": {
+              "type": "integer",
+              "minimum": 1048576,
+              "maximum": 16777216,
+              "description": "Maximum size in bytes of a single resumable upload chunk (1 MiB to 16 MiB, default 8 MiB).",
+              "x-since": "1"
+            },
+            "session_idle_ttl": {
+              "type": "string",
+              "description": "Idle expiration duration for resumable upload sessions (5m to 24h, default 1h).",
+              "x-since": "1"
+            },
+            "session_max_lifetime": {
+              "type": "string",
+              "description": "Hard lifetime cap for resumable upload sessions (>= session_idle_ttl, <= 7d, default 24h).",
+              "x-since": "1"
+            },
+            "max_sessions_per_user": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 64,
+              "description": "Maximum concurrent active resumable upload sessions per user (1 to 64, default 4).",
+              "x-since": "1"
+            },
+            "max_pending_bytes_per_user": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Maximum total declared bytes across a user's active resumable upload sessions (default 2 GiB).",
+              "x-since": "1"
+            },
+            "max_pending_bytes_hub": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Maximum total declared bytes across all resumable upload sessions holding staging on the hub (>= max_pending_bytes_per_user, default 16 GiB).",
+              "x-since": "1"
+            }
+          },
+          "x-since": "1"
+        },
         "gcp_iam_check_mode": {
           "type": "string",
           "description": "Whether the IAM actAs permission is checked when a GCP service account is bound to an agent: 'off' (default) or 'enforce'. Any other non-empty value is treated as 'enforce', with a warning."
@@ -1546,6 +1844,30 @@
           "type": "string",
           "description": "Duration before marking agents as stalled (e.g. '5m', '10m', '30m').",
           "x-env-var": "SCION_SERVER_HUB_STALLEDTHRESHOLD",
+          "x-since": "1"
+        },
+        "auto_suspend_idle": {
+          "type": "boolean",
+          "description": "Automatically suspend idle, completed, and harness-error agents after idle_suspend_after.",
+          "x-env-var": "SCION_SERVER_HUB_AUTOSUSPENDIDLE",
+          "x-since": "1"
+        },
+        "idle_suspend_after": {
+          "type": "string",
+          "description": "Duration an agent must remain in a suspend-eligible activity before idle auto-suspend applies (default '15m', minimum '5m').",
+          "x-env-var": "SCION_SERVER_HUB_IDLESUSPENDAFTER",
+          "x-since": "1"
+        },
+        "background_liveness_cap_local": {
+          "type": "string",
+          "description": "Maximum duration a low-CPU post-startup background process keeps a local-runtime agent (docker, podman, container) from auto-suspending after its last activity or CPU work (default '2h', '0s' disables).",
+          "x-env-var": "SCION_SERVER_HUB_BACKGROUNDLIVENESSCAPLOCAL",
+          "x-since": "1"
+        },
+        "background_liveness_cap_reserved": {
+          "type": "string",
+          "description": "Maximum duration a low-CPU post-startup background process keeps a reserving-runtime agent (kubernetes/k8s, remote, cloudrun, cloudrun-sandbox, substrate, or any unknown/empty runtime) from auto-suspending after its last activity or CPU work (default '30m', '0s' disables).",
+          "x-env-var": "SCION_SERVER_HUB_BACKGROUNDLIVENESSCAPRESERVED",
           "x-since": "1"
         },
         "start_claim_lease_ttl": {
@@ -1605,10 +1927,24 @@
           "x-env-var": "SCION_SERVER_HUB_LAUNCHKEEPALIVESECONDS",
           "x-since": "1"
         },
+        "audit_retention_days": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 90,
+          "description": "Number of days to retain mutation audit records in the Hub database (default 90). Set to 0 to disable automatic cleanup and retain records indefinitely. Negative values are rejected at startup. A periodic hourly maintenance job deletes records older than this window. Restart required to change.",
+          "x-env-var": "SCION_SERVER_HUB_AUDITRETENTIONDAYS",
+          "x-since": "1"
+        },
         "missing_agent_grace": {
           "type": "string",
           "description": "How long a running agent must be absent from its runtime broker's complete heartbeat inventory before the Hub marks it phase 'error' with exit reason 'container_missing' (an existing preempted or evicted exit reason is kept) (e.g. '3m'; default '3m', minimum '1m').",
           "x-env-var": "SCION_SERVER_HUB_MISSINGAGENTGRACE",
+          "x-since": "1"
+        },
+        "message_ready_hold": {
+          "type": "string",
+          "description": "How long a message held awaiting agent harness readiness (hold_kind=ready) waits before expiring to failed (e.g. '5m'; default '5m').",
+          "x-env-var": "SCION_SERVER_HUB_MESSAGEREADYHOLD",
           "x-since": "1"
         },
         "conduit": {
@@ -1625,7 +1961,7 @@
             "tcp_allowed_ports": {
               "type": "array",
               "items": { "type": "integer", "minimum": 1, "maximum": 65535 },
-              "description": "Additional agent-local ports a TCP stream grant may target besides the agent's exposed ports. The reserved ports (9810, 18380) are always refused. Empty (the default) means exposed ports only; this setting never narrows access to exposed ports. The env var takes a comma-separated list.",
+              "description": "Additional agent-local ports a TCP stream grant may target besides the agent's exposed ports. The reserved ports (9810, 18380, 18381) are always refused. Empty (the default) means exposed ports only; this setting never narrows access to exposed ports. The env var takes a comma-separated list.",
               "x-env-var": "SCION_SERVER_HUB_CONDUIT_TCPALLOWEDPORTS",
               "x-since": "1"
             },
@@ -1733,6 +2069,12 @@
               "type": "string",
               "description": "Time the platform allows between SIGTERM and killing the hub process (Cloud Run: 10s). On SIGTERM the conduit relay sends GoAway to every session before the listeners close; when this key is set, the drain deadline is at most shutdown_grace minus 2s (1ms at or below 2s), and unset it stays 30s. Read at startup (e.g. '10s'; no default, greater than 0 when set).",
               "x-env-var": "SCION_SERVER_HUB_CONDUIT_SHUTDOWNGRACE",
+              "x-since": "1"
+            },
+            "shutdown_lame_duck": {
+              "type": "string",
+              "description": "How long the hub keeps its HTTP listeners open after marking itself shutting down (/healthz and /readyz return 503; new non-broker requests get retryable 503 + Retry-After) before closing listeners for HTTP drain, so load balancers observe the unhealthy state before connections break. Unset defaults to 0s when shutdown_grace is unset, or min(6s, clamp) when shutdown_grace is set; '0s' disables it. When shutdown_grace is set, the effective window is clamped to at most (httpDrainEnd - T0) - 1s so HTTP drain, 4503 flush, and the watchdog remain within shutdown_grace. Read at startup (e.g. '8s'; >= 0 when set).",
+              "x-env-var": "SCION_SERVER_HUB_CONDUIT_SHUTDOWNLAMEDUCK",
               "x-since": "1"
             },
             "relay_mode": {
@@ -1844,6 +2186,14 @@
               "description": "Interval between events stream heartbeats. The web client treats a stream that has been silent for 75s as dead (e.g. '30s'; default '30s', between '5s' and '1m').",
               "x-env-var": "SCION_SERVER_HUB_SSE_HEARTBEATINTERVAL",
               "x-since": "1"
+            },
+            "max_streams_per_user": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000,
+              "description": "Maximum concurrent events streams one user may hold on a single hub instance. When exceeded, the hub closes the user's oldest stream with event: superseded (reason cap), logs a warning, and increments scion.hub.sse.cap_reached (default 8, between 1 and 1000).",
+              "x-env-var": "SCION_SERVER_HUB_SSE_MAXSTREAMSPERUSER",
+              "x-since": "1"
             }
           }
         },
@@ -1871,7 +2221,102 @@
               "x-since": "1"
             }
           }
-        }
+        },
+        "system_one": {
+          "type": "object",
+          "description": "System One message rule evaluation settings (hub.system_one experiment).",
+          "additionalProperties": false,
+          "properties": {
+            "max_eval_time": {
+              "type": "string",
+              "description": "Wall-clock budget for evaluating System One rules on a single message (e.g. '3s'; default '3s', must be > 0 and <= '30s').",
+              "x-env-var": "SCION_SERVER_HUB_SYSTEMONE_MAXEVALTIME",
+              "x-since": "1"
+            },
+            "max_in_flight_per_project": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Per-replica concurrency limit per project for System One evaluations (default 4; 0 = unlimited). Limits apply per Hub replica.",
+              "x-env-var": "SCION_SERVER_HUB_SYSTEMONE_MAXINFLIGHTPERPROJECT",
+              "x-since": "1"
+            },
+            "admission_wait": {
+              "type": "string",
+              "description": "Maximum duration an evaluation waits for per-project and per-instance admission permits before failing fast with capacity (e.g. '100ms'; default '100ms', must be > 0 and <= '30s'). Limits apply per Hub replica.",
+              "x-env-var": "SCION_SERVER_HUB_SYSTEMONE_ADMISSIONWAIT",
+              "x-since": "1"
+            },
+            "secret_names": {
+              "type": "object",
+              "description": "Startup-only operator map of System One adapter ID to extra permitted named-secret keys (e.g. {\"gemini_decisions\": [\"MY_GEMINI_KEY\"]}). Layer-0; refused by the server-config API in every mode; changes require a Hub restart.",
+              "additionalProperties": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "x-since": "1"
+            }
+          }
+        },
+        "branding": {
+          "$ref": "#/$defs/serverHubBranding",
+          "description": "Hub-wide UI branding settings (product name, logos, icons, accent color, and WCAG AA validated light/dark color palettes).",
+          "x-since": "1"
+        },
+        "schedules": {
+          "type": "object",
+          "description": "Limits on recurring schedules, for every kind and author. Read at startup.",
+          "additionalProperties": false,
+          "properties": {
+            "min_interval": {
+              "type": "string",
+              "description": "Shortest interval a recurring schedule's cron expression may fire at, as a Go duration (default '5m'; '0s' turns the check off; at most '24h'). Checked on create, cron change, enable and resume.",
+              "x-env-var": "SCION_SERVER_HUB_SCHEDULES_MININTERVAL",
+              "x-since": "1"
+            },
+            "max_active_per_project": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 10000,
+              "description": "Most active recurring schedules one project may hold, of every kind (default 100; 0 = no cap). Checked on create, enable and resume.",
+              "x-env-var": "SCION_SERVER_HUB_SCHEDULES_MAXACTIVEPERPROJECT",
+              "x-since": "1"
+            }
+          }
+        },
+        "project_bundles": {
+          "type": "object",
+          "description": "Hub-configurable size, count, and timeout limits for project template bundle export and import. Zero or unset values use the mode defaults. Read at startup.",
+          "additionalProperties": false,
+          "properties": {
+            "max_compressed_bytes": { "type": "integer", "minimum": 0, "x-env-var": "SCION_SERVER_HUB_PROJECTBUNDLES_MAXCOMPRESSEDBYTES", "x-since": "1" },
+            "max_unpacked_bytes": { "type": "integer", "minimum": 0, "x-env-var": "SCION_SERVER_HUB_PROJECTBUNDLES_MAXUNPACKEDBYTES", "x-since": "1" },
+            "max_files": { "type": "integer", "minimum": 0, "x-env-var": "SCION_SERVER_HUB_PROJECTBUNDLES_MAXFILES", "x-since": "1" },
+            "max_path_bytes": { "type": "integer", "minimum": 0, "x-env-var": "SCION_SERVER_HUB_PROJECTBUNDLES_MAXPATHBYTES", "x-since": "1" },
+            "max_manifest_bytes": { "type": "integer", "minimum": 0, "x-env-var": "SCION_SERVER_HUB_PROJECTBUNDLES_MAXMANIFESTBYTES", "x-since": "1" },
+            "max_yaml_nodes": { "type": "integer", "minimum": 0, "x-env-var": "SCION_SERVER_HUB_PROJECTBUNDLES_MAXYAMLNODES", "x-since": "1" },
+            "max_yaml_depth": { "type": "integer", "minimum": 0, "x-env-var": "SCION_SERVER_HUB_PROJECTBUNDLES_MAXYAMLDEPTH", "x-since": "1" },
+            "max_template_file_bytes": { "type": "integer", "minimum": 0, "x-env-var": "SCION_SERVER_HUB_PROJECTBUNDLES_MAXTEMPLATEFILEBYTES", "x-since": "1" },
+            "max_harness_config_file_bytes": { "type": "integer", "minimum": 0, "x-env-var": "SCION_SERVER_HUB_PROJECTBUNDLES_MAXHARNESSCONFIGFILEBYTES", "x-since": "1" },
+            "max_skill_file_bytes": { "type": "integer", "minimum": 0, "x-env-var": "SCION_SERVER_HUB_PROJECTBUNDLES_MAXSKILLFILEBYTES", "x-since": "1" },
+            "max_hook_file_bytes": { "type": "integer", "minimum": 0, "x-env-var": "SCION_SERVER_HUB_PROJECTBUNDLES_MAXHOOKFILEBYTES", "x-since": "1" },
+            "max_readme_bytes": { "type": "integer", "minimum": 0, "x-env-var": "SCION_SERVER_HUB_PROJECTBUNDLES_MAXREADMEBYTES", "x-since": "1" },
+            "max_templates": { "type": "integer", "minimum": 0, "x-env-var": "SCION_SERVER_HUB_PROJECTBUNDLES_MAXTEMPLATES", "x-since": "1" },
+            "max_harness_configs": { "type": "integer", "minimum": 0, "x-env-var": "SCION_SERVER_HUB_PROJECTBUNDLES_MAXHARNESSCONFIGS", "x-since": "1" },
+            "max_skills": { "type": "integer", "minimum": 0, "x-env-var": "SCION_SERVER_HUB_PROJECTBUNDLES_MAXSKILLS", "x-since": "1" },
+            "max_env_vars": { "type": "integer", "minimum": 0, "x-env-var": "SCION_SERVER_HUB_PROJECTBUNDLES_MAXENVVARS", "x-since": "1" },
+            "import_timeout": { "type": "string", "description": "Wall-clock timeout for project bundle import as a Go duration (default '2m' hosted, '5m' workstation; max '30m').", "x-env-var": "SCION_SERVER_HUB_PROJECTBUNDLES_IMPORTTIMEOUT", "x-since": "1" }
+          }
+        },
+        "default_message_mode": {
+          "type": "string",
+          "enum": ["none", "owner", "direct", "tree", "project"],
+          "description": "Message mode of a new agent when neither the create request, its template nor its parent agent sets one. Unset means 'project'. 'hub' is not accepted. Read at startup.",
+          "x-env-var": "SCION_SERVER_HUB_DEFAULTMESSAGEMODE",
+          "x-since": "1"
+        },
+        "init_firewall": { "$ref": "#/$defs/initFirewallConfig" }
       }
     },
     "serverBroker": {
@@ -1933,10 +2378,37 @@
           "x-env-var": "SCION_SERVER_RUNTIMEBROKER_ALLOWCONTAINERSCRIPTHARNESSES"
         },
         "cors": { "$ref": "#/$defs/corsConfig" },
+        "init_firewall": { "$ref": "#/$defs/initFirewallConfig" },
+        "conduit_deliver_runtimes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["cloudrun", "kubernetes", "docker", "podman", "container", "substrate", "cloudrun-sandbox"]
+          },
+          "description": "Runtime names whose agents may deliver messages over Conduit when the hub enables hub.conduit_deliver. When unset, defaults to [\"cloudrun\", \"kubernetes\", \"docker\"]; an explicit empty list in settings.yaml disables Conduit delivery on all runtimes (an empty environment variable is treated as unset). Unknown runtime names fail server startup. Brokers connected to several hubs always use exec regardless of this setting.",
+          "x-env-var": "SCION_SERVER_RUNTIMEBROKER_CONDUITDELIVERRUNTIMES"
+        },
         "instances": {
           "type": ["array", "null"],
           "items": { "$ref": "#/$defs/runtimeBrokerInstance" },
           "description": "Flat (single-target) Runtime Broker instances hosted by this process, each with a unique key. Empty or absent means legacy hosting. This release accepts docker entries. Read from the global settings file only."
+        }
+      }
+    },
+    "initFirewallConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Operator-authoritative egress firewall policy applied when an agent opts into SCION_INIT_FIREWALL.",
+      "properties": {
+        "allow_domains": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Additional DNS hostnames allowed through the opt-in egress firewall (merged with the built-in list; max 64 unique entries)."
+        },
+        "allow_ssh": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow outbound SSH (tcp/22) to any IPv4 host when the opt-in egress firewall is active."
         }
       }
     },
@@ -1979,6 +2451,15 @@
               "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$",
               "maxLength": 253,
               "description": "Kubernetes only. The Kubernetes ServiceAccount this instance's pods run as when their GCP identity mode resolves to 'block'; a dedicated zero-privilege KSA the operator provisions. Empty or unset means the namespace's default ServiceAccount. Block pods also get automountServiceAccountToken false and a node selector for Workload Identity nodes. Local operator policy: not part of the runtime target identity and never sent to the Hub."
+            },
+            "workload_identity_pool": {
+              "type": "string",
+              "pattern": "^$|^[a-z][a-z0-9-]{4,28}[a-z0-9]\\.svc\\.id\\.goog$",
+              "description": "Kubernetes only. The GKE Workload Identity pool of this instance's cluster, <cluster-project-id>.svc.id.goog. Local operator policy: not part of the runtime target identity or the presentation."
+            },
+            "create_service_accounts": {
+              "type": "boolean",
+              "description": "Kubernetes only. Default: false. When true and the Hub's hub.k8s_workload_identity_setup experiment is enabled, an unmapped Hub-minted GCP service account looks up the conventional Kubernetes ServiceAccount (<gsa-account-id>) by name in this instance's namespace (never listing serviceaccounts), creates it if missing, reuses it only if labeled app.kubernetes.io/managed-by=scion and annotated for the GSA, and otherwise fails with identity_ksa_conflict. Local operator policy: not part of the runtime target identity or the presentation."
             },
             "kubernetes_service_account_mappings": {
               "type": "object",
@@ -2072,7 +2553,24 @@
               "type": "string",
               "pattern": "^(|[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\\.iam\\.gserviceaccount\\.com)$",
               "not": { "pattern": "^[0-9]+-compute@developer\\.gserviceaccount\\.com$|@appspot\\.gserviceaccount\\.com$|^service-[0-9]+@|@gcp-sa-" },
-              "description": "Cloud Run only, required. The user-managed service account (<name>@<project_id>.iam.gserviceaccount.com) agent instances run as. The project default service accounts (compute and App Engine) and Google-managed service agents are not allowed, and it must differ from the instance's credential principal. Agents can obtain its token, so it should hold no permissions in the project. Local operator policy: never sent to the Hub."
+              "description": "Cloud Run only, required. The user-managed service account (<name>@<project_id>.iam.gserviceaccount.com) agent instances run as when GCP identity mode is passthrough. The project default service accounts (compute and App Engine) and Google-managed service agents are not allowed, and it must differ from block_service_account and the instance's credential principal. Local operator policy: never sent to the Hub."
+            },
+            "block_service_account": {
+              "type": "string",
+              "pattern": "^(|[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\\.iam\\.gserviceaccount\\.com)$",
+              "not": { "pattern": "^[0-9]+-compute@developer\\.gserviceaccount\\.com$|@appspot\\.gserviceaccount\\.com$|^service-[0-9]+@|@gcp-sa-" },
+              "description": "Cloud Run only, required. The no-role user-managed service account (<name>@<project_id>.iam.gserviceaccount.com) agents with no GCP identity (unset or block) run as. Must differ from service_account, must not appear in assignable_service_accounts, and must differ from the instance's credential principal. Local operator policy: never sent to the Hub."
+            },
+            "assignable_service_accounts": {
+              "type": "array",
+              "maxItems": 64,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\\.iam\\.gserviceaccount\\.com$",
+                "not": { "pattern": "^[0-9]+-compute@developer\\.gserviceaccount\\.com$|@appspot\\.gserviceaccount\\.com$|^service-[0-9]+@|@gcp-sa-" }
+              },
+              "description": "Cloud Run only. Optional allow-list of user-managed service accounts (<name>@<project_id>.iam.gserviceaccount.com) agents may be assigned on this instance (at most 64 unique lower-case entries, excluding block_service_account and the instance's credential principal). Local operator policy: never sent to the Hub."
             },
             "network": {
               "type": "string",
@@ -2112,11 +2610,12 @@
             {
               "if": { "properties": { "type": { "const": "cloudrun" } } },
               "then": {
-                "required": ["project_id", "region", "service_account", "credentials_file"],
+                "required": ["project_id", "region", "service_account", "block_service_account", "credentials_file"],
                 "properties": {
                   "project_id": { "minLength": 1 },
                   "region": { "minLength": 1 },
                   "service_account": { "minLength": 1 },
+                  "block_service_account": { "minLength": 1 },
                   "credentials_file": { "minLength": 1 }
                 },
                 "anyOf": [
@@ -2137,6 +2636,8 @@
         { "required": ["namespace"], "properties": { "namespace": { "minLength": 1 } } },
         { "required": ["kubeconfig"], "properties": { "kubeconfig": { "minLength": 1 } } },
         { "required": ["kubernetes_block_service_account"], "properties": { "kubernetes_block_service_account": { "minLength": 1 } } },
+        { "required": ["workload_identity_pool"], "properties": { "workload_identity_pool": { "minLength": 1 } } },
+        { "required": ["create_service_accounts"], "properties": { "create_service_accounts": { "const": true } } },
         { "required": ["kubernetes_service_account_mappings"], "properties": { "kubernetes_service_account_mappings": { "minProperties": 1 } } },
         { "required": ["shared_dir_storage_class"], "properties": { "shared_dir_storage_class": { "minLength": 1 } } },
         { "required": ["shared_dir_size"], "properties": { "shared_dir_size": { "minLength": 1 } } },
@@ -2149,11 +2650,13 @@
       ]
     },
     "runtimeTargetCloudRunFieldsSet": {
-      "description": "Matches a runtime_target that sets any Cloud-Run-only field to a non-empty string.",
+      "description": "Matches a runtime_target that sets any Cloud-Run-only field to a non-empty string or list.",
       "anyOf": [
         { "required": ["project_id"], "properties": { "project_id": { "minLength": 1 } } },
         { "required": ["region"], "properties": { "region": { "minLength": 1 } } },
         { "required": ["service_account"], "properties": { "service_account": { "minLength": 1 } } },
+        { "required": ["block_service_account"], "properties": { "block_service_account": { "minLength": 1 } } },
+        { "required": ["assignable_service_accounts"], "properties": { "assignable_service_accounts": { "minItems": 1 } } },
         { "required": ["network"], "properties": { "network": { "minLength": 1 } } },
         { "required": ["subnetwork"], "properties": { "subnetwork": { "minLength": 1 } } },
         { "required": ["credentials_file"], "properties": { "credentials_file": { "minLength": 1 } } }
@@ -2224,7 +2727,7 @@
       "type": "object",
       "properties": {
         "driver": { "type": "string", "enum": ["sqlite", "postgres"], "default": "sqlite", "x-env-var": "SCION_SERVER_DATABASE_DRIVER" },
-        "url": { "type": "string", "x-env-var": "SCION_SERVER_DATABASE_URL" },
+        "url": { "type": "string", "x-sensitive": true, "x-env-var": "SCION_SERVER_DATABASE_URL" },
         "max_open_conns": {
           "type": "integer",
           "description": "Maximum number of open connections to the database. For sqlite this is forced to 1 whatever is configured, to serialize writes. For postgres a value of 1 or less takes the default (5)."
@@ -2232,6 +2735,18 @@
         "max_idle_conns": {
           "type": "integer",
           "description": "Maximum number of idle connections in the pool. For postgres a value of 1 or less takes the default (2). For sqlite a value of 0 or less takes the default (1)."
+        },
+        "event_pool_max_conns": {
+          "type": "integer",
+          "description": "PostgreSQL only. Maximum connections in the event publisher pgxpool (default 4; 0 or less takes the default). The dedicated LISTEN connection is outside this pool. Ignored on SQLite."
+        },
+        "command_bus_max_conns": {
+          "type": "integer",
+          "description": "PostgreSQL only. Maximum connections in the command bus pgxpool (default 2; 0 or less takes the default). The dedicated LISTEN connection is outside this pool. Ignored on SQLite."
+        },
+        "plugin_max_open_conns": {
+          "type": "integer",
+          "description": "PostgreSQL only. Maximum open connections injected into hub-managed broker plugins as database_max_open_conns (default 5; 1 or less takes the default because HA plugins pin one connection for an advisory lock). Ignored on SQLite."
         },
         "conn_max_lifetime": {
           "type": "string",
@@ -2246,6 +2761,11 @@
           "default": false,
           "description": "PostgreSQL only. By default the hub refuses to start, and the maintenance commands that migrate the hub database refuse to run, when current_schema() has no hub tables but a later schema on the connection's search_path does, because the migration would create a new, empty table set that hides the existing data. Set true to log a warning and continue anyway, creating the new table set in the current schema.",
           "x-env-var": "SCION_SERVER_DATABASE_ALLOWSHADOWEDSCHEMA"
+        },
+        "relay_role": {
+          "type": "string",
+          "description": "PostgreSQL only. Optional role name (for example '<hub>-relay') to which hub schema migration grants the minimum privileges required by separate conduit relays (scion server --role relay): CONNECT on the current database and USAGE on the current schema when missing, SELECT/INSERT/UPDATE/DELETE on relay_instances and conduit_sessions, SELECT/INSERT/UPDATE on conduit_principal_epochs, and SELECT on hub_settings. Ignored on SQLite and on --role relay. Startup fails if the named role does not exist.",
+          "x-env-var": "SCION_SERVER_DATABASE_RELAYROLE"
         },
         "tx_diagnostics": {
           "type": "object",
@@ -2305,8 +2825,7 @@
         },
         "default_user_role": {
           "type": "string",
-          "description": "Role assigned to new users not in admin_emails. Values: 'member' (default), 'viewer'. 'admin' is blocked.",
-          "enum": ["member", "viewer"],
+          "description": "Role assigned to new users not in admin_emails. Values: 'member' (default), 'viewer', or an eligible custom system-scope role name when hub.custom_default_user_role is enabled. 'admin' is blocked.",
           "default": "member",
           "x-env-var": "SCION_SERVER_AUTH_DEFAULTUSERROLE",
           "x-since": "1"
@@ -2330,7 +2849,7 @@
           "type": "object",
           "description": "Proxy auth settings, consulted when mode is 'proxy'.",
           "properties": {
-            "provider": { "type": "string", "description": "Proxy auth provider: 'iap', 'jwt' or 'header'. Any other value is a startup error when mode is 'proxy'." },
+            "provider": { "type": "string", "description": "Proxy auth provider: 'iap' or 'jwt'. Any other value is a startup error when mode is 'proxy'." },
             "iap": {
               "type": "object",
               "description": "Google IAP settings.",
@@ -2345,6 +2864,11 @@
               "description": "Settings for the generic JWT proxy auth provider.",
               "properties": {
                 "header": { "type": "string", "description": "Request header that carries the JWT." },
+                "identity_headers": {
+                  "type": "array",
+                  "items": { "type": "string" },
+                  "description": "Additional user identity headers set by the front proxy (for example email or ID headers) to strip before forwarding requests to an agent's exposed port."
+                },
                 "algorithm": { "type": "string", "description": "Expected JWT signing algorithm." },
                 "issuer": { "type": "string", "description": "Expected JWT issuer." },
                 "audience": { "type": "string", "description": "If set, validated against the JWT 'aud' claim." },
@@ -2449,7 +2973,7 @@
             "stop_grace_seconds": { "type": "integer", "minimum": 0, "default": 30, "description": "Termination grace period of pods with an NFS home." },
             "termination_wait_seconds": { "type": "integer", "minimum": 0, "default": 15, "description": "Extra time, beyond the grace period, a start waits for the agent's previous pod to stop." },
             "skeleton_max_bytes": { "type": "integer", "minimum": 0, "default": 268435456, "description": "Largest image home skeleton copied into a new home." },
-            "allow_incomplete_phases": { "type": "boolean", "default": false, "description": "Development only. Allows nfs homes before the feature is complete." }
+            "allow_incomplete_phases": { "type": "boolean", "default": false, "description": "Deprecated no-op retained for compatibility with existing settings files." }
           },
           "additionalProperties": false
         }
@@ -2526,7 +3050,7 @@
       "properties": {
         "backend": { "type": "string", "enum": ["local", "gcpsm"], "default": "local", "x-env-var": "SCION_SERVER_SECRETS_BACKEND" },
         "gcp_project_id": { "type": "string", "x-env-var": "SCION_SERVER_SECRETS_GCPPROJECTID" },
-        "gcp_credentials": { "type": "string", "x-env-var": "SCION_SERVER_SECRETS_GCPCREDENTIALS" },
+        "gcp_credentials": { "type": "string", "x-sensitive": true, "x-env-var": "SCION_SERVER_SECRETS_GCPCREDENTIALS" },
         "gcp_replication_locations": {
           "type": "array",
           "items": { "type": "string" },
@@ -2579,7 +3103,7 @@
         "stop_grace_seconds": { "type": "integer", "minimum": 0, "default": 30, "description": "Termination grace period of pods with an NFS home." },
         "termination_wait_seconds": { "type": "integer", "minimum": 0, "default": 15, "description": "Extra time, beyond the grace period, a start waits for the agent's previous pod to stop." },
         "skeleton_max_bytes": { "type": "integer", "minimum": 0, "default": 268435456, "description": "Largest image home skeleton copied into a new home." },
-        "allow_incomplete_phases": { "type": "boolean", "default": false, "description": "Development only. Allows the nfs backend before the feature is complete." }
+        "allow_incomplete_phases": { "type": "boolean", "default": false, "description": "Deprecated no-op retained for compatibility with existing settings files." }
       },
       "additionalProperties": false
     },
@@ -2607,6 +3131,90 @@
       },
       "additionalProperties": false
     },
+    "serverReincarnate": {
+      "type": "object",
+      "description": "Hub-side reincarnation settings.",
+      "x-since": "1",
+      "properties": {
+        "move_bundle": { "$ref": "#/$defs/serverReincarnateMoveBundle" }
+      },
+      "additionalProperties": false
+    },
+    "serverReincarnateMoveBundle": {
+      "type": "object",
+      "description": "Hub-configured bounds and timeouts for cross-broker bundle moves (sent to Runtime Brokers on precheck, export, and import).",
+      "x-since": "1",
+      "properties": {
+        "workspace_max_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 4294967296,
+          "description": "Maximum uncompressed regular-file bytes allowed in a bundled workspace (default 4 GiB).",
+          "x-since": "1"
+        },
+        "workspace_max_entries": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 250000,
+          "description": "Maximum entries (files, directories, symlinks) allowed in a bundled workspace (default 250000).",
+          "x-since": "1"
+        },
+        "home_max_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 1073741824,
+          "description": "Maximum uncompressed regular-file bytes allowed in a bundled $HOME after exclusions (default 1 GiB).",
+          "x-since": "1"
+        },
+        "home_max_entries": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 100000,
+          "description": "Maximum entries allowed in a bundled $HOME after exclusions (default 100000).",
+          "x-since": "1"
+        },
+        "max_depth": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 64,
+          "description": "Maximum directory depth allowed in a bundled root (default 64).",
+          "x-since": "1"
+        },
+        "max_path_len": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 4096,
+          "description": "Maximum relative path length allowed in a bundled root (default 4096).",
+          "x-since": "1"
+        },
+        "part_size": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 67108864,
+          "description": "Target compressed part size in bytes (default 64 MiB).",
+          "x-since": "1"
+        },
+        "export_timeout": {
+          "type": "string",
+          "default": "20m",
+          "description": "Go duration bounding the whole bundle export job on the source Runtime Broker (default 20m).",
+          "x-since": "1"
+        },
+        "import_timeout": {
+          "type": "string",
+          "default": "20m",
+          "description": "Go duration bounding the whole bundle import job on the target Runtime Broker (default 20m).",
+          "x-since": "1"
+        },
+        "part_stall_timeout": {
+          "type": "string",
+          "default": "2m",
+          "description": "Go duration bounding per-part transfer inactivity before aborting a part upload or download (default 2m).",
+          "x-since": "1"
+        }
+      },
+      "additionalProperties": false
+    },
     "telemetryConfig": {
       "type": "object",
       "description": "Telemetry and observability configuration.",
@@ -2622,6 +3230,7 @@
         "hub": { "$ref": "#/$defs/telemetryHub" },
         "local": { "$ref": "#/$defs/telemetryLocal" },
         "filter": { "$ref": "#/$defs/telemetryFilter" },
+        "retention": { "$ref": "#/$defs/telemetryRetention" },
         "resource": {
           "type": "object",
           "description": "Resource attributes added to all telemetry events (e.g., service.name).",
@@ -2762,6 +3371,76 @@
       },
       "additionalProperties": false
     },
+    "telemetryRetention": {
+      "type": "object",
+      "description": "Hub DB usage-ledger retention settings. Explicit 0 on *_days fields opts into unlimited retention.",
+      "properties": {
+        "usage_events_days": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 45,
+          "description": "Retention window in days for usage_events (min 35, or 0 for unlimited).",
+          "x-since": "1"
+        },
+        "hourly_rollups_days": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 14,
+          "description": "Retention window in days for usage_rollups_hourly (min 1, or 0 for unlimited).",
+          "x-since": "1"
+        },
+        "daily_rollups_days": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 365,
+          "description": "Retention window in days for usage_rollups_daily (min 90, or 0 for unlimited).",
+          "x-since": "1"
+        },
+        "scope_counters_days": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 90,
+          "description": "Retention window in days for usage_scope_counters_daily (min 65, or 0 for unlimited; always preserves current and previous calendar months).",
+          "x-since": "1"
+        },
+        "group_rollups_days": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 365,
+          "description": "Retention window in days for usage_group_rollups_daily (min 90, or 0 for unlimited; always preserves active windows).",
+          "x-since": "1"
+        },
+        "budget_state_days": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 90,
+          "description": "Retention window in days past window_end_utc for closed usage_budget_state rows (min 1, or 0 for unlimited; active windows are never deleted).",
+          "x-since": "1"
+        },
+        "meter_health_days": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 30,
+          "description": "Retention window in days for closed/abandoned meter_health rows (min 1, or 0 for unlimited).",
+          "x-since": "1"
+        },
+        "sweep_interval": {
+          "type": "string",
+          "default": "24h",
+          "description": "Cadence between Hub DB usage retention sweeps (Go duration, min '1m').",
+          "x-since": "1"
+        },
+        "batch_size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50000,
+          "default": 5000,
+          "description": "Maximum rows deleted per transaction batch during retention sweeps.",
+          "x-since": "1"
+        }
+      },
+      "additionalProperties": false
+    },
     "telemetryLocal": {
       "type": "object",
       "description": "Local debug telemetry output settings. Accepted but ignored: no component reads these keys today.",
@@ -2877,7 +3556,7 @@
       "properties": {
         "key": { "type": "string", "description": "Secret key name." },
         "description": { "type": "string", "description": "Human-readable description." },
-        "type": { "type": "string", "enum": ["environment", "variable", "file"], "default": "environment" },
+        "type": { "type": "string", "enum": ["environment", "file"], "default": "environment" },
         "target": { "type": "string", "description": "Projection target (defaults to key for env type)." },
         "alternative_env_keys": {
           "type": "array",
@@ -2985,7 +3664,12 @@
         "tls_ca_file": { "type": "string" },
         "tls_skip_verify": { "type": "boolean" },
         "auth_type": { "type": "string", "description": "Per-RPC auth for gRPC: \"\" or \"none\", or \"google_id_token\"." },
-        "auth_audience": { "type": "string", "description": "ID token audience when auth_type is \"google_id_token\"." }
+        "auth_audience": { "type": "string", "description": "ID token audience when auth_type is \"google_id_token\"." },
+        "surface": {
+          "type": "string",
+          "enum": ["native", "discord", "slack", "telegram", "gchat", "teams"],
+          "description": "Optional conversation surface this broker plugin binds to (overrides name-based mapping for custom-named instances such as slack-eu)."
+        }
       },
       "additionalProperties": false
     },
@@ -3000,7 +3684,39 @@
         "webhook_secret": { "type": "string", "x-sensitive": true },
         "api_base_url": { "type": "string" },
         "webhooks_enabled": { "type": "boolean" },
-        "installation_url": { "type": "string" }
+        "installation_url": { "type": "string" },
+        "app_slug": { "type": "string", "description": "Optional override for the GitHub App slug used in @mention command detection when GET /app is unavailable." },
+        "command_mention_aliases": { "type": "array", "items": { "type": "string" }, "description": "Additional @mention handles (without leading @) accepted alongside the GitHub App slug for slash-command detection." },
+        "extra_repos_policy": { "type": "string", "enum": ["project_admin", "hub_admin", "off"], "description": "Who may configure extra read-only repositories on projects: project_admin (default), hub_admin, or off (disables writes and extra-read minting)." }
+      },
+      "additionalProperties": false
+    },
+    "serverJira": {
+      "type": "object",
+      "description": "Jira Cloud integration site configuration. Secret material stays in the secret backend.",
+      "x-since": "1",
+      "properties": {
+        "site_url": { "type": "string", "description": "Normalized HTTPS Jira Cloud site URL (e.g. https://acme.atlassian.net)." },
+        "cloud_id": { "type": "string", "description": "Atlassian Cloud tenant UUID, auto-resolved from {site_url}/_edge/tenant_info or overridden by an admin." },
+        "webhooks_enabled": { "type": "boolean", "description": "Master switch for Jira webhook content handling." },
+        "mcp_enabled": { "type": "boolean", "description": "Hub-wide switch for scion-jira Rovo MCP server injection." },
+        "mcp_url": { "type": "string", "description": "HTTPS URL of the Atlassian Rovo MCP server (default https://mcp.atlassian.com/v2/mcp)." },
+        "api_base_url": { "type": "string", "description": "Base URL for Atlassian Jira REST API calls (default https://api.atlassian.com)." },
+        "auth_url": { "type": "string", "description": "Base URL for Atlassian OAuth token minting (default https://auth.atlassian.com)." },
+        "allow_non_atlassian_endpoints": { "type": "boolean", "description": "Operator-only override allowing auth_url, api_base_url, and mcp_url to target non-Atlassian hosts (for staging/testing; never writable via HTTP API or DB opsettings)." }
+      },
+      "additionalProperties": false
+    },
+    "serverSCIM": {
+      "type": "object",
+      "description": "SCIM 2.0 provisioning configuration. Bearer tokens are stored separately as SHA-256 hashes in the scim_tokens table.",
+      "x-since": "1",
+      "properties": {
+        "enabled": { "type": "boolean", "description": "Enable SCIM 2.0 provisioning endpoints (default false)." },
+        "max_tokens": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum number of active SCIM bearer tokens (1-50, default 10)." },
+        "token_max_expiry_days": { "type": "integer", "minimum": 1, "maximum": 365, "description": "Maximum lifetime in days for newly issued SCIM bearer tokens (1-365, default 365)." },
+        "rate_limit_per_minute": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "Maximum SCIM requests per minute per hub (1-10000, default 120)." },
+        "delete_mode": { "type": "string", "enum": ["safe_delete", "deactivate"], "description": "Behavior when an IdP deletes a SCIM user: deactivate (default) or safe_delete." }
       },
       "additionalProperties": false
     },
@@ -3029,6 +3745,11 @@
           "type": ["string", "integer"],
           "pattern": "^([-+]?0|[-+]?(([0-9]+(\\.[0-9]*)?|\\.[0-9]+)(ns|us|\u00b5s|\u03bcs|ms|s|m|h))+)$",
           "description": "Validity of issued identity tokens as a Go duration (e.g. \"15m\", the default) or integer nanoseconds."
+        },
+        "agent_identity_tokens": {
+          "type": "boolean",
+          "default": false,
+          "description": "Issue the agent:identity:token scope to agents so they can call POST /api/v1/agent/identity-token. The agent's chain ceiling still decides per agent (recorded provenance that allows agent.identity_token). No effect unless enabled is true. Read at startup; a change needs a restart."
         },
         "user_token_audiences": {
           "type": "array",
@@ -3112,6 +3833,161 @@
         "allow_visitor_grants": {
           "type": "boolean",
           "description": "Let project owners grant visitor access to users of this issuer (issuer_type user or hub). Default false."
+        }
+      },
+      "additionalProperties": false
+    },
+    "hexColor": {
+      "type": "string",
+      "pattern": "^#[0-9a-fA-F]{6}$",
+      "description": "6-digit #RRGGBB hex color."
+    },
+    "brandAssetURI": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 180000,
+      "description": "Brand image URI: an https:// URL (<= 2048 chars), a same-origin /path (<= 512 chars), or a base64 data:image/{svg+xml,png,webp,x-icon};base64,... URI (<= 128 KiB decoded)."
+    },
+    "brandScale": {
+      "type": "object",
+      "description": "Optional 50..950 shade step hex overrides.",
+      "patternProperties": {
+        "^(50|100|200|300|400|500|600|700|800|900|950)$": {
+          "$ref": "#/$defs/hexColor"
+        }
+      },
+      "additionalProperties": false
+    },
+    "brandSemanticMode": {
+      "type": "object",
+      "description": "Semantic color token overrides (#RRGGBB) for one theme mode.",
+      "properties": {
+        "bg": { "$ref": "#/$defs/hexColor" },
+        "bg_subtle": { "$ref": "#/$defs/hexColor" },
+        "surface": { "$ref": "#/$defs/hexColor" },
+        "surface_raised": { "$ref": "#/$defs/hexColor" },
+        "text": { "$ref": "#/$defs/hexColor" },
+        "text_secondary": { "$ref": "#/$defs/hexColor" },
+        "text_muted": { "$ref": "#/$defs/hexColor" },
+        "border": { "$ref": "#/$defs/hexColor" },
+        "primary": { "$ref": "#/$defs/hexColor" },
+        "primary_hover": { "$ref": "#/$defs/hexColor" },
+        "primary_active": { "$ref": "#/$defs/hexColor" },
+        "primary_text": { "$ref": "#/$defs/hexColor" }
+      },
+      "additionalProperties": false
+    },
+    "serverHubBranding": {
+      "type": "object",
+      "description": "Hub-wide UI branding configuration. Reloads live without restart.",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Product display name (1..64 characters, no control characters; default 'Scion').",
+          "x-env-var": "SCION_SERVER_HUB_BRANDING_NAME"
+        },
+        "short_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24,
+          "description": "Optional compact product name for PWA manifests (1..24 characters; defaults to name truncated to 24 characters).",
+          "x-env-var": "SCION_SERVER_HUB_BRANDING_SHORTNAME"
+        },
+        "subtitle": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Optional tagline shown beneath the brand mark on login surfaces (0..80 characters).",
+          "x-env-var": "SCION_SERVER_HUB_BRANDING_SUBTITLE"
+        },
+        "attribution": {
+          "type": "string",
+          "enum": ["shown", "hidden"],
+          "description": "Whether 'Powered by Scion' attribution is shown ('shown', default) or hidden ('hidden') when custom branding is active.",
+          "x-env-var": "SCION_SERVER_HUB_BRANDING_ATTRIBUTION"
+        },
+        "corners": {
+          "type": "string",
+          "enum": ["default", "square", "rounded"],
+          "description": "Corner radius preset for UI controls and containers ('default', 'square', or 'rounded').",
+          "x-env-var": "SCION_SERVER_HUB_BRANDING_CORNERS"
+        },
+        "font_sans": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9]([A-Za-z0-9 -]{0,62}[A-Za-z0-9-])?$",
+          "description": "UI sans-serif typeface preset ('default', 'system', 'ibm-plex-sans', 'plus-jakarta-sans', 'dm-sans', 'source-sans-3') or any Google Fonts family name. Monospace (code and terminal) remains JetBrains Mono.",
+          "x-env-var": "SCION_SERVER_HUB_BRANDING_FONTSANS"
+        },
+        "logo": {
+          "type": "object",
+          "description": "Light and dark theme brand logo URIs.",
+          "properties": {
+            "light": {
+              "$ref": "#/$defs/brandAssetURI",
+              "description": "Logo URI for light theme (also used in dark theme when logo.dark is unset).",
+              "x-env-var": "SCION_SERVER_HUB_BRANDING_LOGO_LIGHT"
+            },
+            "dark": {
+              "$ref": "#/$defs/brandAssetURI",
+              "description": "Optional logo URI for dark theme (falls back to logo.light).",
+              "x-env-var": "SCION_SERVER_HUB_BRANDING_LOGO_DARK"
+            }
+          },
+          "additionalProperties": false
+        },
+        "icons": {
+          "type": "object",
+          "description": "Favicon and PWA icon URIs.",
+          "properties": {
+            "favicon": {
+              "$ref": "#/$defs/brandAssetURI",
+              "description": "Browser favicon URI (.svg, .png, or .ico).",
+              "x-env-var": "SCION_SERVER_HUB_BRANDING_ICONS_FAVICON"
+            },
+            "apple_touch_icon": {
+              "$ref": "#/$defs/brandAssetURI",
+              "description": "180x180 PNG Apple touch icon URI.",
+              "x-env-var": "SCION_SERVER_HUB_BRANDING_ICONS_APPLETOUCHICON"
+            },
+            "icon_192": {
+              "$ref": "#/$defs/brandAssetURI",
+              "description": "192x192 PNG web app manifest icon URI.",
+              "x-env-var": "SCION_SERVER_HUB_BRANDING_ICONS_ICON192"
+            },
+            "icon_512": {
+              "$ref": "#/$defs/brandAssetURI",
+              "description": "512x512 PNG web app manifest icon URI.",
+              "x-env-var": "SCION_SERVER_HUB_BRANDING_ICONS_ICON512"
+            },
+            "icon_maskable_512": {
+              "$ref": "#/$defs/brandAssetURI",
+              "description": "512x512 maskable PNG web app manifest icon URI.",
+              "x-env-var": "SCION_SERVER_HUB_BRANDING_ICONS_ICONMASKABLE512"
+            }
+          },
+          "additionalProperties": false
+        },
+        "accent_color": {
+          "$ref": "#/$defs/hexColor",
+          "description": "Optional #RRGGBB accent shorthand that generates a luminance-calibrated OKLCH primary 50..950 ramp.",
+          "x-env-var": "SCION_SERVER_HUB_BRANDING_ACCENTCOLOR"
+        },
+        "palette": {
+          "type": "object",
+          "description": "Optional 50..950 shade scale overrides and light/dark semantic token overrides.",
+          "properties": {
+            "primary": { "$ref": "#/$defs/brandScale" },
+            "neutral": { "$ref": "#/$defs/brandScale" },
+            "success": { "$ref": "#/$defs/brandScale" },
+            "warning": { "$ref": "#/$defs/brandScale" },
+            "danger": { "$ref": "#/$defs/brandScale" },
+            "light": { "$ref": "#/$defs/brandSemanticMode" },
+            "dark": { "$ref": "#/$defs/brandSemanticMode" }
+          },
+          "additionalProperties": false
         }
       },
       "additionalProperties": false

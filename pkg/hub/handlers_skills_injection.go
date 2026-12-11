@@ -24,8 +24,15 @@ import (
 	"strings"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
+
+// normalizeSkillURI normalizes a skill URI with multi-provider SCM schemes
+// gated on the Hub's scm.multi_provider experiment.
+func (s *Server) normalizeSkillURI(input string) (string, error) {
+	return api.NormalizeSkillURIWithMultiProvider(input, s.experimentEnabled(experiments.SCMMultiProvider))
+}
 
 // =============================================================================
 // Project-scope injected skills
@@ -143,7 +150,7 @@ func (s *Server) addProjectInjectedSkill(w http.ResponseWriter, r *http.Request,
 		ValidationError(w, "skillUri is required", nil)
 		return
 	}
-	normalizedURI, err := api.NormalizeSkillURI(entry.SkillURI)
+	normalizedURI, err := s.normalizeSkillURI(entry.SkillURI)
 	if err != nil {
 		ValidationError(w, err.Error(), nil)
 		return
@@ -155,15 +162,21 @@ func (s *Server) addProjectInjectedSkill(w http.ResponseWriter, r *http.Request,
 		createdBy = userIdent.ID()
 	}
 
+	existing, err := s.store.ListSkillInjections(ctx, store.SkillInjectionScopeProject, projectID)
+	if err != nil {
+		writeErrorFromErr(w, err, "")
+		return
+	}
+	for _, e := range existing {
+		if e.SkillURI == entry.SkillURI && refuseAppManaged(w, e.ManagedBy) {
+			return
+		}
+	}
+
 	// Determine sort order: use the client-supplied value if non-zero, otherwise
 	// append at the end (max existing sortOrder + 1).
 	sortOrder := entry.SortOrder
 	if sortOrder == 0 {
-		existing, err := s.store.ListSkillInjections(ctx, store.SkillInjectionScopeProject, projectID)
-		if err != nil {
-			writeErrorFromErr(w, err, "")
-			return
-		}
 		// Note: sort_order assignment is best-effort; concurrent POSTs may produce
 		// duplicate sort_order values. Full ordering is maintained by the client via
 		// the bulk PUT endpoint. See issue #548 for tracking.
@@ -260,7 +273,7 @@ func (s *Server) setProjectInjectedSkills(w http.ResponseWriter, r *http.Request
 			BadRequest(w, fmt.Sprintf("entry %d: skillUri is required", i))
 			return
 		}
-		normalized, normErr := api.NormalizeSkillURI(uri)
+		normalized, normErr := s.normalizeSkillURI(uri)
 		if normErr != nil {
 			ValidationError(w, fmt.Sprintf("entry %d: %s", i, normErr.Error()), nil)
 			return
@@ -284,15 +297,44 @@ func (s *Server) setProjectInjectedSkills(w http.ResponseWriter, r *http.Request
 		}
 	}
 
+	// Preserve app-managed skill injections; user PUT replaces only user rows
+	// and refuses attempts to overwrite an app-managed URI (design-app.md §4.7).
+	existingAll, err := s.store.ListSkillInjections(ctx, store.SkillInjectionScopeProject, projectID)
+	if err != nil {
+		writeErrorFromErr(w, err, "")
+		return
+	}
+	appByURI := make(map[string]store.SkillInjection)
+	appInjections := make([]store.SkillInjection, 0)
+	for _, e := range existingAll {
+		if e.ManagedBy == store.ManagedByApp {
+			appByURI[e.SkillURI] = e
+			appInjections = append(appInjections, e)
+		}
+	}
+	for _, e := range req.Entries {
+		if appEntry, collides := appByURI[e.SkillURI]; collides {
+			if refuseAppManaged(w, appEntry.ManagedBy) {
+				return
+			}
+		}
+	}
+
 	// Build set of explicitly-assigned sort orders (C4: collision-free defaults).
 	explicit := make(map[int]bool)
+	for _, e := range appInjections {
+		if e.SortOrder != 0 {
+			explicit[e.SortOrder] = true
+		}
+	}
 	for _, e := range req.Entries {
 		if e.SortOrder != 0 {
 			explicit[e.SortOrder] = true
 		}
 	}
 	nextDefault := 1
-	injections := make([]store.SkillInjection, 0, len(req.Entries))
+	injections := make([]store.SkillInjection, 0, len(appInjections)+len(req.Entries))
+	injections = append(injections, appInjections...)
 	for _, e := range req.Entries {
 		so := e.SortOrder
 		if so == 0 {
@@ -372,6 +414,9 @@ func (s *Server) removeProjectInjectedSkill(w http.ResponseWriter, r *http.Reque
 	owned := false
 	for _, e := range projectEntries {
 		if e.ID == entryID {
+			if refuseAppManaged(w, e.ManagedBy) {
+				return
+			}
 			owned = true
 			break
 		}
@@ -490,7 +535,7 @@ func (s *Server) addUserInjectedSkill(w http.ResponseWriter, r *http.Request) {
 		ValidationError(w, "skillUri is required", nil)
 		return
 	}
-	normalizedURI, err := api.NormalizeSkillURI(entry.SkillURI)
+	normalizedURI, err := s.normalizeSkillURI(entry.SkillURI)
 	if err != nil {
 		ValidationError(w, err.Error(), nil)
 		return
@@ -569,7 +614,7 @@ func (s *Server) setUserInjectedSkills(w http.ResponseWriter, r *http.Request) {
 			BadRequest(w, fmt.Sprintf("entry %d: skillUri is required", i))
 			return
 		}
-		normalized, normErr := api.NormalizeSkillURI(uri)
+		normalized, normErr := s.normalizeSkillURI(uri)
 		if normErr != nil {
 			ValidationError(w, fmt.Sprintf("entry %d: %s", i, normErr.Error()), nil)
 			return
@@ -839,26 +884,19 @@ func skillInjectionToEntry(si store.SkillInjection) api.SkillInjectionEntry {
 // records and enriches them with skill bank metadata where available.
 // Enrichment is best-effort: any lookup error leaves SkillName/SkillSlug empty.
 //
-// To avoid N+1 queries, we batch-load all core and global skills in two list
-// calls and build an in-memory slug→skill map before iterating the entries.
-// Global entries take precedence over core entries when slugs collide.
+// To avoid N+1 queries, we batch-load all global skills in a single list call
+// and build an in-memory slug→skill map before iterating the entries.
 func (s *Server) enrichSkillInjections(ctx context.Context, sis []store.SkillInjection) []api.SkillInjectionEntry {
 	if len(sis) == 0 {
 		return []api.SkillInjectionEntry{}
 	}
 
-	// Build slug→skill map via two batch queries (core first, then global so
-	// that global entries win on slug collision — matching the previous per-entry
-	// lookup priority).
 	skillBySlug := make(map[string]*store.Skill)
-	for _, scope := range []string{store.SkillScopeCore, store.SkillScopeGlobal} {
-		result, err := s.store.ListSkills(ctx, store.SkillFilter{Scope: scope}, store.ListOptions{Limit: 1000})
-		if err != nil || result == nil {
-			continue
-		}
+	result, err := s.store.ListSkills(ctx, store.SkillFilter{Scope: store.SkillScopeGlobal}, store.ListOptions{Limit: 1000})
+	if err == nil && result != nil {
 		if result.TotalCount > len(result.Items) {
 			slog.Warn("skill enrichment truncated: more skills exist than fetched",
-				"scope", scope,
+				"scope", store.SkillScopeGlobal,
 				"fetched", len(result.Items),
 				"total", result.TotalCount)
 		}

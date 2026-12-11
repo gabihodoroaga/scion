@@ -7,6 +7,32 @@ Scion reads configuration from a lot of places: templates, `settings.yaml` files
 and in your project, hub database scopes, project annotations, the agent-create request, and the
 process environment. This page is the authoritative statement of which one wins.
 
+## Hub server settings: strict two-layer model
+
+Every Hub server setting belongs to one of two layers with no exceptions:
+
+| Layer | Keys | Precedence | Storage / editing |
+| --- | --- | --- | --- |
+| **0 — Process / infrastructure** | Listeners, database DSN, auth mode, OAuth, storage, Runtime Broker, logging, proxies, and other bootstrap keys (`opsettings.ClassifyKeys` → `layer0`) | `SCION_SERVER_*` / CLI flags > `settings.yaml` > defaults | Node-local. Never stored in the database. Editable through the Admin API only on workstation hubs (which write `settings.yaml`). |
+| **1 — Hub operational** | Every section owned by the `opsettings.Registry` (`access`, `lifecycle`, `telemetry`, `endpoints`, `branding`, `agent_defaults`, `github_app`, `jira`, `scim`, `federation`, `maintenance`, `experiments`, and other cluster-wide settings) | DB `managed` > DB `seeded` (`settings.yaml` > `SCION_SEED_*` > defaults, re-synced on each boot while still `seeded`) > defaults | Database-authoritative (`hub_settings`). Managed via the Web UI (**Admin → Server Config** / **Operations Settings**) or Admin API. Setting a Layer-1 key with `SCION_SERVER_*` is rejected at Hub startup. |
+
+### Fail-fast startup enforcement on Hub processes
+
+- **Hub-enabled processes** (hosted Hub, combo server, and workstation Hub) refuse to start before opening the database if any Layer-1 `SCION_SERVER_*` environment variable is set (including canonical names, legacy aliases, map-section variables such as `SCION_SERVER_PROFILES_<name>_*`, and retired direct variables `SCION_SERVER_ADMIN_MODE` / `SCION_SERVER_MAINTENANCE_MESSAGE`). The error lists every offending variable together with its exact `SCION_SEED_*` replacement (or indicates **Web UI / Admin API only** when no seed equivalent exists, such as `maintenance` or seed-excluded telemetry keys like `SCION_SERVER_TELEMETRY_ENFORCED`).
+- **Preflight:** `scion server preflight` runs the `settings.layer1_server_env` check with the same role scoping so operators catch invalid variables before restarting.
+- **Non-Hub roles (broker-only and `--role relay`):** Startup does not fail because these processes do not read `hub_settings`. Instead, they log one `WARN` naming any ignored Layer-1 `SCION_SERVER_*` variables. On **broker-only** processes, `SCION_SERVER_HUB_ENDPOINT` remains accepted as the Hub URL to connect to (while on Hub-enabled processes it is rejected in favor of `SCION_SEED_SERVER_HUB_ENDPOINT` or the Web UI).
+- **Seed inputs and CLI flags:** `SCION_SEED_*` variables and `settings.yaml` populate absent or `seeded` rows on boot; once an admin saves a section through the Web UI or Admin API, its origin becomes `managed` and startup seeding leaves it untouched. The `--admin-emails` CLI flag is a seed input (ordered directly above `SCION_SEED_SERVER_HUB_ADMINEMAILS`, below `settings.yaml`, and never overriding a `managed` `access` row).
+- **No Layer-1 environment pins:** `server.hub.public_url`, `server.auth.authorized_domains`, and maintenance mode are no longer pinned by environment variables. `SCION_SERVER_BASE_URL` / `--base-url` remains a Layer-0 process setting (OAuth redirect base and cookie `Secure` flag) and acts only as the fallback public URL when the database has no `endpoints.public_url` value. Maintenance mode is managed solely in **Admin → Maintenance** (or the Admin API).
+
+### Break-glass admin recovery
+
+Because Layer-1 access settings are database-authoritative and cannot be overridden via `SCION_SERVER_*`, use the direct-database break-glass CLI commands when an operator is locked out of admin access or sign-in (see [Admin Settings — Break-glass admin recovery](/scion/reference/admin-settings/#break-glass-admin-recovery)):
+
+- **`scion admin promote --email <you> [--db <url>] [--config <path>]`** — promotes an existing signed-in user to admin with a protected `admin-api` binding that survives restarts even when `admin_emails` does not list them (and converts an existing config-only `system-reconcile` admin to a protected binding).
+- **`scion admin settings reset --section access [--db <url>] [--config <path>]`** — deletes the `managed` `access` row from `hub_settings` so seed values (`SCION_SEED_*` / `settings.yaml`) apply on the next Hub restart (used when `authorized_domains` or `user_access_mode` blocks sign-in).
+
+---
+
 ## The model: a template describes the job, settings describe the environment
 
 **`Changed in this release`** ([release notes](/scion/release-notes/#templates-describe-the-job-not-the-environment)).
@@ -250,7 +276,7 @@ existing value.
 | `SCION_WORKSPACE_GIT` | `"true"` when the workspace is a git repository, absent otherwise | **Unconditional** — overwrites |
 | `SCION_TEMPLATE` | full template reference, for debugging | Set only when a template reference exists |
 | `SCION_BROKER_NAME` | broker name, defaults to `local` | **Guarded** — defers to an existing value |
-| `SCION_HARNESS` | the launched harness's name: the resolved harness-config's `harness:` name (for example `gemini-cli`) when the config has declarative metadata or a container script; with no harness-config, the stored harness name when a built-in harness has that name; otherwise `generic` (a harness-config with neither declarative metadata nor a container script, or no harness-config and no matching built-in harness). Not the harness name stored at provisioning when a harness-config resolves, which a harness-config switch leaves stale | **Guarded** — defers to an existing value: an explicit `SCION_HARNESS` from the request env or the settings `harness_configs.<name>.env` wins, and a warning naming both harnesses is logged when it differs from the launched one. An `env:` in the harness-config directory's `config.yaml` does not override it |
+| `SCION_HARNESS` | the launched harness's name: the resolved harness-config's `harness:` name (for example `gemini-cli`) when the config has declarative metadata or a container script; with no harness-config, the stored harness name when a built-in harness has that name; otherwise `generic` (a harness-config with neither declarative metadata nor a container script, or no harness-config and no matching built-in harness). Not the harness name stored at provisioning when a harness-config resolves, which a harness-config switch leaves stale | **Guarded** — defers to an existing value: an explicit `SCION_HARNESS` from the request env wins, and a warning naming both harnesses is logged when it differs from the launched one. Harness-config layers (both the bundle's `config.yaml` and settings `harness_configs.<name>.env`) cannot set `SCION_*` keys |
 | `SCION_MODEL` | resolved model; also the harness's `--model` argument | **Guarded** — defers to an existing value (the hub-resolved model, or an explicit `--env`); a size alias in it is resolved with the resolved harness-config's `model_aliases`, else the built-in aliases of the harness that config declares (or of the stored harness, when no harness-config resolves); an alias neither table resolves (for example, for a declared harness with no built-in alias table and no `model_aliases` of its own) is passed on in its normalized form, such as `large` |
 | `SCION_THINKING_LEVEL` | resolved thinking level | **Guarded** — defers to an existing value |
 | `SCION_CREATOR` | OS user who created the agent | **Guarded** — defers to an existing value |
@@ -343,6 +369,8 @@ derives its order from it: the resolver (`resolveEnvFromStorage`), the storage s
 `TZ` chain (`resolveStorageTZ`), the startup shadow warning (`WarnOutrankedBrokerEnvKeys`), and the
 env-gather provenance reporter (`Server.buildEnvGatherResponse`). Changing the list is the only edit
 needed to change the **resolution** order and the provenance label.
+
+*(Plain environment variables and `envScopePrecedence` stay four-scope. Secrets add a fifth, highest scope — `agent` — above `user` in `scopePrecedence` (`pkg/secret/secret.go`) when the `hub.agent_secrets` [experiment](/scion/reference/experiments/) is enabled: `runtime_broker < hub < project < user < agent`; see [Agent-Scoped Secrets](/scion/hosted/user/secrets/#agent-scoped-secrets).)*
 
 The env-gather reporter labels each key the Hub supplied with the source whose value won the
 dispatch merge:
@@ -553,15 +581,6 @@ unchanged.
 A template cannot set `SCION_AUTO_EXPOSE_PORTS`: it is a `SCION_*` key, which template env
 ignores (`Changed in this release`: template env used to be a tier of this order).
 
-Agents created by an older hub may still carry a project or hub value stamped into their inline
-config, where it looks explicit. The rerunnable maintenance migration `auto-expose-env-normalize` (run it
-from the hub admin maintenance page, or with
-`POST /api/v1/admin/maintenance/migrations/auto-expose-env-normalize/run`) removes such a stamp and re-derives the value from the project
-exactly as reincarnate would. A running agent keeps the old value in its container until
-it is next provisioned or reincarnated. A run that had to skip agents (its log reports
-`skipped N agent(s)`) still shows as completed, and the maintenance page does not offer completed
-migrations again, so re-run it with the `POST` call above.
-
 The other auto-expose variables (`SCION_AUTO_EXPOSE_MODE`, `SCION_AUTO_EXPOSE_PORTS_LIST`,
 `SCION_AUTO_EXPOSE_INTERVAL`, `SCION_AUTO_EXPOSE_MIN_PORT`) have no project or hub tier and follow
 the ordinary env rules on this page.
@@ -596,7 +615,7 @@ The runtimes differ in their own keys and in when they apply resolved-auth env:
 - Docker, Podman and Apple containers set `SCION_HOST_UID`, `SCION_HOST_GID`, `SCION_PROJECT`,
   `SCION_PROJECT_ID` and `SCION_WORKSPACE_BACKEND` before the merged environment, so a
   merged-environment value for one of those names is used. Only the runtime sets
-  `SCION_METADATA_INTERCEPTION` and `SCION_SUPPLEMENTAL_GIDS`; a merged-environment or secret value
+  `SCION_METADATA_INTERCEPTION`, `SCION_METADATA_INTERCEPTION_SOURCE` and `SCION_SUPPLEMENTAL_GIDS`; a merged-environment or secret value
   for them is dropped. These runtimes apply resolved-auth env only when the agent has a harness.
 - Kubernetes sets `SCION_HOST_UID`, `SCION_HOST_GID`, `HOME`, `USER`, `LOGNAME`,
   `SCION_OTEL_GCP_CREDENTIALS` (when a telemetry credential is configured), the NFS-home directory
@@ -823,11 +842,24 @@ over every lower tier, and no default fills it.
 | --- | --- |
 | Highest | the requester's explicit CLI flags (`--model`, `--harness-config`, ...) |
 | | the agent-create request / inline config |
+| | **(`thinking_level` only)** the resolved model size alias's declared level (`model-alias-thinking-levels.yaml`), including the harness-config default `model:` alias when no rung sets a model |
 | | the project's `scion.io/default-*` annotation (e.g., `scion.io/default-harness-config`, `scion.io/default-model`, `scion.io/default-thinking-level`) |
 | | the template's `scion-agent.yaml` (for `harness_config`: only a declared `harness_config` / `default_harness_config`, never the template's `harness` type) |
 | | hub `agent_defaults` (`default_harness_config`, `default_model`, `default_thinking_level`, resolved by the hub at create; `default_max_turns`, `default_max_model_calls`, `default_max_duration`, applied by the broker on every start in a database-backed hub; in file mode the hub sends nothing and the broker's `settings.yaml` defaults apply alone) |
 | | the broker's own `settings.yaml` defaults (e.g., `default_max_turns` / `default_max_model_calls` / `default_max_duration`) |
 | Lowest | the harness-config's own `config.yaml` (for `model`; see below) |
+
+For `thinking_level`, when a harness-config bundle ships a `model-alias-thinking-levels.yaml`
+sidecar (such as Antigravity), the resolved size alias's thinking level sits between an explicit
+request `--thinking-level` and all default rungs (project, template, and Hub defaults). Concrete
+model IDs and harnesses without that sidecar skip this rung. An explicit `PATCH` to a concrete
+model clears the alias level, and `PATCH` with `thinking_level: null` returns to the alias level.
+When no Hub rung sets a model, the Hub still sends the harness-config default `model:` alias's
+thinking level (`SCION_THINKING_LEVEL`), so a model selected only on the broker side (such as a
+broker settings-profile model) inherits that Hub-sent level rather than its own alias level unless
+an explicit `--thinking-level` is supplied. Until the web UI displays the effective thinking level
+directly, the agent view continues to show the default-ladder value even when an alias level
+overrides it at dispatch.
 
 When a template declares both `harness_config` and `default_harness_config`,
 `default_harness_config` wins, on the hub and on the broker (`config.ResolveHarnessConfigName`).
@@ -1188,7 +1220,7 @@ harness-config or in settings.)
 **Behaviour change to watch for:** a profile that sets `harness_overrides.<name>.image` now
 overrides the image of every template that uses that harness config under that profile. Remove
 the override, or pass `--image`, if a template's own image must win. Conversely, a create-time
-`--image` (or `--config` image) now persists across plain restarts. A later `scion start --image`
+`--image` (or `--config` image) now persists across plain restarts. A later `scion resume --image`
 is not applied to an existing agent; the CLI warns that the flag is ignored. Re-create the agent to
 change or drop a create-time image.
 
@@ -1218,7 +1250,7 @@ settings, then the file default. This was an accepted, narrow trade-off: the cod
 pre-upgrade agent with no recorded inline value" apart from "an agent that never had an inline
 override" from the file alone. A restart through the Hub is unaffected: the Hub resends the
 agent's recorded explicit image and inline config on every dispatch, so the value is re-applied.
-A later `scion start --image` is not applied to an existing agent (the CLI warns that the flag is
+A later `scion resume --image` is not applied to an existing agent (the CLI warns that the flag is
 ignored), so re-create the agent to change a create-time image.
 
 Separately: if an agent's **template** can no longer be resolved at all on a restart
@@ -1256,8 +1288,8 @@ What this means in practice:
 - Only values an admin saved count as Hub values. The values the Hub seeds from its settings file
   at startup are file values.
 - On the Hub, the file tier is the Hub's startup merge: coded defaults, then
-  `SCION_SEED_IMAGEREGISTRY`, then `settings.yaml`, then `SCION_SERVER_IMAGEREGISTRY` (each later
-  one wins). A saved Hub value beats all of them.
+  `SCION_SEED_IMAGEREGISTRY`, then `settings.yaml` (each later one wins). A saved Hub value beats
+  all of them.
 - Hub-wide reads (setup status, image pull, harness image status, maintenance builds) use the Hub
   process's own `SCION_IMAGE_REGISTRY` as the node env and do not use profile values. Under HA,
   each replica uses its own environment for these reads.
@@ -1279,15 +1311,15 @@ typing any value into it saves that value.
 ### Image tag (experimental)
 
 A set `image_tag` is behind the `hub.image_tag_setting` [experiment](/scion/reference/experiments/)
-(off by default). The bundled agent images are tagged `latest`. When `image_tag` is unset, a
-release build of the Hub (`vX.Y.Z`, `vX.Y.Z-preview.N` or `vX.Y.Z-rc.N`) uses its own version as
+(on by default). The bundled agent images are tagged `latest`. When `image_tag` is unset, a
+release build of the Hub (`vX.Y.Z`, `vX.Y.Z-preview.N`, `vX.Y.Z-rc.N` or `nightly-YYYYMMDD`) uses its own version as
 the tag instead (the `hub.image_tag_version_default` experiment, on by default), so a Homebrew or
 release install runs the images published for its release. `image_tag` selects another tag (see
 "Build images for a release" in `image-build/README.md`):
 
 | Value | Effect |
 | :--- | :--- |
-| unset or `""` | The version default: a release build of the Hub uses its own version (for example `v0.3.0-preview.5`); any other build (development, nightly, or a build without a release version) makes no change. Off while `hub.image_tag_version_default` is off. |
+| unset or `""` | The version default: a release build of the Hub uses its own version (for example `v0.3.0-preview.5` or `nightly-20261117`); any other build (development or a build without a release version) makes no change. Off while `hub.image_tag_version_default` is off. |
 | `version` | The Hub binary's release version; `latest` for any other build. |
 | `latest` | Keeps `latest`: the opt-out from the version default. |
 | any other value | That literal tag. It must be a valid image tag: letters, digits, `_`, `.` and `-`, at most 128 characters, not starting with `.` or `-`, with no surrounding spaces. `scion config set image_tag` refuses anything else and leaves the settings file unchanged. |
@@ -1340,7 +1372,7 @@ Notes:
   To keep `latest`, set `image_tag: latest` (`scion config set --global image_tag latest`, then
   restart the server). To turn the default off for the whole Hub, run
   `scion hub experiments disable hub.image_tag_version_default`, or switch it off under
-  **Admin → Server Config → Experiments**. The release version comes from the build's version
+  **Admin → Operations Settings → Experiments**. The release version comes from the build's version
   stamp only: a build of a tagged commit with local changes counts as that release.
 - While `hub.image_tag_setting` is off, a set `image_tag` is not applied: image references keep
   their tags, and the set value suppresses the version default. A Hub settings save that sets or changes a profile's `image_tag`, in

@@ -51,8 +51,6 @@ import (
 //     POST /api/v1/projects/{p}/agents/{a}/message: top-level "raw" and
 //     "structured_message.raw", after target resolution and before
 //     authorizeAgentMessage (where the removed bridge used to run).
-//   - POST /api/v1/projects/{p}/broadcast: top-level "raw" and
-//     "structured_message.raw", before decoding.
 //   - POST /api/v1/broker/inbound and /api/v1/broker/inbound/routed: top-level
 //     "raw" and "message.raw", before decoding and therefore before plugin
 //     sender synthesis.
@@ -64,14 +62,13 @@ import (
 // (pkg/runtimebroker), so a hub that never sends raw is not the only
 // defence on the broker side.
 
-// rawTombstonePreAuthMaxBodyBytes bounds the buffered body read of every
-// message ingress the tombstone probes: the two public /message routes,
-// project broadcast, and broker inbound/routed. The removed raw bridge
-// introduced this 2 MiB bound on the /message routes (contract §6.1/§6.4,
-// AK-52) because it buffered the body before authorization ran; the
-// tombstone buffers at the same point on every ingress, so every ingress
-// keeps a bound. A larger body gets a generic 413 that is not a keys
-// outcome.
+// rawTombstonePreAuthMaxBodyBytes bounds the buffered body read of the
+// message ingresses that keep a 2 MiB pre-decode cap: the two public /message
+// routes and broker inbound/routed. The removed raw bridge introduced
+// this 2 MiB bound on the /message routes (contract §6.1/§6.4, AK-52) because
+// it buffered the body before authorization ran; the tombstone buffers at the
+// same point on every ingress, so every ingress keeps a bound. A larger body
+// gets a generic 413 that is not a keys outcome.
 const rawTombstonePreAuthMaxBodyBytes = 2 * 1024 * 1024
 
 // rawIngress names the ingress a raw_input_removed rejection came from, for
@@ -81,7 +78,6 @@ type rawIngress string
 const (
 	rawIngressAgentMessage        rawIngress = "agent_message"
 	rawIngressProjectAgentMessage rawIngress = "project_agent_message"
-	rawIngressBroadcast           rawIngress = "broadcast"
 	rawIngressBrokerInbound       rawIngress = "broker_inbound"
 	rawIngressBrokerInboundRouted rawIngress = "broker_inbound_routed"
 	rawIngressScheduledPayload    rawIngress = "scheduled_payload"
@@ -253,16 +249,36 @@ func (s *Server) validateScheduledEventPayloadJSON(w http.ResponseWriter, eventT
 	case "message":
 		var p MessageEventPayload
 		decodeErr = json.Unmarshal([]byte(payload), &p)
+		if decodeErr == nil {
+			if field := unsupportedScheduledMessageField(p); field != "" {
+				ValidationError(w, field+" is not supported for schedules", nil)
+				return false
+			}
+		}
 	case "dispatch_agent":
 		var p DispatchAgentEventPayload
 		decodeErr = json.Unmarshal([]byte(payload), &p)
-		if decodeErr == nil && !templateRefAllowed(p.Template) {
-			ValidationError(w, templateRefRefusal, nil)
+		if decodeErr == nil {
+			if field := unsupportedScheduledDispatchField(p); field != "" {
+				ValidationError(w, field+" is not supported for schedules", nil)
+				return false
+			}
+			if !templateRefAllowed(p.Template) {
+				ValidationError(w, templateRefRefusal, nil)
+				return false
+			}
+		}
+	case scheduledEventTypeExec:
+		// Strict, bounded decode (ptone/scion#7883); the error text names
+		// the failing field, never a value.
+		if _, err := decodeScheduledExecPayload(payload); err != nil {
+			BadRequest(w, err.Error())
 			return false
 		}
+		return true
 	default:
 		// Every caller validates eventType against the closed
-		// {message, dispatch_agent} set before reaching here, so this branch
+		// {message, dispatch_agent, exec} set before reaching here, so this branch
 		// is unreachable in practice. Fail closed for an unrecognized event
 		// type rather than falling back to a lenient syntax-only check: if a
 		// future event type is ever added to the closed set without a
@@ -306,5 +322,62 @@ func (s *Server) validateAndRejectScheduledPayload(w http.ResponseWriter, r *htt
 		s.writeRawInputRemoved(w, r, rawIngressScheduledPayload, agentKeysAuditTarget{}, "")
 		return false
 	}
+	if field, replacement := findLegacyMessageField([]byte(payload), legacyPolicyScheduledPayload); field != "" {
+		writeLegacyMessageFieldError(w, field, replacement)
+		return false
+	}
 	return s.validateScheduledEventPayloadJSON(w, eventType, payload)
+}
+
+// unsupportedScheduledDispatchField returns the first Stage 2 trigger-only
+// field populated on a dispatch_agent payload when authored for a schedule
+// (Stage 2 design §5.1).
+func unsupportedScheduledMessageField(p MessageEventPayload) string {
+	switch {
+	case p.Offline != "":
+		return "offline"
+	case p.QueueTTLSeconds != 0:
+		return "queueTtlSeconds"
+	case p.Template != "":
+		return "template"
+	case p.GithubToken != "":
+		return "githubToken"
+	case p.AgentRole != "":
+		return "agentRole"
+	case p.AgentRoleSource != "":
+		return "agentRoleSource"
+	case p.NoAuth:
+		return "noAuth"
+	case p.UntrustedVars != nil:
+		return "untrustedVars"
+	case p.History != nil:
+		return "history"
+	default:
+		return ""
+	}
+}
+
+func unsupportedScheduledDispatchField(p DispatchAgentEventPayload) string {
+	switch {
+	case p.NameConflict != "":
+		return "nameConflict"
+	case p.Labels != nil:
+		return "labels"
+	case p.Ephemeral:
+		return "ephemeral"
+	case p.GithubToken != "":
+		return "githubToken"
+	case p.AgentRole != "":
+		return "agentRole"
+	case p.AgentRoleSource != "":
+		return "agentRoleSource"
+	case p.ReuseMessage != "":
+		return "reuseMessage"
+	case p.AckComment != nil:
+		return "ackComment"
+	case p.UntrustedVars != nil:
+		return "untrustedVars"
+	default:
+		return ""
+	}
 }

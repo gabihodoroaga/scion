@@ -13,6 +13,17 @@ Scion loads settings from the following locations, merging them in order (later 
 2.  **Project Settings**: `.scion/settings.yaml` (Project-specific overrides)
 3.  **Environment Variables**: `SCION_*` overrides.
 
+### Keys read from project settings
+
+A project's settings (`.scion/settings.*`, or the project's external settings directory) are read through a deny-by-default allow-list of top-level keys. Only these top-level keys are read from them:
+
+- Project identity and format: `schema_version`, `project_type`, `project_id`, and `hub` (the project's Hub link; `hub.token`, `hub.apiKey` and `hub.lastSyncedAt` are never read from files).
+- Agent defaults: `active_profile`, `default_template`, `default_harness_config`, `default_model`, `default_thinking_level`, `default_max_turns`, `default_max_model_calls`, `default_max_duration` and `default_resources`.
+- Runtimes, profiles and harness configs: `runtimes`, `runtime`, `profiles` and `harness_configs`.
+- Images, telemetry, CLI and workspace: `image_registry`, `image_tag`, `telemetry`, `cli`, `workspace_path`, `shared_dirs` and `local_experiments`.
+
+Every other top-level key in a project's settings is ignored, including `server`, `hub_connections`, `use_host_credentials`, `auto_inject_gcloud_adc`, `managed_agents`, `agent_policy`, `quotas`, `agent_secrets`, `broker_policy`, `project_defaults`, `auto_expose_ports`, the Hub-level defaults (`default_runtime_broker`, `default_timezone`, `default_gcp_identity_mode`, `default_gcp_identity_service_account_id`, `default_max_agent_role`, `default_agent_role`) and any key Scion does not recognize. Legacy aliases that resolve under an ignored key, such as `hub.brokerId`, `hub.brokerToken` and `hub.brokerNickname` (now `server.broker.*`), are ignored too. The value from the global settings and the defaults applies instead, and Scion logs one warning, `project settings set keys that are not read from project settings (project settings are moving to the Hub); ignored`, naming the ignored key paths and files (never their values). [`scion config set`](/scion/reference/cli/#scion-config) refuses to write these keys to a project's settings; use `--global` to write a known key to the global settings file.
+
 ## Versioned Format
 
 Settings files use a versioned format identified by the `schema_version` field. The current version is `1`.
@@ -37,7 +48,7 @@ Files without `schema_version` are treated as legacy format. Run `scion config m
 | `default_harness_config` | string | Default harness config to use. |
 | `default_harness_auth` | string | Default authentication type for new agents (e.g., `api-key`, `vertex-ai`, `none`). |
 | `image_registry` | string | Registry prefix for all standard harness images. Rewrites the registry portion of `scion-*` images (e.g., `ghcr.io/myorg`). See [Building Custom Images](/scion/local/custom-images/). |
-| `image_tag` | string | Experimental (`hub.image_tag_setting`). Tag of the standard `scion-*` images whose tag is `latest` or absent: `version` for the Hub binary's release version (`vX.Y.Z`, `vX.Y.Z-preview.N`, or `vX.Y.Z-rc.N`), or a literal tag (e.g., `v0.3.0-preview.5`; `latest` opts out of the version default). A set value is applied only while `hub.image_tag_setting` is on, but any set `image_tag` (`image_tag: latest` included) suppresses `hub.image_tag_version_default` even while `hub.image_tag_setting` is off. Unset: a release build (`vX.Y.Z`, `vX.Y.Z-preview.N`, or `vX.Y.Z-rc.N`) of the Hub uses its own version (`hub.image_tag_version_default`, on by default); other builds and disabled `hub.image_tag_version_default` leave images unchanged. See [Image tag](/scion/reference/settings-precedence/#image-tag-experimental). |
+| `image_tag` | string | Experimental (`hub.image_tag_setting`). Tag of the standard `scion-*` images whose tag is `latest` or absent: `version` for the Hub binary's release version (`vX.Y.Z`, `vX.Y.Z-preview.N`, `vX.Y.Z-rc.N`, or `nightly-YYYYMMDD`), or a literal tag (e.g., `v0.3.0-preview.5`; `latest` opts out of the version default). A set value is applied only while `hub.image_tag_setting` is on, but any set `image_tag` (`image_tag: latest` included) suppresses `hub.image_tag_version_default` even while `hub.image_tag_setting` is off. Unset: a release build (`vX.Y.Z`, `vX.Y.Z-preview.N`, `vX.Y.Z-rc.N`, or `nightly-YYYYMMDD`) of the Hub uses its own version (`hub.image_tag_version_default`, on by default); other builds and disabled `hub.image_tag_version_default` leave images unchanged. See [Image tag](/scion/reference/settings-precedence/#image-tag-experimental). |
 | `default_max_turns` | int | Default maximum number of turns an agent can take before termination. |
 | `default_max_model_calls` | int | Default maximum number of LLM model calls an agent can make. |
 | `default_max_duration` | string | Default maximum execution time (e.g., `"2h"`, `"45m"`) for an agent. |
@@ -117,8 +128,10 @@ runtimes:
 | `shared_dir_storage_class` | string | (Kubernetes) Default StorageClass for shared-dir PVCs. Must support `ReadWriteMany`. A profile's value wins over this, and an agent's inline config `kubernetes.shared_dir_storage_class` wins over both (a template's value is ignored). No default: on the local backend, a start that needs a new shared-dir claim fails until a class is set (see [Kubernetes: starts that need a new claim](/scion/hosted/ha/kubernetes/#starts-that-need-a-new-claim)). |
 | `shared_dir_size` | string | (Kubernetes) Default size for each shared-dir PVC, as a positive Kubernetes quantity (e.g. `10Gi`, `1Ti`). Same precedence as `shared_dir_storage_class`. Default: `10Gi`. |
 | `safe_to_evict` | bool | (Kubernetes) Set to `false` to add the `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"` annotation to agent pods. Only `false` has an effect; unset or `true` adds nothing. A profile's value wins over this, and an agent's inline config `kubernetes.safeToEvict` wins over both (a template's value is ignored). Ignored, with a validation warning, on other runtime types. |
-| `kubernetes_service_account_mappings` | map | (Kubernetes) Map of lowercase GCP service account email to Kubernetes ServiceAccount name, used by GCP identity mode `assign`: the agent pod runs as the mapped ServiceAccount through GKE Workload Identity. The ServiceAccount must already exist in this entry's namespace and be bound to the service account; Scion does not create or bind it. A profile's entry for the same email wins over this. Without an entry, the broker uses the one ServiceAccount in the namespace annotated `iam.gke.io/gcp-service-account` with the email, if there is exactly one; that discovery needs `list` on `serviceaccounts` in the namespace. Read from global settings only; a project's `settings.yaml` value is ignored. See [GCP identity mode "assign"](/scion/hosted/ha/kubernetes/#gcp-identity-mode-assign-workload-identity-mapping). |
-| `kubernetes_block_service_account` | string | (Kubernetes) Kubernetes ServiceAccount the agent pod runs as when its GCP identity mode is `block`. Use a dedicated ServiceAccount with no Workload Identity annotation and no IAM grants; Scion does not create or check it. Unset or empty: the pod runs as the namespace's default ServiceAccount. A profile's value wins over this. Read from global settings only. See [block](/scion/hosted/ha/kubernetes/#block). |
+| `kubernetes_service_account_mappings` | map | (Kubernetes) Map of lowercase GCP service account email to Kubernetes ServiceAccount name, used by GCP identity mode `assign`: the agent pod runs as the mapped ServiceAccount through GKE Workload Identity. Each mapped ServiceAccount must already exist in this entry's namespace and be bound to the service account; Scion does not create or bind mapped ServiceAccounts (for opt-in creation of the conventional ServiceAccount for Hub-minted accounts, see `create_service_accounts`). A profile's entry for the same email wins over this. Without an entry, the broker uses the one ServiceAccount in the namespace annotated `iam.gke.io/gcp-service-account` with the email, if there is exactly one; that discovery needs `list` on `serviceaccounts` in the namespace. Read from global settings only; a project's `settings.yaml` value is ignored. See [GCP identity mode "assign"](/scion/hosted/ha/kubernetes/#gcp-identity-mode-assign-workload-identity-mapping). |
+| `kubernetes_block_service_account` | string | (Kubernetes) Kubernetes ServiceAccount the agent pod runs as when its GCP identity mode is `block`. Use a dedicated ServiceAccount with no Workload Identity annotation and no IAM grants; Scion does not create or check the block ServiceAccount. Unset or empty: the pod runs as the namespace's default ServiceAccount. A profile's value wins over this. Read from global settings only. See [block](/scion/hosted/ha/kubernetes/#block). |
+| `workload_identity_pool` | string | (Kubernetes) The GKE Workload Identity pool of the entry's cluster, `<cluster-project-id>.svc.id.goog`. The Runtime Broker reports it, with the namespace, for each profile on the entry (heartbeat `workloadIdentityTargets`), and while [`hub.k8s_workload_identity_setup`](/scion/reference/experiments/#server-experiments-with-notes) is on, a GCP service account the Hub mints is bound to the Kubernetes ServiceAccount named after its account ID in that namespace. Runtime entries only (no profile override). Read from global settings only (or the Hub database for a Runtime Broker in the same process as a database-backed Hub); a project's `settings.yaml` value is ignored with a warning. See [Workload Identity binding at mint](/scion/hosted/ha/kubernetes/#workload-identity-binding-at-mint). |
+| `create_service_accounts` | bool | (Kubernetes) Default: `false`. When `true` and [`hub.k8s_workload_identity_setup`](/scion/reference/experiments/#server-experiments-with-notes) is on, the Runtime Broker creates the conventional Kubernetes ServiceAccount (`<account ID>`) in this entry's namespace on first GCP identity mode `assign` start of a Hub-minted GCP service account when neither `kubernetes_service_account_mappings` nor annotation discovery matched, reported as `ksaCreation: true` on `workloadIdentityTargets` so the Hub marks Hub-minted accounts `creatable` (`KSA created at start`). Existing ServiceAccounts are never modified (`400 identity_ksa_conflict` on collision). Requires `get`, `list`, and `create` on `serviceaccounts` in the agent namespace (`scion doctor` checks all three when enabled). Runtime entries only; read from global settings only (or the Hub database on a co-located server); a project's `settings.yaml` value is ignored with a warning. See [GCP identity mode "assign"](/scion/hosted/ha/kubernetes/#gcp-identity-mode-assign-workload-identity-mapping). |
 | `node_selector` | map | (Kubernetes) Operator-owned `nodeSelector` (`map[string]string`) applied to agent pods using this runtime entry. All Kubernetes runtime entries targeting the same `context` and `namespace` must agree on their placement fields. A profile's `node_selector` merges per key over this (except `scion.dev/pool`, which a profile cannot change). An agent's `kubernetes.nodeSelector` may add keys not set by the operator policy, but cannot change any operator-set key. See [Flat instance placement](/scion/reference/server-config/#flat-instance-placement). |
 | `tolerations` | list | (Kubernetes) Operator-owned pod tolerations (`key`, `operator`, `value`, `effect`). A profile's `tolerations` merge with this list. Each of an agent's `kubernetes.tolerations` must match an operator toleration (and an empty-key `Exists` toleration on an agent is always refused). |
 | `runtime_class_name` | string | (Kubernetes) Operator-owned `runtimeClassName` (DNS-1123 subdomain) for agent pods. A profile's non-empty `runtime_class_name` wins over this. An agent's `kubernetes.runtimeClassName` must be empty or match the resolved operator value. |
@@ -127,7 +140,7 @@ runtimes:
 
 Storage placement is not a per-runtime or per-profile setting. The former `shared_dir_storage_backend`, `shared_dir_storage_backends`, `home_storage_backend` and `home_storage_leaf` keys are removed: settings validation, the Hub admin settings API (`PUT /api/v1/admin/server-config`) and flat Runtime Broker instance loading reject them with an error that names [`server.project_storage`](/scion/reference/server-config/#project-storage-serverproject_storage), which places every agent's workspace, shared directories and home. If an existing settings file or stored runtime/profile still carries one of these keys, startup reports `storage_overrides` as degraded (`storage_override_errors` on `GET /api/v1/admin/server-config`) and starting an agent on that profile or runtime (or an agent whose legacy `shared-dir-storage.json` pins `nfs` while the project storage layout is not shared) is refused before anything is created with `422 storage_migration_required`. For a node-local directory, such as a build cache, use an ordinary `volumes:` entry instead.
 
-The `cloudrun` runtime needs an NFS (Filestore) workspace share: set [`server.project_storage.backend`](/scion/reference/server-config/#project-storage-serverproject_storage) to `nfs` with the share in `nfs.shares[0]`. In `clone-per-agent` mode on `cloudrun`, each agent mounts its own workspace directory on the share (`<subpath_root>/<project id>/agents/<slug>/workspace`, cloned inside the container on first start by `sciontool init`) instead of the shared `<subpath_root>/<project id>/workspace` checkout. At every start, the Runtime Broker provisions the Agent home onto `<subpath_root>/<project id>/agents/<slug>/home-<agent id>` on the share (bounded at `4096` entries, `64 MiB`, and `32` directory levels, without following symbolic links), while harness credentials and harness outputs stay on a `16Mi` in-memory volume (`scion-mem`) and the agent's Hub credential arrives via staged secrets (`SCION_HUB_TOKEN_STAGED`). A start acts only on its own run's Cloud Run instance: if an existing instance belongs to another run (`scion.run_id`), the start refuses with a run conflict (`ErrRunConflict`) without replacing that instance or touching its directories, and if instance creation is refused before an instance exists, start cleanup removes only the NFS directories (`home-<agent id>`, `secrets-<agent id>`, `workspace`, `agents/<slug>`) that this start created. When the [`hub.cloudrun_native_identity`](/scion/reference/experiments/#server-experiments-with-notes) experiment is on, the Hub checks the broker's stored profile report (`mappingsReportVersion` `3`, `cloudRunNativeIdentity: true`, `cloudRunBlockAccount`, and `serviceAccountMappings` with `source: "cloudrun_allowlist"`) before dispatch and refuses an unmapped or unsupported identity with `422 identity_not_mapped`, records `native_cloud_run: true` on `appliedConfig` (cleared only after a confirmed stop or delete), sends the native marker (`gcp_identity.native_cloud_run` on create, `SCION_METADATA_NATIVE_CLOUDRUN=1` in resolved env on start and restart), strips `gcp:token:*` scopes from the agent's Hub tokens, and refuses `POST /api/v1/agent/gcp-token` and `POST /api/v1/agent/gcp-id-token` with `403 forbidden`. On the Runtime Broker, GCP identity mode `assign` runs the instance as the Hub-assigned service account (requiring the Hub's native marker and an entry in global `cloudrun.assignable_service_accounts`, and refusing when `SCION_INIT_FIREWALL` is enabled or invalid) with `SCION_METADATA_MODE=passthrough` inside the container, while `block`, an unset mode, or a hub-default `passthrough` runs the instance as global `cloudrun.block_service_account` with `SCION_METADATA_MODE=block` inside the container (`400` if `block_service_account` is unset), explicit or project-default `passthrough` is refused with `400`, and this run's existing instance is deleted and recreated on start or restart rather than started in place (see [Hub-Default GCP Identity](/scion/hosted/ha/permissions/#hub-default-gcp-identity)). Each IAP SSH exec (`IAPExecConnector`) looks up the target instance via the Cloud Run Instances API and names its `service_account` in the OS Login `signSshPublicKey` request, fails (dropping any cached key) when the instance's service account cannot be determined, reuses a signed key only for the same instance (name and UID) and service account while at least 60 seconds of validity remain, and drops the cached key on `Stop`, `Delete`, and launch cleanup (`DeleteResource`). `scion doctor` checks `iam.serviceAccounts.actAs` on `cloudrun.service_account` (`roles/iam.serviceAccountUser` is required even when it is the Hub's own service account) and warns when `project_storage.homes` is set on the Cloud Run profile. Agent start on `cloudrun` with any other workspace backend is refused before an instance is created.
+The `cloudrun` runtime needs an NFS (Filestore) workspace share: set [`server.project_storage.backend`](/scion/reference/server-config/#project-storage-serverproject_storage) to `nfs` with the share in `nfs.shares[0]`. In `clone-per-agent` mode on `cloudrun`, each agent mounts its own workspace directory on the share (`<subpath_root>/<project id>/agents/<slug>/workspace`, cloned inside the container on first start by `sciontool init`) instead of the shared `<subpath_root>/<project id>/workspace` checkout. At every start, the Runtime Broker provisions the Agent home onto `<subpath_root>/<project id>/agents/<slug>/home-<agent id>` on the share (bounded at `4096` entries, `64 MiB`, and `32` directory levels, without following symbolic links), while harness credentials and harness outputs stay on a `16Mi` in-memory volume (`scion-mem`) and the agent's Hub credential arrives via staged secrets (`SCION_HUB_TOKEN_STAGED`). A start acts only on its own run's Cloud Run instance: if an existing instance belongs to another run (`scion.run_id`), the start refuses with a run conflict (`ErrRunConflict`) without replacing that instance or touching its directories, and if instance creation is refused before an instance exists, start cleanup removes only the NFS directories (`home-<agent id>`, `workspace`, `agents/<slug>`) that this start created. When the [`hub.cloudrun_native_identity`](/scion/reference/experiments/#server-experiments-with-notes) experiment is on, the Hub checks the broker's stored profile report (`mappingsReportVersion` `3`, `cloudRunNativeIdentity: true`, `cloudRunBlockAccount`, and `serviceAccountMappings` with `source: "cloudrun_allowlist"`) before dispatch and refuses an unmapped or unsupported identity with `422 identity_not_mapped`, records `native_cloud_run: true` on `appliedConfig` (cleared only after a confirmed stop or delete), sends the native marker (`gcp_identity.native_cloud_run` on create, `SCION_METADATA_NATIVE_CLOUDRUN=1` in resolved env on start and restart), strips `gcp:token:*` scopes from the agent's Hub tokens, and refuses `POST /api/v1/agent/gcp-token` and `POST /api/v1/agent/gcp-id-token` with `403 forbidden`. On the Runtime Broker, GCP identity mode `assign` runs the instance as the Hub-assigned service account (requiring the Hub's native marker and an entry in global `cloudrun.assignable_service_accounts`, and refusing when `SCION_INIT_FIREWALL` is enabled or invalid) with `SCION_METADATA_MODE=passthrough` inside the container, while `block`, an unset mode, or a hub-default `passthrough` runs the instance as global `cloudrun.block_service_account` with `SCION_METADATA_MODE=block` inside the container (`400` if `block_service_account` is unset), explicit or project-default `passthrough` is refused with `400`, and this run's existing instance is deleted and recreated on start or restart rather than started in place (see [Hub-Default GCP Identity](/scion/hosted/ha/permissions/#hub-default-gcp-identity)). Each IAP SSH exec (`IAPExecConnector`) looks up the target instance via the Cloud Run Instances API and names its `service_account` in the OS Login `signSshPublicKey` request, fails (dropping any cached key) when the instance's service account cannot be determined, reuses a signed key only for the same instance (name and UID) and service account while at least 60 seconds of validity remain, and drops the cached key on `Stop`, `Delete`, and launch cleanup (`DeleteResource`). `scion doctor` checks `iam.serviceAccounts.actAs` across every configured Cloud Run agent service account (`service_account`, `block_service_account`, and `assignable_service_accounts`; `roles/iam.serviceAccountUser` is required even when an account is the Hub's own service account) and warns when `project_storage.homes` is set on a host with no flat `cloudrun` instance. Agent start on `cloudrun` with any other workspace backend is refused before an instance is created.
 
 :::note
 The `tmux` field is now deprecated. All agent sessions are wrapped in tmux by default.
@@ -159,7 +172,7 @@ harness_configs:
 | `user` | string | Unix username inside the container. |
 | `model` | string | Default model identifier. |
 | `task_flag` | string | CLI flag name for passing the task (e.g., `--input`). When set, the task is delivered as a flag value instead of a positional argument. |
-| `args` | list | Additional CLI arguments for the harness. |
+| `args` | list | Additional CLI arguments for the harness. Honoured only by the `generic` harness; ignored with a warning for all other harnesses (use the harness-config directory's `config.yaml` or template `command_args` for other harnesses). |
 | `env` | map | Environment variables injected into the container. |
 | `volumes` | list | Volume mounts. |
 | `auth_selected_type` | string | Authentication method selection (harness-specific). |
@@ -193,10 +206,20 @@ Tiers merge field by field: a field set at a higher tier wins, and fields it lea
 **Defaults.**
 
 - All runtimes: `limits.cpu: "2"` is applied when no tier sets a CPU limit, unless `runtime.enforce_resource_defaults` is `false` (default `true`). There is no default memory limit.
-- Cloud Run (`cloudrun`): each resource uses `resources.limits.cpu` / `resources.limits.memory`, falling back to `resources.requests.cpu` / `resources.requests.memory` when no limit is set (unless `runtime.enforce_resource_defaults` is `false`, `limits.cpu` is already set to the built-in `"2"`, raised to `requests.cpu` when `requests.cpu` is above `2`), and a resource left unset is checked at its platform default (`1` vCPU, `512Mi`). Values are validated before any workspace or home directory is provisioned on the NFS share: CPU must be `1`, `2`, `4`, `6` or `8` whole vCPU (`"a Cloud Run instance takes 1, 2, 4, 6 or 8 vCPU"`), and memory must be a whole number of `Mi` or `M` (`"memory must be a whole number of Mi or M on Cloud Run"`) from `512Mi` to `32768Mi` (`32Gi`) within the vCPU's allowed memory range (`1` vCPU: `512Mi` to `4096Mi`; `2` vCPU: `512Mi` to `8192Mi`; `4` vCPU: `2048Mi` to `16384Mi`; `6` vCPU: `4096Mi` to `24576Mi`; `8` vCPU: `4096Mi` to `32768Mi`). A value outside these limits (`ResourceLimitsError`) answers HTTP `400` (`validation_error`) on synchronous create, start, and restart, and ends an asynchronous launch with launch error code `container_config`. `resources.disk` is not mapped (logged as `disk_not_applied` when set).
+- Docker only: every agent container starts with `--pids-limit 4096`, capping the processes and threads it can hold at 4,096 so a runaway agent cannot exhaust the host's process table. The cap is fixed (no `resources` field or setting changes it) and applies regardless of `runtime.enforce_resource_defaults`. Busy agents use a few hundred threads, but a very wide parallel build or test run inside one agent can reach the cap, and new processes or threads then fail to start (for example `fork: Resource temporarily unavailable`). Podman, Kubernetes and Cloud Run agents get no process cap from Scion.
+- Cloud Run (`cloudrun`): each resource uses `resources.limits.cpu` / `resources.limits.memory`, falling back to `resources.requests.cpu` / `resources.requests.memory` when no limit is set (unless `runtime.enforce_resource_defaults` is `false`, `limits.cpu` is already set to the built-in `"2"`, raised to `requests.cpu` when `requests.cpu` is above `2`), and a resource left unset is checked at its platform default (`2` vCPU, `2048Mi` (`2Gi`)). Values are validated before any workspace or home directory is provisioned on the NFS share: CPU must be `1`, `2`, `4`, `6` or `8` whole vCPU (`"a Cloud Run instance takes 1, 2, 4, 6 or 8 vCPU"`), and memory must be a whole number of `Mi` or `M` (`"memory must be a whole number of Mi or M on Cloud Run"`) from `512Mi` to `32768Mi` (`32Gi`) within the vCPU's allowed memory range (`1` vCPU: `512Mi` to `4096Mi`; `2` vCPU: `512Mi` to `8192Mi`; `4` vCPU: `2048Mi` to `16384Mi`; `6` vCPU: `4096Mi` to `24576Mi`; `8` vCPU: `4096Mi` to `32768Mi`). A value outside these limits (`ResourceLimitsError`) answers HTTP `400` (`validation_error`) on synchronous create, start, and restart, and ends an asynchronous launch with launch error code `container_config`. `resources.disk` is not mapped (logged as `disk_not_applied` when set).
 - Kubernetes only: `cpu`, `memory` and `ephemeral-storage` each get a default **request** (`250m`, `512Mi` and `10Gi`) only when neither a request nor a limit is set for that resource, in `resources` or in `kubernetes.resources`. When a limit is set without a request, the request is left unset and Kubernetes sets it equal to the limit. So with the built-in CPU limit a pod requests and is limited to 2 CPU, and a profile that sets only `limits.memory` is scheduled at that limit.
 - Kubernetes never adds a default memory or ephemeral-storage limit. Those limits apply only when you set `limits.memory` or `disk` (or the same key in `kubernetes.resources.limits`). With `runtime.enforce_resource_defaults: false` and no resources set, a Kubernetes pod gets the three default requests and no limits.
 - The built-in CPU limit never ends up below a larger CPU request. If `requests.cpu` is above `2` and no tier sets `limits.cpu`, the built-in limit is raised to the request, on every runtime. If `kubernetes.resources.requests.cpu` is above the resulting limit and `kubernetes.resources.limits.cpu` is unset, `kubernetes.resources.limits.cpu` is set to that request; Docker and Podman keep `--cpus 2`. A CPU limit you set yourself is never changed, so keep it at or above your CPU request.
+
+**Effective limits visibility (Go runtime env and startup banner).**
+
+Inside a container, tools such as `nproc` and `free` report host totals rather than cgroup quotas. To help agents and build tools size parallel work accurately:
+
+- **Go runtime environment (`GOMAXPROCS`, `GOMEMLIMIT`):** Docker, Podman, and Kubernetes derive `GOMAXPROCS` (the CPU limit rounded up to whole cores, at least `1`) and `GOMEMLIMIT` (90% of the memory limit, rounded down to whole `MiB`) from `resources.limits`. Inside Linux containers, `sciontool init` also reads effective cgroup limits (cgroup v2 `cpu.max` / `memory.max`, with cgroup v1 fallback) and exports any unset `GOMAXPROCS` or `GOMEMLIMIT`. Explicit values in agent `env` (for example `GOMEMLIMIT: "off"` or a custom `GOMAXPROCS`) always win.
+- **Startup banner and init log:** At container startup, `sciontool init` logs the effective cgroup limits and prints a single-line banner at the top of the tmux `agent` window (for inline tmux starts such as Docker and Podman):
+  - When limits are set: `Resources: CPU 2 (host: 32 CPUs) | Memory 8 GiB`
+  - When a limit is unset: `Resources: CPU 2 (host: 32 CPUs) | Memory unlimited (host: 64 GiB, 10 GiB avail)` (showing host CPU count and host memory total/available headroom from `/proc/meminfo`).
 
 ### Required Secrets
 
@@ -217,7 +240,7 @@ secrets:
 | :--- | :--- | :--- |
 | `key` | string | **Required**. The secret key name. |
 | `description` | string | Human-readable description. |
-| `type` | string | Projection type: `environment` (default), `variable`, or `file`. |
+| `type` | string | Projection type: `environment` (default) or `file`. |
 | `target` | string | For `file` type, the path where the secret is mounted. |
 
 ## Profiles (`profiles`)
@@ -242,7 +265,7 @@ profiles:
 | `default_harness_config` | string | Default harness config name for agents created under this profile. |
 | `image_registry` | string | Profile-level registry. Beats the top-level `image_registry` of the same source; a saved Hub top-level value and a node's `SCION_IMAGE_REGISTRY` beat a settings-file profile value. See [Image registry order](/scion/reference/settings-precedence/#image-registry-order). |
 | `image_tag` | string | Experimental (`hub.image_tag_setting`). Profile-level image tag (`version`, `latest`, or a literal tag). Beats the top-level `image_tag` of the same source; any set `image_tag` suppresses the `hub.image_tag_version_default` release version default even while `hub.image_tag_setting` is off, and a set value is applied only while `hub.image_tag_setting` is on. See [Image tag](/scion/reference/settings-precedence/#image-tag-experimental). |
-| `volumes` | list | Volume mounts for agents created under this profile, appended after the harness config's `volumes`. Each entry has `target` (required), `source`, `read_only`, `type`, `bucket` (GCS bucket name), `prefix` (GCS object prefix), `mode` (mount options), `server` (NFS server host or IP) and `volume_name` (Cloud Run or GKE volume name). `type` is `local` (default; host bind mount, requires `source`), `gcs` (GCS FUSE mount, requires `bucket`), `nfs` (NFS mount, requires `server` and `source`), `cloudrun-volume` (Cloud Run managed volume, requires `volume_name`) or `gke-shared-volume` (GKE-provided shared volume such as a Filestore CSI PVC, requires `volume_name`). |
+| `volumes` | list | Volume mounts for agents created under this profile, appended after the harness config's `volumes`. Each entry has `target` (required), `source`, `read_only`, `type`, `bucket` (GCS bucket name), `prefix` (GCS object prefix), `mode` (mount options), `server` (NFS server host or IP) and `volume_name` (Cloud Run or GKE volume name). `type` is matched case-insensitively and may be `local` (default; host bind mount, requires `source`), `gcs` (GCS FUSE mount, requires `bucket` — including mixed-case spellings such as `GCS`), `nfs` (NFS mount, requires `server` and `source`), `cloudrun-volume` (Cloud Run managed volume, requires `volume_name`) or `gke-shared-volume` (GKE-provided shared volume such as a Filestore CSI PVC, requires `volume_name`). On bind runtimes (`docker`, `podman`, `container` / `apple-container`), `cloudrun-volume` and `gke-shared-volume` are refused at configuration and launch time (`unsupported_volume_type`) instead of falling back to host bind mounts. |
 | `harness_overrides` | map | Per-harness-config overrides. Keys match `harness_configs` names. |
 | `secrets` | list | Required secrets for agents created under this profile. |
 | `resources` | object | Resource requests and limits for agents created under this profile. See [Resource Specification](#resource-specification-resources). |
@@ -275,11 +298,11 @@ profiles:
 
 #### Removed: profile `timezone`
 
-The profile `timezone` field was removed. A request to `PUT /api/v1/admin/server-config` that still sends `profiles.<name>.timezone`, even as an empty string, is rejected with `422`. At startup a Postgres-backed Hub strips stored values from its profile settings. If exactly one zone was set and no Hub default existed, it is copied into `agent_defaults.default_timezone`, and `agent_defaults` then becomes admin-managed, so `settings.yaml` no longer seeds it on that Hub. A file-based Hub never rewrites `settings.yaml`; it logs each leftover key, and the `default_timezone: <zone>` line to add when one zone would have been copied.
+The profile `timezone` field was removed. A request to `PUT /api/v1/admin/server-config` that still sends `profiles.<name>.timezone`, even as an empty string, is rejected with `422`. At startup, a Hub with operational settings runs a one-time retirement step that strips stored `profiles.<name>.timezone` keys from its `profiles` settings; if exactly one valid IANA zone was set and no Hub default existed, it copies that zone into the Hub default timezone. On Postgres (or when `agent_defaults` is already admin-managed), it writes `agent_defaults.default_timezone` in the database and marks `agent_defaults` as admin-managed, so `settings.yaml` no longer seeds it on that Hub. On SQLite while `settings.yaml` owns `agent_defaults`, it writes top-level `default_timezone` into `settings.yaml` in place (preserving comments), logs the edit, and keeps `agent_defaults` seeded so `settings.yaml` retains ownership; any `profiles.<name>.timezone` keys in `settings.yaml` itself are not removed and are logged as ignored. When operational settings are unavailable (file-only mode), `settings.yaml` is not rewritten; the Hub logs each leftover key and the `default_timezone: <zone>` line to add when one zone would have been copied.
 
 ## Volume Source Restrictions
 
-A Runtime Broker refuses any agent mount whose host source reaches the Runtime Broker host's own control files. This applies to every `volumes:` entry, whatever sets it (settings, profiles, harness configs, templates, flat Runtime Broker instance `agent_defaults`, or a create or start request from the Hub). It applies equally to read-only and read-write mounts. It also applies to shared directories, workspaces, agent homes and harness auth files.
+A Runtime Broker refuses any agent mount whose host source reaches the Runtime Broker host's own control files or a host container-engine socket. This applies to every `volumes:` entry, whatever sets it (settings, profiles, harness configs, templates, flat Runtime Broker instance `agent_defaults`, or a create or start request from the Hub). It applies equally to read-only and read-write mounts. It also applies to shared directories, workspaces, agent homes and harness auth files.
 
 The protected paths are, in the Scion global directory (`~/.scion`):
 
@@ -292,6 +315,15 @@ The protected paths are, in the Scion global directory (`~/.scion`):
 | Hub state | `hub-id`, and `hub.db` with its `-wal`, `-shm` and `-journal` files |
 
 The Runtime Broker's configured state directory (`server.broker.state_dir`) and a co-located Hub's SQLite database file are protected wherever they are configured.
+
+Container-engine sockets on the host are also protected (class `container-engine socket`):
+
+- Standard rootful Docker and Podman sockets: `/var/run/docker.sock`, `/run/docker.sock`, `/run/podman/podman.sock`, `/var/run/podman/podman.sock`
+- Rootless Docker and Podman sockets under `$XDG_RUNTIME_DIR` and `/run/user/<uid>` (`docker.sock`, `podman/podman.sock`)
+- `~/.docker/run/docker.sock` (as a result, mounting `~/.docker` as a whole is refused, while mounting `~/.docker/config.json` directly as a file remains allowed)
+- Any local `unix://` socket path configured in `DOCKER_HOST` or `CONTAINER_HOST`
+
+Because parent directories of protected paths are refused, mounting `/run`, `/var/run`, `/run/podman`, `$XDG_RUNTIME_DIR`, or `~/.docker` is also refused. Non-existent socket paths and symlinks pointing to a socket are refused as well.
 
 A mount source is refused when:
 
@@ -326,6 +358,73 @@ The check runs at each of these points:
 - **Runtime listing.** If the Runtime Broker cannot list a runtime's containers, it cannot tell which agents to check, so it stops none and tries again at the next check.
 - **Hard links.** Directories are not walked. A hard link to a protected file, placed inside an allowed directory by a process on the host, is not detected. An agent cannot create such a link itself.
 
+### Volumes in agent config on a hosted server
+
+On a hosted server (one not running in workstation mode), volumes written by project members are restricted further. This covers:
+
+- the `config` of an agent create request, the agent's stored inline config (sent again with each start), and config changes saved later through an agent update, including held edits;
+- the `config.yaml` of a project-scope harness config stored in the Hub;
+- a harness config bundled in a project-scope template stored in the Hub (`harness-configs/<name>/config.yaml`);
+- on a Runtime Broker, a harness config in the project's own `harness-configs` directory, or one bundled in a template.
+
+A refused volume gets `400` with the code `hosted_config_refused`:
+
+| Volume `type` | On a hosted server |
+| :--- | :--- |
+| `local` or unset (a host file or directory) | Refused |
+| `nfs` | Refused |
+| `cloudrun-volume`, `gke-shared-volume` | Refused |
+| `gcs` (spelled exactly so, in lower case) | Allowed only for agents that run on Kubernetes |
+| Any other type | Refused |
+
+- **Where it is checked.** A hosted Hub checks agent create and update requests, and checks again before it sends each create, provision, start or restart to a Runtime Broker, whatever mode that Runtime Broker runs in. It checks a project-scope harness config whenever its files change (file writes and uploads, finalize, clone into project scope, and import or reimport, which is refused as a whole before anything is stored), and again at dispatch for the harness config the agent uses. A `config.yaml` too large for the Hub to read is refused, because it cannot be checked. Before a dispatch, and when an agent's config is updated, the Hub judges a `gcs` volume by the runtime type the target Runtime Broker reports for the agent's profile: it is refused unless that type is Kubernetes. When the Hub does not know the profile or its type, and when a harness config is stored, it leaves the `gcs` decision in agent config to the Runtime Broker. A hosted Runtime Broker checks the config and inline config of each create and start request before anything is saved. It also checks a project-level or template-bundled harness config when it provisions and when it starts an agent. It does not check a harness config the Hub sends with the dispatch, because the Hub checks it. So at dispatch the Hub refuses a `gcs` volume in a project-scope Hub harness config unless the runtime type is known to be Kubernetes: when the Hub cannot determine the agent's runtime type (the profile is not reported, has no type, or the Runtime Broker reports several profiles and none is named), the dispatch is refused.
+- **Harness configs bundled in Hub templates.** A hosted Hub checks every bundled `harness-configs/<name>/config.yaml` of a project-scope or user-scope template (any member can write templates in their own user scope) whenever the template's files change (file writes and uploads, finalize, clone, and import or reimport, which is refused as a whole before anything is stored), and again before each dispatch of an agent that uses the template. A file path that a Runtime Broker's filesystem could read under another name is refused: the path's top-level name, and under `harness-configs/` the harness config's name and the names in its top directory, must be plain ASCII, must not end with a dot or a space, must not contain `~`, and must spell `harness-configs` and `config.yaml` in lower case. Global templates are not checked by the Hub.
+- **Agents and harness configs created earlier.** An agent whose stored config, or whose project harness config, already holds a refused volume is refused at its next start or restart, with the same error. A running agent keeps its mounts until it stops. Remove the volume from the agent's config or the harness config's `config.yaml`, or create the agent again without it.
+- **Operator-configured volumes.** Volumes configured by the server operator are not affected: profiles, flat Runtime Broker instance `agent_defaults`, `harness_configs` in global settings, global harness-config directories and the Hub's global harness configs. A harness config bundled in a template is checked even when the template is global; move such volumes into one of the operator places above. To give agents a host directory on a hosted server, use a project shared directory, or ask the operator to configure the volume in one of those places.
+- **Workstation mode.** Nothing changes. Volumes in agent config are subject only to the control-path rules above.
+
+The error names the volume by its target and says where it came from (for example `agent config` or `harness config "name"`). It never includes the volume's source, server or bucket.
+
+### Environment and Hub settings in agent config on a hosted server
+
+On a hosted server, the same member-written config is also checked for environment variables and for a `hub` block. It is checked in the same places and at the same times as volumes (see above), with the same `400 hosted_config_refused` error:
+
+- **Host environment references.** An `env` name or value that the Runtime Broker would expand against its own environment (`$NAME`, `${NAME}`) is refused. Use a literal value, or store the value as a secret.
+- **Empty values.** An `env` entry with an empty value is refused, because an empty value takes the variable of the same name from the Runtime Broker's environment. The reserved names listed below that may be set may also be left empty.
+- **Reserved names.** An `env` name starting with `SCION_` or `GCE_METADATA_` is refused: these names are reserved for Scion's own variables. A few names may still be set, each only where it is needed: `SCION_AUTO_EXPOSE_PORTS`, `SCION_AUTO_EXPOSE_MODE`, `SCION_AUTO_EXPOSE_PORTS_LIST` and `SCION_AUTO_EXPOSE_INTERVAL` (port auto-expose) in agent config at create, in agent config updates and in harness configs; `SCION_LOG_LEVEL` and `SCION_TELEMETRY_ENABLED` (set by the CLI's `--agent-log-level`, `--enable-telemetry` and `--disable-telemetry`) in agent config at create only; and `SCION_LIVENESS_HARNESS_ROOT_DEPTH` (set by the bundled Codex harness config) and `SCION_AGENT_NAME` (set in `env_template` by bundled harness configs) in harness configs only. Any other reserved name is refused, including ones added in later releases.
+- **Hub endpoint.** A `hub` block with an endpoint in agent config is refused. The server sets the agent's Hub connection.
+
+Harness configs are checked for `env`, and for reserved names in `env_template` (its values are filled from the agent's own fields, never from the Runtime Broker's environment); they have no `hub` block. On a Runtime Broker, the `env` list in the `config` of a create request is not checked: its values are used as written, never expanded or taken from the Runtime Broker's environment, and the Runtime Broker drops the reserved names it reads from it: the in-container clone URL and depth, the git token remote, `SCION_AUTH_TOKEN` and the Cloud Run native identity marker. A template's `env` is not checked: its values are used literally, without expansion or passthrough, and its `SCION_*` names and `hub` block are already ignored. Env from operator sources (profiles, settings `harness_configs`, global harness-config directories, the Hub's global harness configs and environment variables and secrets the Hub resolves) is not affected. In workstation mode, nothing changes.
+
+The error names the env variable (or `hub "endpoint"`) and where it came from. It never includes the value.
+
+## Agent Policy (`agent_policy`)
+
+The agent policy is the operator's limit on what any agent on this Runtime Broker host may run with. It is enforced on the agent's final, fully resolved configuration, immediately before the container is created, on every runtime (and image prefixes are also checked before the image is pulled). Whatever set a value (settings, profiles, flat instance `agent_defaults`, harness configs, templates, the agent's stored config, inline config such as `scion create --config`, or a Hub request) makes no difference, so requesters, project members, project owners, harness configs, and templates cannot bypass it.
+
+The policy is read only from the **global** settings file (`~/.scion/settings.yaml` of the user running the Runtime Broker). A project's `settings.yaml`, the Hub settings overlay, and `SCION_*` environment variables never set or loosen it. It is reloaded on every agent start, so changes apply to the next start without a restart. Absent or empty means no policy.
+
+```yaml
+schema_version: "1"
+agent_policy:
+  # The final image must start with one of these (compared fully qualified:
+  # "postgres" is docker.io/library/postgres). A prefix ending in "/" matches
+  # anything under it; any other prefix matches only at a reference boundary,
+  # so registry.example.com/agents/claude does not match .../claude-evil.
+  allowed_image_prefixes:
+    - registry.example.com/agents/
+  max_resources:
+    cpu: "8"
+    memory: 8Gi
+```
+
+| Field | Effect |
+| :--- | :--- |
+| `allowed_image_prefixes` | When non-empty, an agent whose image does not match is refused before the image is pulled. A short name is read as Docker reads it (`docker.io/library/...` or `docker.io/<org>/...`), and the agent then runs the fully qualified reference, so the image checked is the image run on every runtime, regardless of short-name resolution. **Podman local images:** because short names are normalized to `docker.io`, list locally built Podman images with their `localhost/` prefix (for example `localhost/scion-agent` or `localhost/`), not as `scion-agent`. |
+| `max_resources.cpu`, `max_resources.memory` | Every CPU or memory request and limit, in both `resources` and `kubernetes.resources`, above the maximum is refused, and so is a limit that any runtime would read as zero (Docker treats `0` as unlimited) or a negative value. Each value is compared at its largest reading by any runtime's parser (`512m` memory is 512 MB to Docker and 0.512 bytes to Kubernetes, so it is judged at 512 MB). Values in `max_resources` itself must be unambiguous Kubernetes quantities (for example `"8"`, `"500m"`, `"8Gi"`). On runtimes where omitting a limit means unlimited or where only limits are read (`docker`, `podman`, `kubernetes`, `substrate`), the policy fills a missing limit with the maximum; on Docker, Podman, and Substrate, `kubernetes.resources` is still validated against the maximum but never suppresses filling `resources.limits`, and on Kubernetes filling a missing limit also fills a missing request with the default request (`250m` CPU, `512Mi` memory, capped at the maximum) so Kubernetes does not default the request to the limit. **Cloud Run (`cloudrun`) and Apple container (`container`):** missing limits are **not** filled with `max_resources` because those runtimes fall back from limit to request (leaving missing limits unset avoids silently upsizing request-only agents and preserves Cloud Run CPU/memory band compatibility). When **both** limit and request are unset for a capped resource, the policy checks the runtime's default against `max_resources` and refuses the start fail-closed if the default exceeds the ceiling (Cloud Run defaults: `2` vCPU / `2Gi` memory; Apple container: `2G` memory, and unset CPU is refused whenever `max_resources.cpu` is set because the CLI default is host-controlled) — set explicit resources within the ceiling in that case. Any other runtime with unset capped resources is also refused fail-closed. |
+
+**Fail-closed loading:** an unknown key under `agent_policy`, an invalid policy value, or a global settings file that mentions `agent_policy` but cannot be loaded refuses every agent start until the operator fixes the global settings file. Refusals return `agent_policy_refused` (HTTP `400` on synchronous broker start paths, or launch code `agent_policy_refused` on async launches) with a bounded message naming only the refused field and policy setting — never allowlist entries or broker host paths.
+
 ## Telemetry Configuration (`telemetry`)
 
 Controls agent telemetry collection, forwarding, privacy filtering, and debug output. Telemetry settings can be defined at global or project scope and are merged across the hierarchy (last write wins). A template's `telemetry` block is ignored; the Hub telemetry configuration and project telemetry policy also apply, and an agent's own config can only turn telemetry on or off. See the [telemetry ladder](/scion/reference/settings-precedence/#the-telemetry-ladder).
@@ -334,13 +433,32 @@ See the [Metrics & OpenTelemetry guide](/scion/hosted/single-node/metrics/) for 
 
 ### Basic Example
 
+For Google Cloud (Cloud Monitoring, Cloud Trace, and Cloud Logging), set `provider: gcp` and `gcp_project_id` so `sciontool` uses the GCP-native SDKs. Do not point `endpoint` at `monitoring.googleapis.com:443` — that host does not accept OTLP and fails with `Unimplemented`.
+
 ```yaml
 telemetry:
   enabled: true
   cloud:
     enabled: true
-    endpoint: "monitoring.googleapis.com:443"
+    provider: gcp
+    gcp_project_id: "my-gcp-project"
+  filter:
+    events:
+      exclude:
+        - "agent.user.prompt"
+```
+
+For a generic OTLP collector (such as a local host OpenTelemetry Collector), omit `provider: gcp` and set `endpoint` and `protocol`:
+
+```yaml
+telemetry:
+  enabled: true
+  cloud:
+    enabled: true
+    endpoint: "host.docker.internal:4317"
     protocol: grpc
+    tls:
+      enabled: false
   filter:
     events:
       exclude:
@@ -349,14 +467,15 @@ telemetry:
 
 ### Cloud Forwarding (`telemetry.cloud`)
 
-Settings for forwarding telemetry to a cloud OTLP backend.
+Settings for forwarding telemetry to Google Cloud or a generic OTLP backend.
 
 | Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `enabled` | bool | `true` | Enable cloud forwarding. |
-| `endpoint` | string | — | Cloud OTLP endpoint URL. |
-| `protocol` | string | `grpc` | Transport protocol: `grpc` or `http`. |
-| `provider` | string | — | Cloud provider name (for example `gcp`). |
+| `provider` | string | — | Cloud provider name. Set `gcp` to export via GCP-native SDKs (Cloud Monitoring, Cloud Trace, Cloud Logging); leave unset for generic OTLP export. |
+| `gcp_project_id` | string | — | GCP project ID for GCP-native export and the Hub metrics dashboard. |
+| `endpoint` | string | — | Generic OTLP gRPC collector address (for example `host.docker.internal:4317`). Ignored when `provider` is `gcp`. |
+| `protocol` | string | `grpc` | Transport protocol for generic OTLP export (`grpc` or `http`). |
 | `cloud_logging` | bool | `false` | Send the Scion server's (Hub's) own logs directly to Google Cloud Logging. Read once at server startup; `SCION_CLOUD_LOGGING`, when set (even to `false`), takes precedence over the file. Agents do not use it: the value is carried into the agent's resolved telemetry config (`telemetry.cloud.cloud_logging`) but is not passed to the agent as an environment variable. On a database-backed Hub it cannot be changed through `PUT /api/v1/admin/server-config` (`422 startup_only_key_rejected`). |
 | `headers` | map | — | Additional headers for OTLP export (e.g., `Authorization`). |
 | `tls.enabled` | bool | `true` | Enable TLS for the connection. |
@@ -399,6 +518,34 @@ Controls event filtering, attribute redaction, and sampling.
 | `sampling.rates` | map | `{}` | Per-event-type sampling rate overrides. |
 
 Default redacted attributes: `prompt`, `user.email`, `tool_output`, `tool_input`.
+
+### Usage Ledger Retention (`telemetry.retention`)
+
+Hub-only bounded retention settings for the Track 1 usage ledger (`tokenomics.usage_ledger`). These keys are consumed only by the Hub's single-leader retention sweeper and usage read APIs; they are not forwarded to brokers or agent containers.
+
+Every `*_days` field accepts an explicit `0` to opt into unlimited retention (no automatic deletion for that table). Non-zero values below each table's minimum are rejected on validation.
+
+| Key | Type | Default | Minimum (`0` = unlimited) | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `usage_events_days` | int | `45` | `35` | Retention window in days for `usage_events`. |
+| `hourly_rollups_days` | int | `14` | `1` | Retention window in days for `usage_rollups_hourly`. Also bounds the hourly granularity horizon on scoped usage read APIs. |
+| `daily_rollups_days` | int | `365` | `90` | Retention window in days for `usage_rollups_daily`. Also derives `run_attribution` retention (`max(365, daily_rollups_days)`, or unlimited when `0`). |
+| `scope_counters_days` | int | `90` | `65` | Retention window in days for `usage_scope_counters_daily` (always preserves the current and previous UTC calendar months). |
+| `meter_health_days` | int | `30` | `1` | Retention window in days for closed or abandoned `meter_health` rows (never deletes the current run of a live agent). |
+| `sweep_interval` | string | `"24h"` | `"1m"` | Minimum Go duration between completed retention passes across replicas. |
+| `batch_size` | int | `5000` | `1` (max `50000`) | Maximum rows deleted per transaction batch. |
+
+```yaml
+telemetry:
+  retention:
+    usage_events_days: 45
+    hourly_rollups_days: 14
+    daily_rollups_days: 365
+    scope_counters_days: 90
+    meter_health_days: 30
+    sweep_interval: "24h"
+    batch_size: 5000
+```
 
 ### Resource Attributes (`telemetry.resource`)
 

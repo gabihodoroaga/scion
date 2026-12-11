@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/url"
 	"os"
 	"os/exec"
@@ -38,10 +39,11 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/agenthome"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
-	"github.com/GoogleCloudPlatform/scion/pkg/gcp"
+	"github.com/GoogleCloudPlatform/scion/pkg/envpolicy"
 	"github.com/GoogleCloudPlatform/scion/pkg/projectfs"
 	"github.com/GoogleCloudPlatform/scion/pkg/projectkeys"
 	"github.com/GoogleCloudPlatform/scion/pkg/provision"
+	"github.com/GoogleCloudPlatform/scion/pkg/sciontool/firewallpolicy"
 	stagedsecrets "github.com/GoogleCloudPlatform/scion/pkg/stagedsecrets"
 	"github.com/GoogleCloudPlatform/scion/pkg/util"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/logging"
@@ -61,11 +63,13 @@ type gcsVolumeInfo struct {
 }
 
 // findGCPTelemetryCredentialPath scans the resolved secrets for the well-known
-// GCP telemetry credential file secret and returns the expanded container target
-// path. Returns "" if the secret is not present or is not a file type.
+// hub-scoped GCP telemetry credential file secret and returns the expanded
+// container target path. Returns "" if the secret is not present, is not a
+// file type, or did not come from hub scope (defence in depth against
+// member-controlled telemetry credential injection).
 func findGCPTelemetryCredentialPath(secrets []api.ResolvedSecret, containerHome string) string {
 	for _, s := range secrets {
-		if s.Name == telemetryGCPCredentialsSecretName && s.Type == "file" {
+		if s.Name == telemetryGCPCredentialsSecretName && s.Type == "file" && s.Source == "hub" {
 			return expandTildeTarget(s.Target, containerHome)
 		}
 	}
@@ -98,18 +102,52 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"
 }
 
+// harnessBinaryCheckCmd wraps runLine with a POSIX-sh pre-flight check for
+// bin so a missing harness binary or wrapper fails immediately with a clear
+// error naming the missing path or command (exit 1) instead of a raw shell
+// exit-127 crash, a bogus resume-fallback retry, or a silent drop into a bare
+// shell.
+func harnessBinaryCheckCmd(bin, runLine string) string {
+	if bin == "" {
+		return runLine
+	}
+	qBin := shellQuote(bin)
+	if strings.Contains(bin, "/") {
+		missingMsg := shellQuote("scion: harness command not found: " + bin)
+		notExecMsg := shellQuote("scion: harness command is not executable: " + bin)
+		return fmt.Sprintf(
+			`if [ ! -e %s ]; then printf '%%s\n' %s >&2; (exit 1); elif [ ! -x %s ]; then printf '%%s\n' %s >&2; (exit 1); else %s; fi`,
+			qBin, missingMsg, qBin, notExecMsg, runLine,
+		)
+	}
+	missingMsg := shellQuote("scion: harness binary not found on PATH: " + bin)
+	return fmt.Sprintf(
+		`if ! command -v %s >/dev/null 2>&1; then printf '%%s\n' %s >&2; (exit 1); else %s; fi`,
+		qBin, missingMsg, runLine,
+	)
+}
+
 // buildNoAuthCmdLine returns a shell command string for no-auth mode.
 // The result is embedded directly into the sh -c command line used by the
 // tmux agent window, avoiding a redundant nested sh -c that previously
 // caused the no-auth command to be fed as terminal input instead of
 // running as a standalone command.
+//
+// When noAuthCmd is set, its executable is checked before running so a missing
+// harness binary fails with a clear error naming the binary instead of
+// silently falling through to a bare shell. After noAuthCmd finishes, it execs
+// the user's normal shell (${SHELL:-bash}) rather than hardcoding bare bash.
 func buildNoAuthCmdLine(noAuthMsg, noAuthCmd string) string {
 	if noAuthCmd != "" {
 		msgPart := ""
 		if noAuthMsg != "" {
 			msgPart = fmt.Sprintf("printf '%%s\\n' %s; ", shellQuote(noAuthMsg))
 		}
-		return fmt.Sprintf("%s%s; exec bash", msgPart, noAuthCmd)
+		runLine := fmt.Sprintf(`%s%s; exec "${SHELL:-bash}"`, msgPart, noAuthCmd)
+		if fields := strings.Fields(noAuthCmd); len(fields) > 0 {
+			return harnessBinaryCheckCmd(fields[0], runLine)
+		}
+		return runLine
 	}
 	if noAuthMsg != "" {
 		return fmt.Sprintf("printf '%%s\\n' %s; exec bash", shellQuote(noAuthMsg))
@@ -139,6 +177,33 @@ const resumeFallbackWindowSeconds = 30
 // resumeFallbackNotice is printed to stderr before the fresh start.
 const resumeFallbackNotice = "scion: no resumable session; starting fresh"
 
+// emptyHarnessCmdNotice is printed to stderr when a runtime entrypoint is
+// built from an empty harness command, so the agent window exits non-zero
+// with an explained message instead of a shell syntax error.
+const emptyHarnessCmdNotice = "scion: harness command is empty (provide a task, harness args, or command_args)"
+
+// genericExecForm127Hint is printed to stderr when a single-argv exec-form task
+// containing spaces or shell metacharacters fails with exit code 127.
+const genericExecForm127Hint = `scion: generic harness runs tasks in exec form (no shell); for shell syntax opt in with command.base: ["sh", "-c"] or command_args: ["sh", "-c"]`
+
+// looksLikeShellCommand reports whether s contains whitespace or POSIX shell
+// metacharacters that indicate a shell-form command rather than a single
+// executable name.
+func looksLikeShellCommand(s string) bool {
+	return strings.ContainsAny(s, " \t\n&|;<>$`()*?'\"")
+}
+
+func emptyHarnessCmdLine() string {
+	return fmt.Sprintf("echo %s >&2; (exit 1)", shellQuote(emptyHarnessCmdNotice))
+}
+
+func quotedOrEmptyCmdLine(args []string, refs map[string]string) string {
+	if len(args) == 0 {
+		return emptyHarnessCmdLine()
+	}
+	return quotedArgsLine(args, refs)
+}
+
 // harnessCmdLine builds the shell command line that runs the harness (or
 // the no-auth shell), from the fields shared by every runtime's entrypoint
 // builder: NoAuth/NoAuthMessage/NoAuthCommand, or Harness.GetCommand with
@@ -151,13 +216,34 @@ func harnessCmdLine(cfg RunConfig, opts harnessCmdLineOptions) (cmdLine string, 
 	}
 	if cfg.Harness != nil {
 		harnessArgs := cfg.Harness.GetCommand(cfg.Task, cfg.Resume, cfg.CommandArgs)
+		if len(harnessArgs) == 0 {
+			return emptyHarnessCmdLine(), true
+		}
 		if cfg.Resume && opts.FreshStartOnFailedResume {
 			freshArgs := cfg.Harness.GetCommand(cfg.Task, false, cfg.CommandArgs)
 			if !slices.Equal(harnessArgs, freshArgs) {
-				return resumeFallbackCmdLine(harnessArgs, freshArgs), true
+				line := resumeFallbackCmdLine(harnessArgs, freshArgs)
+				if len(freshArgs) > 0 {
+					return harnessBinaryCheckCmd(harnessArgs[0], line), true
+				}
+				return line, true
 			}
 		}
-		return quotedArgsLine(harnessArgs, nil), true
+		line := quotedOrEmptyCmdLine(harnessArgs, nil)
+		// When a generic exec-form harness runs the raw task string as argv[0],
+		// preserve raw exit 127 and surface a hint when the task contains spaces
+		// or shell metacharacters.
+		if len(harnessArgs) == 1 && cfg.Task != "" && harnessArgs[0] == cfg.Task {
+			if looksLikeShellCommand(cfg.Task) {
+				line = fmt.Sprintf(
+					`%s; scion_rc=$?; if [ "$scion_rc" -eq 127 ]; then printf '%%s\n' %s >&2; fi; (exit "$scion_rc")`,
+					line,
+					shellQuote(genericExecForm127Hint),
+				)
+			}
+			return line, true
+		}
+		return harnessBinaryCheckCmd(harnessArgs[0], line), true
 	}
 	return "", false
 }
@@ -227,10 +313,10 @@ func resumeFallbackCmdLine(resumeArgs, freshArgs []string) string {
 			`[ $(( $(date +%%s) - scion_start )) -lt %d ]; `+
 			`then printf '%%s\n' %s >&2; %s; else (exit "$scion_rc"); fi`,
 		assigns.String(),
-		quotedArgsLine(resumeArgs, refs),
+		quotedOrEmptyCmdLine(resumeArgs, refs),
 		resumeFallbackWindowSeconds,
 		shellQuote(resumeFallbackNotice),
-		quotedArgsLine(freshArgs, refs),
+		quotedOrEmptyCmdLine(freshArgs, refs),
 	)
 }
 
@@ -238,12 +324,49 @@ func resumeFallbackCmdLine(resumeArgs, freshArgs []string) string {
 // recorded to state.HarnessExitCodeFile once it exits. The harness runs as
 // a tmux grandchild, so its exit code is otherwise invisible to the
 // `sciontool init` supervisor (which only sees the sh/container exit
-// code); reading the file lets init report crashes correctly. The whole
+// code); reading the file lets init report crashes correctly. Before that
+// file is written, the last 40 lines of the agent pane are saved to
+// state.HarnessTailFile, so a crash reason can carry the harness's last
+// output; the pane still exists while the wrapper shell runs, so the
+// capture precedes the pane-exited hook that ends the session. The whole
 // wrapper is single-quoted again so tmux's command parser treats it as one
 // word. shellPath is the shell binary to invoke ("sh" or "/bin/sh",
 // depending on what the runtime guarantees is resolvable for argv[0]).
 func tmuxAgentWindowCmd(shellPath, cmdLine string) string {
-	return shellPath + " -c " + shellQuote(cmdLine+"; echo $? > "+state.HarnessExitCodeFile)
+	return shellPath + " -c " + shellQuote(harnessWrapperLine(cmdLine, state.HarnessTailFile, state.HarnessExitCodeFile))
+}
+
+// tmuxAgentWindowCmdForConfig is tmuxAgentWindowCmd with execution-container
+// (shell harness) pane-tail suppression: for the shell harness, the wrapper
+// still records the exit code but never captures the tmux pane tail so
+// credentials printed in the interactive shell cannot leave the container on
+// exit (ptone/scion#8812 §3.4 I1).
+func tmuxAgentWindowCmdForConfig(shellPath, cmdLine string, cfg RunConfig) string {
+	if cfg.Harness != nil && cfg.Harness.Name() == config.ShellHarnessConfigName {
+		return shellPath + " -c " + shellQuote(harnessWrapperLine(cmdLine, "", state.HarnessExitCodeFile))
+	}
+	return tmuxAgentWindowCmd(shellPath, cmdLine)
+}
+
+// harnessWrapperLine is the shell line tmuxAgentWindowCmd runs: cmdLine,
+// then the pane tail saved to tailFile (when tailFile is non-empty), then
+// cmdLine's exit status written to exitCodeFile. The status is kept in
+// scion_hrc right after cmdLine, so a failing or missing tmux never changes
+// the recorded code, and the capture runs in a subshell with umask 077 and
+// its errors discarded, so the pane text (which may hold anything the harness
+// printed) is readable only by the agent user and root. The paths are written
+// unquoted, so they must be plain words (the fixed /tmp paths are); they are
+// parameters only so a test can run the line against temporary files.
+func harnessWrapperLine(cmdLine, tailFile, exitCodeFile string) string {
+	if strings.TrimSpace(cmdLine) == "" {
+		cmdLine = emptyHarnessCmdLine()
+	}
+	if tailFile == "" {
+		return cmdLine + "; scion_hrc=$?; echo $scion_hrc > " + exitCodeFile
+	}
+	return cmdLine + "; scion_hrc=$?; " +
+		`(umask 077; tmux capture-pane -p -J -S -40 -t "$TMUX_PANE" > ` + tailFile + ") 2>/dev/null; " +
+		"echo $scion_hrc > " + exitCodeFile
 }
 
 // QuotedTaskBytes is the number of bytes task adds to the tmux command
@@ -291,6 +414,19 @@ func buildTmuxStartCmd(agentWindowCmd string, end tmuxSessionEnd) string {
 	}
 }
 
+// startCmdContainerPath returns the POSIX container path of the agent-private
+// start command file for the given unixUsername. An empty username defaults to
+// "scion" so the path never collapses to "/home/.scion/start-cmd".
+func startCmdContainerPath(unixUsername string) string {
+	if unixUsername == "" {
+		unixUsername = "scion"
+	}
+	if unixUsername == "root" {
+		return path.Join("/root", state.StartCmdFileRelPath)
+	}
+	return path.Join("/home", unixUsername, state.StartCmdFileRelPath)
+}
+
 // errWorktreeAdminUnresolved is returned when the broker-recorded worktree admin
 // directory for a workspace cannot be resolved from the common git dir's trusted
 // back-links: the start is refused rather than binding git metadata or the
@@ -304,6 +440,7 @@ var errWorktreeAdminUnresolved = errors.New("cannot resolve the broker-recorded 
 // buildCommonRunArgs constructs the common arguments for 'run' command across different runtimes.
 func buildCommonRunArgs(config RunConfig) ([]string, error) {
 	args := []string{"run", "-d", "-i"}
+	withheld := newHookWithheldTracker(config)
 	addArg := func(flag string, values ...string) {
 		for _, v := range values {
 			if flag == "-e" {
@@ -316,17 +453,29 @@ func buildCommonRunArgs(config RunConfig) ([]string, error) {
 			args = append(args, flag, v)
 		}
 	}
-	addEnv := func(name, value string) {
+	addTrackedArgEnv := func(kv string, isWithheld bool) {
+		name, _, _ := strings.Cut(kv, "=")
+		if reservedAgentEnvName(name) {
+			return
+		}
+		args = append(args, "-e", kv)
+		withheld.Record(name, isWithheld)
+	}
+	addTrackedEnv := func(name, value string, isWithheld bool) {
 		if value != "" {
-			addArg("-e", fmt.Sprintf("%s=%s", name, value))
+			addTrackedArgEnv(fmt.Sprintf("%s=%s", name, value), isWithheld)
 		}
 	}
+	addEnv := func(name, value string) {
+		addTrackedEnv(name, value, false)
+	}
 
+	volRefuse := volumeEnvRefuser(config.GitHubTokenInstallationOnly)
 	expandPath := func(path string, isTarget bool) string {
 		if !isTarget {
-			return expandHostSource(path)
+			return expandHostSource(path, volRefuse)
 		}
-		expanded := expandVolumeEnv(path)
+		expanded := expandVolumeEnv(path, volRefuse)
 		if strings.HasPrefix(expanded, "~/") {
 			return filepath.Join(util.GetHomeDir(config.UnixUsername), expanded[2:])
 		}
@@ -364,19 +513,20 @@ func buildCommonRunArgs(config RunConfig) ([]string, error) {
 	addVolume := func(v api.VolumeMount) {
 		tgt := expandPath(v.Target, true)
 
-		if v.Type == "gcs" {
+		switch RealizeVolume(v, config.RuntimeName) {
+		case RealizeFUSE:
 			// Do not register as docker bind mount
-			cmd := fmt.Sprintf("mkdir -p %q && gcsfuse ", tgt)
+			cmd := fmt.Sprintf("mkdir -p %s && gcsfuse ", shellQuote(tgt))
 			if v.Prefix != "" {
-				cmd += fmt.Sprintf("--only-dir %q ", v.Prefix)
+				cmd += fmt.Sprintf("--only-dir %s ", shellQuote(v.Prefix))
 			}
 			if v.Mode != "" {
-				cmd += fmt.Sprintf("-o %q ", v.Mode)
+				cmd += fmt.Sprintf("-o %s ", shellQuote(v.Mode))
 			}
 			// Add implicit dirs for better compatibility with folder structures created via UI/API
 			cmd += "--implicit-dirs "
 
-			cmd += fmt.Sprintf("%q %q", v.Bucket, tgt)
+			cmd += fmt.Sprintf("%s %s", shellQuote(v.Bucket), shellQuote(tgt))
 			fuseMounts = append(fuseMounts, cmd)
 
 			gcsVolumes = append(gcsVolumes, gcsVolumeInfo{
@@ -386,41 +536,68 @@ func buildCommonRunArgs(config RunConfig) ([]string, error) {
 				Prefix: v.Prefix,
 			})
 			return
-		}
 
-		src := expandPath(v.Source, false)
-		if _, exists := volumeMap[tgt]; exists {
-			// Already mounted (for example the workspace, checked on its
-			// own path); registerMount below would not add this one.
-			return
-		}
-		// No configured volume may reach a Runtime Broker control path,
-		// read-only or not (checkConfiguredVolumeSource). Agents' own
-		// directories under ~/.scion/project-configs hold state the host
-		// relies on; no configured volume may mount them either
-		// (checkVolumeSource).
-		if err := checkConfiguredVolumeSource(src); err != nil {
+		case RealizeUnsupported, RealizeCSI:
 			if volumeErr == nil {
-				volumeErr = err
+				volumeErr = newLaunchFailure(
+					api.LaunchCodeUnsupportedVolumeType,
+					api.LaunchStepLaunching,
+					"",
+					unsupportedVolumeTypeError(-1, v, config.RuntimeName),
+				)
 			}
 			return
-		}
-		if err := checkVolumeSource(src, v.ReadOnly); err != nil {
-			if volumeErr == nil {
-				volumeErr = err
+
+		case RealizeNamed:
+			src := expandPath(v.Source, false)
+			if _, exists := volumeMap[tgt]; exists {
+				return
 			}
-			return
-		}
-		// The entry is a user-owned Mount realized as a bind mount.
-		realized, err := realizeUserVolume(src, tgt, v.ReadOnly, projectfs.RuntimeBind)
-		if err != nil {
-			if volumeErr == nil {
-				volumeErr = err
+			realized, err := realizeUserVolume(src, tgt, v.ReadOnly, projectfs.RuntimeBind)
+			if err != nil {
+				if volumeErr == nil {
+					volumeErr = err
+				}
+				return
 			}
+			registerMount(realized.Source, realized.Target, realized.ReadOnly, false)
 			return
+
+		case RealizeHostBind:
+			src := expandPath(v.Source, false)
+			if _, exists := volumeMap[tgt]; exists {
+				// Already mounted (for example the workspace, checked on its
+				// own path); registerMount below would not add this one.
+				return
+			}
+			// No configured volume may reach a Runtime Broker control path,
+			// read-only or not (checkConfiguredVolumeSource). Agents' own
+			// directories under ~/.scion/project-configs hold state the host
+			// relies on; no configured volume may mount them either
+			// (checkVolumeSource).
+			if err := checkConfiguredVolumeSource(src, v.ReadOnly); err != nil {
+				if volumeErr == nil {
+					volumeErr = err
+				}
+				return
+			}
+			if err := checkVolumeSource(src, v.ReadOnly); err != nil {
+				if volumeErr == nil {
+					volumeErr = err
+				}
+				return
+			}
+			// The entry is a user-owned Mount realized as a bind mount.
+			realized, err := realizeUserVolume(src, tgt, v.ReadOnly, projectfs.RuntimeBind)
+			if err != nil {
+				if volumeErr == nil {
+					volumeErr = err
+				}
+				return
+			}
+			// Generic volumes from config should NOT overwrite already registered mounts (like workspace)
+			registerMount(realized.Source, realized.Target, realized.ReadOnly, false)
 		}
-		// Generic volumes from config should NOT overwrite already registered mounts (like workspace)
-		registerMount(realized.Source, realized.Target, realized.ReadOnly, false)
 	}
 
 	addArg("--name", config.Name)
@@ -779,11 +956,11 @@ func buildCommonRunArgs(config RunConfig) ([]string, error) {
 		}
 		// Call GetEnv for non-auth env vars (system prompt, agent name, etc.)
 		for k, v := range config.Harness.GetEnv(config.Name, config.HomeDir, config.UnixUsername) {
-			addEnv(k, v)
+			addTrackedEnv(k, v, isHarnessTemplateEnvKey(k))
 		}
 		if config.TelemetryEnabled {
 			for k, v := range config.Harness.GetTelemetryEnv() {
-				addEnv(k, v)
+				addTrackedEnv(k, v, false)
 			}
 		}
 	}
@@ -830,16 +1007,16 @@ func buildCommonRunArgs(config RunConfig) ([]string, error) {
 			// (ptone/scion#3155), never template or user env.
 			continue
 		}
-		if parts[0] == MetadataInterceptionEnvVar {
+		if parts[0] == MetadataInterceptionEnvVar || parts[0] == MetadataInterceptionSourceEnvVar {
 			// Runtime-owned: set below from config.MetadataInterception.
 			continue
 		}
 		if len(parts) == 2 {
-			addArg("-e", fmt.Sprintf("%s=%s", parts[0], parts[1]))
+			addTrackedArgEnv(fmt.Sprintf("%s=%s", parts[0], parts[1]), withheld.IsConfigHC(parts[0]))
 		} else if !util.IsAgentRefusedHostEnvName(e) {
 			// A bare name makes the container CLI copy the value from
 			// this process's env; names refused for agents never are.
-			addArg("-e", e)
+			addTrackedArgEnv(e, withheld.IsConfigHC(e))
 		}
 	}
 
@@ -857,10 +1034,10 @@ func buildCommonRunArgs(config RunConfig) ([]string, error) {
 		if s.Type != "environment" && s.Type != "" {
 			continue
 		}
-		if _, collides := envKeys[s.Target]; collides || s.Target == SupplementalGIDsEnvVar || s.Target == MetadataInterceptionEnvVar || reservedAgentEnvName(s.Target) {
+		if _, collides := envKeys[s.Target]; collides || s.Target == SupplementalGIDsEnvVar || s.Target == MetadataInterceptionEnvVar || s.Target == MetadataInterceptionSourceEnvVar || reservedAgentEnvName(s.Target) {
 			continue
 		}
-		addArg("-e", fmt.Sprintf("%s=%s", s.Target, s.Value))
+		addTrackedArgEnv(fmt.Sprintf("%s=%s", s.Target, s.Value), false)
 	}
 
 	// Dev-mode binary override: if SCION_DEV_BINARIES points to a local
@@ -959,20 +1136,42 @@ func buildCommonRunArgs(config RunConfig) ([]string, error) {
 		}
 	}
 
-	// Add NET_ADMIN capability for iptables-based metadata server interception,
-	// and tell sciontool whether that interception is required. The marker
-	// always comes from config.MetadataInterception, never from config.Env, a
-	// secret or the template fallback (all of which skip this key), so it
-	// cannot disagree with the capability. The Apple runtime drops --cap-add
-	// (stripUnsupportedAppleFlags), so it never reports the interception as
-	// required.
-	if config.MetadataInterception {
-		addArg("--cap-add", "NET_ADMIN")
+	// Project SSH git key delivery (design §3.9.4, D10(a)): bind-mount the
+	// broker-host tmpfs staging directory read-only and mount an in-container
+	// tmpfs at k8sMemDir (/run/scion/mem). sciontool init copies the key files
+	// from SCION_GIT_SSH_SOURCE_DIR into SCION_GIT_SSH_DIR (in /run/scion/mem)
+	// so key bytes never enter argv or container env. Both env vars are
+	// runtime-owned and emitted directly after addArg's reservedAgentEnvName filter.
+	if config.gitSSHHostStagingDir != "" {
+		addArg("-v", config.gitSSHHostStagingDir+":"+containerGitSSHSourceDir+":ro")
+		addArg("--mount", "type=tmpfs,destination="+k8sMemDir)
+		addArg("--label", labelGitSSHStagingDir+"="+config.gitSSHHostStagingDir)
+		args = append(args,
+			"-e", stagedsecrets.GitSSHSourceDirEnv+"="+containerGitSSHSourceDir,
+			"-e", stagedsecrets.GitSSHDirEnv+"="+containerGitSSHDir,
+		)
 	}
+
+	// Tell sciontool whether runtime-managed metadata interception is required.
+	// The agent container itself receives no NET_ADMIN capability; the runtime
+	// installs the iptables rules from a short-lived setup container sharing
+	// the agent's network namespace. Both markers always come from
+	// config.MetadataInterception, never from config.Env, a secret or the
+	// template fallback. The Apple runtime does not run the setup container,
+	// so it never reports interception as required.
 	if config.MetadataInterception && config.RuntimeName != appleContainerRuntimeName {
-		addArg("-e", MetadataInterceptionEnvVar+"="+MetadataInterceptionRequired)
+		addTrackedArgEnv(MetadataInterceptionEnvVar+"="+MetadataInterceptionRequired, false)
+		addTrackedArgEnv(MetadataInterceptionSourceEnvVar+"="+MetadataInterceptionSourceRuntime, false)
 	} else {
-		addArg("-e", MetadataInterceptionEnvVar+"="+MetadataInterceptionOff)
+		addTrackedArgEnv(MetadataInterceptionEnvVar+"="+MetadataInterceptionOff, false)
+	}
+
+	// Drop CAP_NET_RAW on Docker and Podman agent containers as defense in
+	// depth: agents do not require raw sockets, and removing this unneeded
+	// default capability restricts raw packet access across all metadata and
+	// network modes. Apple Container does not accept --cap-drop flags.
+	if config.RuntimeName == "docker" || config.RuntimeName == "podman" {
+		addArg("--cap-drop", "NET_RAW")
 	}
 
 	// Add extra /etc/hosts entries (e.g. for host.docker.internal on Linux)
@@ -989,19 +1188,22 @@ func buildCommonRunArgs(config RunConfig) ([]string, error) {
 		}
 	}
 
-	// LabelBindSources is the broker's own record of the binds: no other
-	// label source may set it.
+	// LabelBindSources, LabelRunDeadline, and labelGitSSHStagingDir are
+	// broker-owned runtime metadata: no caller label/annotation source may set or spoof them.
 	for k, v := range config.Labels {
-		if k == LabelBindSources {
+		if k == LabelBindSources || k == api.LabelRunDeadline || k == labelGitSSHStagingDir {
 			continue
 		}
 		addArg("--label", fmt.Sprintf("%s=%s", k, v))
 	}
 	for k, v := range config.Annotations {
-		if k == LabelBindSources {
+		if k == LabelBindSources || k == api.LabelRunDeadline || k == labelGitSSHStagingDir {
 			continue
 		}
 		addArg("--label", fmt.Sprintf("%s=%s", k, v))
+	}
+	if !config.RunDeadline.IsZero() {
+		addArg("--label", api.LabelRunDeadline+"="+config.RunDeadline.UTC().Format(time.RFC3339))
 	}
 
 	// Phase 5: Standard project labels
@@ -1035,30 +1237,47 @@ func buildCommonRunArgs(config RunConfig) ([]string, error) {
 	// running the harness, add a "shell" window, and attach (Docker/Podman
 	// provide PID 1 a TTY). See tmuxAgentWindowCmd/buildTmuxStartCmd for the
 	// shared definition across runtimes.
-	agentWindowCmd := tmuxAgentWindowCmd("sh", cmdLine)
+	agentWindowCmd := tmuxAgentWindowCmdForConfig("sh", cmdLine, config)
 	tmuxCmd := buildTmuxStartCmd(agentWindowCmd, tmuxAttachSession)
 
 	if len(fuseMounts) > 0 {
-		// Pass tmuxCmd via env var to avoid double-shell quoting issues.
-		// The env var value is set by Docker/Podman without shell
-		// interpretation, then safely expanded by sh via "$SCION_START_CMD".
-		// Must be added before the image name — Docker/Podman require all
-		// flags before the image argument.
-		addArg("-e", fmt.Sprintf("SCION_START_CMD=%s", tmuxCmd))
+		// Write tmuxCmd to an agent-private file under the agent's home dir and
+		// pass only its container path in SCION_START_CMD so the command text
+		// never enters the container environment. Must be added before the
+		// image name — Docker/Podman require all flags before the image argument.
+		startCmdPath := startCmdContainerPath(config.UnixUsername)
+		if config.HomeDir != "" {
+			if agentHome == nil {
+				return nil, fmt.Errorf("open agent home %s for start command file: unavailable", config.HomeDir)
+			}
+			if err := agentHome.MkdirAll(".scion", 0o755); err != nil {
+				return nil, fmt.Errorf("create .scion directory for start command file: %w", err)
+			}
+			if err := agentHome.WriteFile(state.StartCmdFileRelPath, []byte(tmuxCmd+"\n"), 0o600); err != nil {
+				return nil, fmt.Errorf("write start command file: %w", err)
+			}
+		}
+		addTrackedArgEnv(fmt.Sprintf("%s=%s", state.StartCmdEnvVar, startCmdPath), false)
 	}
 
-	// The template env fallback (ptone/scion#4524) is the LAST env step:
-	// only keys no source above emitted, never a suppressed key. Docker
-	// keeps the last -e for a key, so nothing may be added after this.
+	// The template env fallback (ptone/scion#4524) is the LAST user/template
+	// env step: only keys no source above emitted, never a suppressed key.
 	for _, e := range FallbackEnvEntries(config.FallbackEnv, config.SuppressedFallbackKeys, envKeysOfArgs(args)) {
-		addArg("-e", e)
+		addTrackedArgEnv(e, false)
+	}
+
+	// Emit the runtime-owned hook-withheld marker last, after every other env
+	// source (which addTrackedArgEnv filters through reservedAgentEnvName),
+	// derived directly from the winning provenance of the entries emitted above.
+	if marker := withheld.Marker(); marker != "" {
+		args = append(args, "-e", envpolicy.HookWithheldEnvVar+"="+marker)
 	}
 
 	args = append(args, config.Image)
 
 	if len(fuseMounts) > 0 {
 		mountCmds := strings.Join(fuseMounts, " && ")
-		wrapped := fmt.Sprintf(`%s && exec sh -c "$SCION_START_CMD"`, mountCmds)
+		wrapped := fmt.Sprintf("%s && %s", mountCmds, state.FUSEStartCmdExecSuffix)
 		args = append(args, "sh", "-c", wrapped)
 	} else {
 		args = append(args, "sh", "-c", tmuxCmd)
@@ -1675,71 +1894,68 @@ func mkdirUnderHome(home *agenthome.Home, rel string) {
 	_ = home.MkdirAll(rel, 0755)
 }
 
-// resolveContainerID maps an agent identifier (slug, name, or partial
+// ErrAmbiguousContainerID is returned when a container ID prefix matches more
+// than one container in a runtime's listing.
+var ErrAmbiguousContainerID = errors.New("ambiguous container ID prefix")
+
+// resolveContainerID maps an agent identifier (slug, name, or unique partial
 // container ID) to the authoritative container ID used by the runtime.
 // When no match is found the original id is returned so callers can fall
 // back to the raw value (which may itself be a valid container name).
-func resolveContainerID(agents []api.AgentInfo, id string) string {
-	if agent := findContainerAgent(agents, id); agent != nil {
-		return agent.ContainerID
-	}
-	return id
-}
-
-func findContainerAgent(agents []api.AgentInfo, id string) *api.AgentInfo {
-	for i := range agents {
-		agent := &agents[i]
-		if agent.ContainerID == id ||
-			(len(id) >= 12 && strings.HasPrefix(agent.ContainerID, id)) ||
-			(len(agent.ContainerID) >= 12 && strings.HasPrefix(id, agent.ContainerID)) ||
-			agent.Name == id || agent.Name == "/"+id || strings.TrimPrefix(agent.Name, "/") == id {
-			return agent
-		}
-	}
-	return nil
-}
-
-func syncGCSVolumes(ctx context.Context, encoded string, direction SyncDirection) error {
-	decoded, err := base64.StdEncoding.DecodeString(encoded)
+// Returns an error wrapping ErrAmbiguousContainerID if id is an ambiguous
+// container ID prefix matching multiple containers.
+func resolveContainerID(agents []api.AgentInfo, id string) (string, error) {
+	agent, err := findContainerAgent(agents, id)
 	if err != nil {
-		return fmt.Errorf("failed to decode gcs volume info: %w", err)
+		return "", err
 	}
+	if agent != nil {
+		return agent.ContainerID, nil
+	}
+	return id, nil
+}
 
-	var volumes []gcsVolumeInfo
-	if err := json.Unmarshal(decoded, &volumes); err != nil {
-		return fmt.Errorf("failed to parse gcs volume info: %w", err)
+// findContainerAgent looks up an agent in agents by id:
+//  1. Exact ContainerID match (wins even if another container shares a prefix).
+//  2. Exact Name match (with or without a leading '/').
+//  3. Unique forward prefix match on ContainerID (len(id) >= 12); returns
+//     ErrAmbiguousContainerID if multiple containers share the prefix.
+//
+// Reverse prefix matching (stored ContainerID being a prefix of id) is not
+// performed: Docker and Podman list with --no-trunc (full 64-char IDs) and
+// Apple Container lists full configuration IDs.
+func findContainerAgent(agents []api.AgentInfo, id string) (*api.AgentInfo, error) {
+	if id == "" {
+		return nil, nil
 	}
-
-	for _, volume := range volumes {
-		if volume.Source == "" {
-			continue
-		}
-		// volume.Source is read back from a persisted label on every sync,
-		// not just checked once when the agent started: validate it the
-		// same way every other workspace source is, since nothing upstream
-		// of this decode re-derives or re-checks it. No per-project root is
-		// available at this call site, so only the universal floors apply
-		// (refusing '/', $HOME, ~/.scion outside its own allow list, and
-		// the other critical-system-path and ancestor refusals).
-		resolvedSource, err := ValidateWorkspaceSource(volume.Source, "")
-		if err != nil {
-			return fmt.Errorf("invalid GCS volume source: %w", err)
-		}
-		volume.Source = resolvedSource
-		switch direction {
-		case SyncTo:
-			if err := gcp.SyncToGCS(ctx, volume.Source, volume.Bucket, volume.Prefix); err != nil {
-				return fmt.Errorf("failed to sync to GCS: %w", err)
-			}
-		case SyncFrom:
-			if err := gcp.SyncFromGCS(ctx, volume.Bucket, volume.Prefix, volume.Source); err != nil {
-				return fmt.Errorf("failed to sync from GCS: %w", err)
-			}
-		default:
-			return fmt.Errorf("sync direction must be specified for GCS volumes")
+	for i := range agents {
+		if agents[i].ContainerID == id {
+			return &agents[i], nil
 		}
 	}
-	return nil
+	for i := range agents {
+		name := agents[i].Name
+		if name == id || name == "/"+id || strings.TrimPrefix(name, "/") == id {
+			return &agents[i], nil
+		}
+	}
+	if len(id) >= 12 {
+		var match *api.AgentInfo
+		matches := 0
+		for i := range agents {
+			if strings.HasPrefix(agents[i].ContainerID, id) {
+				match = &agents[i]
+				matches++
+			}
+		}
+		if matches == 1 {
+			return match, nil
+		}
+		if matches > 1 {
+			return nil, fmt.Errorf("%w %q: matches %d containers", ErrAmbiguousContainerID, id, matches)
+		}
+	}
+	return nil, nil
 }
 
 func appendContainerResourceArgs(args []string, resources *api.ResourceSpec) ([]string, error) {
@@ -1768,6 +1984,74 @@ func appendContainerResourceArgs(args []string, resources *api.ResourceSpec) ([]
 		args = append(args, "--cpus", util.FormatCPU(cores))
 	}
 	return args, nil
+}
+
+// appendContainerGoRuntimeEnvArgs appends -e GOMAXPROCS=<N> and -e
+// GOMEMLIMIT=<M>MiB derived from resources.Limits for Docker and Podman
+// containers, matching Kubernetes's appendGoRuntimeEnvFromLimits semantics.
+//
+// Each variable is added only when its limit is set and no -e/--env flag in
+// args or existingArgs already sets that name, so explicit agent/template env
+// (such as GOMEMLIMIT=off or a custom GOMAXPROCS) always wins.
+func appendContainerGoRuntimeEnvArgs(args []string, resources *api.ResourceSpec, existingArgs []string) []string {
+	if resources == nil {
+		return args
+	}
+	present := collectContainerEnvKeys(args, existingArgs)
+
+	if resources.Limits.CPU != "" {
+		if _, ok := present["GOMAXPROCS"]; !ok {
+			if cores, err := util.ParseCPU(resources.Limits.CPU); err == nil && cores > 0 {
+				procs := math.Ceil(cores)
+				if procs >= 1 && procs <= math.MaxInt32 {
+					args = append(args, "-e", fmt.Sprintf("GOMAXPROCS=%d", int64(procs)))
+				}
+			}
+		}
+	}
+
+	if resources.Limits.Memory != "" {
+		if _, ok := present["GOMEMLIMIT"]; !ok {
+			if bytes, err := util.ParseMemory(resources.Limits.Memory); err == nil && bytes > 0 {
+				mib := (bytes / 100 * goMemLimitPercent) / (1 << 20)
+				if mib > 0 {
+					args = append(args, "-e", fmt.Sprintf("GOMEMLIMIT=%dMiB", mib))
+				}
+			}
+		}
+	}
+
+	return args
+}
+
+// collectContainerEnvKeys returns the set of environment variable names
+// already specified via -e / --env flags across the provided arg slices.
+func collectContainerEnvKeys(argSlices ...[]string) map[string]struct{} {
+	present := make(map[string]struct{})
+	for _, slice := range argSlices {
+		for i := 0; i < len(slice); i++ {
+			a := slice[i]
+			switch {
+			case (a == "-e" || a == "--env") && i+1 < len(slice):
+				i++
+				key, _, _ := strings.Cut(slice[i], "=")
+				if key != "" {
+					present[key] = struct{}{}
+				}
+			case strings.HasPrefix(a, "--env="):
+				key, _, _ := strings.Cut(strings.TrimPrefix(a, "--env="), "=")
+				if key != "" {
+					present[key] = struct{}{}
+				}
+			case strings.HasPrefix(a, "-e="):
+				key, _, _ := strings.Cut(strings.TrimPrefix(a, "-e="), "=")
+				if key != "" {
+					present[key] = struct{}{}
+				}
+			}
+		}
+	}
+	return present
 }
 
 // runtimeLog returns the structured logger for the runtime subsystem.
@@ -2152,14 +2436,17 @@ func expandTildeTarget(target, containerHome string) string {
 	return target
 }
 
-// ForceHostNetworkEnvVar, when set to a non-empty value in the broker's
-// environment, forces colocated Docker agents back onto host networking. It is
-// the escape hatch that reverts to the pre-bridge behavior without a redeploy.
+// ForceHostNetworkEnvVar, when set to a truthy boolean value in the broker's
+// environment (see util.ParseBoolEnv), forces colocated Docker agents back onto
+// host networking. It is the escape hatch that reverts to the pre-bridge
+// behavior without a redeploy.
 const ForceHostNetworkEnvVar = "SCION_FORCE_HOST_NETWORK"
 
-// forceHostNetworking reports whether the host-networking escape hatch is set.
-func forceHostNetworking() bool {
-	return os.Getenv(ForceHostNetworkEnvVar) != ""
+// ForceHostNetworking reports whether the SCION_FORCE_HOST_NETWORK escape hatch
+// is enabled. It parses the variable as a boolean via util.ParseBoolEnv
+// (defaulting to false when unset, empty, falsy, or unrecognized).
+func ForceHostNetworking() bool {
+	return util.ParseBoolEnv(ForceHostNetworkEnvVar, false)
 }
 
 // ResolveHostNetworking reports whether a container should use host networking
@@ -2169,7 +2456,7 @@ func forceHostNetworking() bool {
 // rewrites any bridge hostnames back to localhost in the env map. This avoids
 // the need for the server to bind to 0.0.0.0.
 //
-// When the SCION_FORCE_HOST_NETWORK escape hatch is set, host networking is
+// When the SCION_FORCE_HOST_NETWORK escape hatch is enabled, host networking is
 // forced for any runtime whenever a hub endpoint is configured, reverting to
 // the legacy behavior.
 //
@@ -2188,7 +2475,7 @@ func ResolveHostNetworking(runtimeName string, env map[string]string) string {
 	// any runtime, so a deployment can revert to the legacy behavior without a
 	// redeploy. Runtime-agnostic, so evaluated before the Docker-only endpoint
 	// heuristics below.
-	if forceHostNetworking() {
+	if ForceHostNetworking() {
 		rewriteBridgeHostToLocalhost(env)
 		return "host"
 	}
@@ -2425,29 +2712,13 @@ func resolvedAuthEnvEntries(ra *api.ResolvedAuth, taken func(name string) bool) 
 // more for its init firewall check; this assumes they are deterministic and
 // side-effect free, as every in-tree harness is.
 func harnessEnvEntries(cfg RunConfig, agentHome string) []string {
-	if cfg.Harness == nil {
+	sourced := harnessEnvEntriesWithSource(cfg, agentHome)
+	if len(sourced) == 0 {
 		return nil
 	}
-	env := make(map[string]string)
-	add := func(src map[string]string) {
-		for k, v := range src {
-			if v != "" {
-				env[k] = v
-			}
-		}
-	}
-	add(cfg.Harness.GetEnv(cfg.Name, agentHome, cfg.UnixUsername))
-	if cfg.TelemetryEnabled {
-		add(cfg.Harness.GetTelemetryEnv())
-	}
-	names := make([]string, 0, len(env))
-	for k := range env {
-		names = append(names, k)
-	}
-	slices.Sort(names)
-	entries := make([]string, 0, len(names))
-	for _, k := range names {
-		entries = append(entries, k+"="+env[k])
+	entries := make([]string, 0, len(sourced))
+	for _, e := range sourced {
+		entries = append(entries, e.Key+"="+e.Value)
 	}
 	return entries
 }
@@ -2532,7 +2803,12 @@ const stagedSecretWarnThreshold = 100 * 1024
 // (stagedsecrets.ResolvedAuthStagedEnvVar). Each runtime drops it where it
 // assembles the container environment.
 func reservedAgentEnvName(name string) bool {
-	return name == stagedsecrets.HubTokenStagedEnvVar || name == stagedsecrets.ResolvedAuthStagedEnvVar
+	return name == stagedsecrets.HubTokenStagedEnvVar ||
+		name == stagedsecrets.ResolvedAuthStagedEnvVar ||
+		name == stagedsecrets.GitSSHDirEnv ||
+		name == stagedsecrets.GitSSHSourceDirEnv ||
+		name == envpolicy.HookWithheldEnvVar ||
+		strings.HasPrefix(name, firewallpolicy.EnvPrefix)
 }
 
 // dropReservedAgentEnv deletes the reservedAgentEnvName entries from an
@@ -2560,7 +2836,7 @@ func prepareStagedSecretEnv(config *RunConfig, hubToken string) error {
 }
 
 // stagedExtras is what a runtime stages in the blob besides the resolved
-// file and variable secrets. Only the Cloud Run runtime sets any of it.
+// file secrets. Only the Cloud Run runtime sets any of it.
 type stagedExtras struct {
 	// HubToken is the agent's hub-issued credential (Staged.HubToken).
 	HubToken string
@@ -2651,7 +2927,7 @@ func (l envSizeLimit) unit() string {
 // flag). Keys this function adds itself (SCION_STAGED_SECRETS,
 // SCION_OTEL_GCP_CREDENTIALS) and any reservedKeys the runtime sets after
 // config.Env are treated the same way, so no env name is emitted twice.
-// File and variable secrets go into the SCION_STAGED_SECRETS blob via
+// File secrets go into the SCION_STAGED_SECRETS blob via
 // prepareContainerSecretEnv, which sciontool init writes out in the
 // container.
 //
@@ -2701,7 +2977,7 @@ func applyStagedSecretsToEnvExtras(config *RunConfig, limit envSizeLimit, extras
 			if extras.HubToken != "" {
 				carries = "; it also carries the agent's hub credential"
 			}
-			return nil, sizes, fmt.Errorf("file/variable secrets do not fit: %s is %d bytes, over the %d-byte limit for one %s on this runtime (largest secret: %q%s)",
+			return nil, sizes, fmt.Errorf("file secrets do not fit: %s is %d bytes, over the %d-byte limit for one %s on this runtime (largest secret: %q%s)",
 				stagedsecrets.EnvVar, limit.size(key, val), limit.maxBytes, limit.unit(), largestStagedSecretName(config.ResolvedSecrets), carries)
 		}
 	}
@@ -2754,7 +3030,7 @@ func applyStagedSecretsToEnvExtras(config *RunConfig, limit envSizeLimit, extras
 // Field classes of the staged blob, as named in logs and oversize errors.
 const (
 	stagedClassHubToken       = "hub credential"
-	stagedClassFileSecrets    = "file and variable secrets"
+	stagedClassFileSecrets    = "file secrets"
 	stagedClassHarnessSecrets = "harness secrets"
 	stagedClassResolvedAuth   = "resolved auth"
 )
@@ -2788,7 +3064,7 @@ func measureStaged(staged stagedsecrets.Staged) (stagedSizes, error) {
 	if s.HubToken, err = size(stagedsecrets.Staged{HubToken: staged.HubToken}); err != nil {
 		return stagedSizes{}, err
 	}
-	if s.FileSecrets, err = size(stagedsecrets.Staged{FileSecrets: staged.FileSecrets, VariableSecrets: staged.VariableSecrets}); err != nil {
+	if s.FileSecrets, err = size(stagedsecrets.Staged{FileSecrets: staged.FileSecrets}); err != nil {
 		return stagedSizes{}, err
 	}
 	if s.HarnessSecrets, err = size(stagedsecrets.Staged{HarnessSecrets: staged.HarnessSecrets}); err != nil {
@@ -2815,12 +3091,12 @@ func (s stagedSizes) largestClass() string {
 	return class
 }
 
-// largestStagedSecretName returns the name of the largest file or variable
-// secret, i.e. the one most responsible for an oversized staged blob.
+// largestStagedSecretName returns the name of the largest file secret,
+// i.e. the one most responsible for an oversized staged blob.
 func largestStagedSecretName(secrets []api.ResolvedSecret) string {
 	name, size := "", -1
 	for _, s := range secrets {
-		if s.Type != "file" && s.Type != "variable" {
+		if s.Type != "file" {
 			continue
 		}
 		if len(s.Value) > size {
@@ -2830,9 +3106,9 @@ func largestStagedSecretName(secrets []api.ResolvedSecret) string {
 	return name
 }
 
-// serializeSecrets collects file and variable secrets into a single JSON blob,
+// serializeSecrets collects file secrets into a single JSON blob,
 // base64-encodes it, and returns the encoded string suitable for injection as
-// an environment variable. Returns "" when there are no file or variable secrets.
+// an environment variable. Returns "" when there are no file secrets.
 // The containerHome parameter is used to expand ~/ prefixes in file target paths.
 func serializeSecrets(containerHome string, secrets []api.ResolvedSecret) (string, error) {
 	return serializeStaged(containerHome, secrets, "")
@@ -2840,12 +3116,12 @@ func serializeSecrets(containerHome string, secrets []api.ResolvedSecret) (strin
 
 // serializeStaged is serializeSecrets that also carries hubToken in the
 // blob's dedicated HubToken field when it is non-empty; the blob is then
-// produced even with no file or variable secrets.
+// produced even with no file secrets.
 func serializeStaged(containerHome string, secrets []api.ResolvedSecret, hubToken string) (string, error) {
 	return encodeStaged(buildStaged(containerHome, secrets, stagedExtras{HubToken: hubToken}))
 }
 
-// buildStaged collects the file and variable secrets and the extras into
+// buildStaged collects the file secrets and the extras into
 // the staged blob's structure.
 func buildStaged(containerHome string, secrets []api.ResolvedSecret, extras stagedExtras) stagedsecrets.Staged {
 	staged := stagedsecrets.Staged{HubToken: extras.HubToken, HarnessSecrets: extras.HarnessSecrets, ResolvedAuthEnv: extras.ResolvedAuthEnv}
@@ -2884,23 +3160,12 @@ func buildStaged(containerHome string, secrets []api.ResolvedSecret, extras stag
 		}
 	}
 
-	// Collect variable secrets.
-	for _, s := range secrets {
-		if s.Type != "variable" {
-			continue
-		}
-		if staged.VariableSecrets == nil {
-			staged.VariableSecrets = make(map[string]string)
-		}
-		staged.VariableSecrets[s.Target] = s.Value
-	}
-
 	return staged
 }
 
 // stagedIsEmpty reports whether staged carries nothing, so no blob is set.
 func stagedIsEmpty(staged stagedsecrets.Staged) bool {
-	return len(staged.FileSecrets) == 0 && len(staged.VariableSecrets) == 0 &&
+	return len(staged.FileSecrets) == 0 &&
 		staged.HubToken == "" && len(staged.HarnessSecrets) == 0 && len(staged.ResolvedAuthEnv) == 0
 }
 
@@ -3004,18 +3269,369 @@ func nfsOwnerIDs(uid, gid int) (int, int) {
 const SupplementalGIDsEnvVar = "SCION_SUPPLEMENTAL_GIDS"
 
 // MetadataInterceptionEnvVar tells sciontool inside a Docker/Podman agent
-// whether the in-container GCP metadata interception is required
-// (MetadataInterceptionRequired) or not (MetadataInterceptionOff). It is set
-// only by buildCommonRunArgs, from RunConfig.MetadataInterception, the same
-// field that grants NET_ADMIN; template, user and secret values are dropped.
-// Mirrored in pkg/sciontool/metadata (InterceptionEnvVar).
-const MetadataInterceptionEnvVar = "SCION_METADATA_INTERCEPTION"
-
-// Values of MetadataInterceptionEnvVar.
+// whether GCP metadata interception is required (MetadataInterceptionRequired)
+// or not (MetadataInterceptionOff). MetadataInterceptionSourceEnvVar records
+// that the runtime installs the rules from a short-lived setup container
+// (MetadataInterceptionSourceRuntime). Both are set only by buildCommonRunArgs
+// from RunConfig.MetadataInterception; template, user and secret values are
+// dropped. Mirrored in pkg/sciontool/metadata.
 const (
-	MetadataInterceptionRequired = "required"
-	MetadataInterceptionOff      = "off"
+	MetadataInterceptionEnvVar        = "SCION_METADATA_INTERCEPTION"
+	MetadataInterceptionRequired      = "required"
+	MetadataInterceptionOff           = "off"
+	MetadataInterceptionSourceEnvVar  = "SCION_METADATA_INTERCEPTION_SOURCE"
+	MetadataInterceptionSourceRuntime = "runtime"
 )
+
+const (
+	netnsSetupLabelKey   = "scion.netns-setup"
+	netnsSetupNamePrefix = "scion-netns-setup-"
+	// Keep netnsSetupTimeout below sciontool's redirectProbeDeadline (210s in
+	// cmd/sciontool/commands/init_netadmin.go) so the verifier outlives the
+	// setup container.
+	netnsSetupTimeout        = 3 * time.Minute
+	netnsSetupCleanupTimeout = 10 * time.Second
+	initFirewallEnvVar       = "SCION_INIT_FIREWALL"
+
+	// ImageSciontoolCapabilitiesLabel is the image label written by
+	// image-build/scion-base/Dockerfile listing comma-separated capabilities
+	// supported by the image's sciontool binary.
+	ImageSciontoolCapabilitiesLabel = "scion.sciontool.capabilities"
+	// SciontoolCapNetnsSetup advertises that the image's sciontool supports
+	// the `sciontool netns-setup` sidecar subcommand.
+	SciontoolCapNetnsSetup = "netns-setup"
+)
+
+// ErrImageLacksNetnsSetup is returned when Docker or rootful Podman requires
+// runtime-managed metadata interception (netns-setup sidecar) but the agent
+// image does not support `sciontool netns-setup`.
+//
+//nolint:staticcheck // ST1005: fixed user-facing refusal text.
+var ErrImageLacksNetnsSetup = errors.New("agent start refused: metadata interception version skew (image_lacks_netns_setup): the agent image does not advertise sciontool netns-setup support required by this broker. Rebuild or update the agent image to a build matching this broker, or set the metadata mode to passthrough explicitly to opt out.")
+
+// ImageHasCapability reports whether labels contains capability in the
+// comma-separated ImageSciontoolCapabilitiesLabel value.
+func ImageHasCapability(labels map[string]string, capability string) bool {
+	return imageHasCapability(labels, capability)
+}
+
+// ErrFirewallRequiresMetadataInterception is returned when SCION_INIT_FIREWALL
+// is enabled on Docker or Podman without runtime-managed metadata interception
+// (block or assign mode).
+var ErrFirewallRequiresMetadataInterception = errors.New("the init firewall (SCION_INIT_FIREWALL) requires metadata mode block or assign on Docker/Podman (firewall-only mode is not supported)")
+
+// netnsCommandRunner executes a container CLI subcommand; runNetnsSetup and
+// removeNetnsSetupContainers use runSimpleCommand in production and a fake
+// runner in unit tests.
+type netnsCommandRunner func(ctx context.Context, command string, args ...string) (string, error)
+
+// netnsSetupContainerName returns the deterministic container name for the
+// netns-setup container associated with containerID.
+func netnsSetupContainerName(containerID string) string {
+	short := containerID
+	if len(short) > 12 {
+		short = short[:12]
+	}
+	return netnsSetupNamePrefix + short
+}
+
+// effectiveInitFirewall returns the SCION_INIT_FIREWALL value the agent
+// container will observe, from the same sources buildCommonRunArgs emits:
+// ResolvedAuth.EnvVars (when cfg.Harness != nil && cfg.ResolvedAuth != nil and
+// non-empty), cfg.Env "K=V", bare "K" (broker os.LookupEnv), and env-type
+// ResolvedSecrets. Precedence matches buildCommonRunArgs and the container
+// engine: ResolvedAuth is lowest precedence; cfg.Env entries are applied next
+// in order (later -e wins, and a bare entry whose host env var is unset clears
+// any earlier value, matching Docker/Podman `-e K` semantics), and any key
+// present in cfg.Env blocks ResolvedSecrets with the same target; otherwise
+// env-type ResolvedSecrets are applied in order (later -e wins, overriding
+// ResolvedAuth).
+func effectiveInitFirewall(cfg RunConfig) (value string, set bool) {
+	if cfg.Harness != nil && cfg.ResolvedAuth != nil {
+		if v := cfg.ResolvedAuth.EnvVars[initFirewallEnvVar]; v != "" {
+			value = v
+			set = true
+		}
+	}
+	inEnv := false
+	for _, e := range cfg.Env {
+		k, v, hasEq := strings.Cut(e, "=")
+		if k != initFirewallEnvVar {
+			continue
+		}
+		inEnv = true
+		if hasEq {
+			value = v
+			set = true
+		} else if !util.IsAgentRefusedHostEnvName(e) {
+			if envVal, ok := os.LookupEnv(k); ok {
+				value = envVal
+				set = true
+			} else {
+				value = ""
+				set = false
+			}
+		}
+	}
+	if inEnv {
+		return value, set
+	}
+	for _, s := range cfg.ResolvedSecrets {
+		if s.Type != "environment" && s.Type != "" {
+			continue
+		}
+		if s.Target != initFirewallEnvVar {
+			continue
+		}
+		value = s.Value
+		set = true
+	}
+	return value, set
+}
+
+// normalizeInitFirewallArg maps a resolved SCION_INIT_FIREWALL value to a
+// fixed canonical token ("true", "false", or "invalid") for the netns-setup
+// container argv so raw values (including secret-sourced values) are never
+// placed verbatim on the command line. Empty and whitespace-only values are
+// omitted. Forwarding "invalid" fails closed because sciontool parses the
+// value with strconv.ParseBool (cmd/sciontool/commands/init_netadmin.go),
+// which rejects it.
+func normalizeInitFirewallArg(raw string) (string, bool) {
+	if strings.TrimSpace(raw) == "" {
+		return "", false
+	}
+	on, err := CloudRunInitFirewallRequested(raw)
+	if err != nil {
+		return "invalid", true
+	}
+	if on {
+		return "true", true
+	}
+	return "false", true
+}
+
+// checkFirewallWithoutMetadataInterception refuses launches on Docker or
+// Podman that request SCION_INIT_FIREWALL without runtime-managed metadata
+// interception (e.g. passthrough, unset metadata mode, host network, or
+// rootless Podman) before container creation.
+func checkFirewallWithoutMetadataInterception(cfg RunConfig) error {
+	if cfg.MetadataInterception {
+		return nil
+	}
+	val, ok := effectiveInitFirewall(cfg)
+	if !ok {
+		return nil
+	}
+	on, err := CloudRunInitFirewallRequested(val)
+	if err != nil || !on {
+		return nil
+	}
+	return newLaunchFailure(
+		api.LaunchCodeFirewallRequiresMetadataInterception,
+		api.LaunchStepLaunching,
+		"",
+		ErrFirewallRequiresMetadataInterception,
+	)
+}
+
+func imageHasCapability(labels map[string]string, capability string) bool {
+	if len(labels) == 0 || capability == "" {
+		return false
+	}
+	raw := labels[ImageSciontoolCapabilitiesLabel]
+	for _, part := range strings.Split(raw, ",") {
+		if strings.TrimSpace(part) == capability {
+			return true
+		}
+	}
+	return false
+}
+
+// isUnknownNetnsSetupOutput reports whether a failed netns-setup sidecar
+// invocation failed because the image's sciontool lacks the netns-setup
+// subcommand (a pre-#5246 image).
+func isUnknownNetnsSetupOutput(output string) bool {
+	lower := strings.ToLower(output)
+	return strings.Contains(lower, `unknown command "netns-setup"`) ||
+		strings.Contains(lower, `unknown command 'netns-setup'`)
+}
+
+// checkImageNetnsSetupSupport inspects the local image's labels before
+// launching a container that requires runtime-managed metadata interception.
+//
+// This check is diagnostic only and is not a security control: fail-closed
+// enforcement lives in runNetnsSetup (which removes the container on failure)
+// and in sciontool init's redirect probe. Because images built between
+// GoogleCloudPlatform/scion#5246 and the introduction of
+// ImageSciontoolCapabilitiesLabel support `sciontool netns-setup` without
+// carrying the label, a missing label is treated as unknown (logged as a
+// warning) rather than refused pre-start; definitive skew is classified in
+// runNetnsSetup when `sciontool netns-setup` reports an unknown command.
+func checkImageNetnsSetupSupport(ctx context.Context, command, image string) {
+	if strings.TrimSpace(image) == "" {
+		return
+	}
+	out, err := runSimpleCommand(ctx, command, "image", "inspect", "--format", "{{json .Config.Labels}}", image)
+	if err != nil {
+		if isImageNotFoundOutput(out) || isImageNotFoundOutput(err.Error()) {
+			return
+		}
+		runtimeLog().Debug("image capability inspect skipped due to inspect error", "image", image, "error", err)
+		return
+	}
+	trimmed := strings.TrimSpace(out)
+	if trimmed == "" {
+		return
+	}
+	var labels map[string]string
+	if err := json.Unmarshal([]byte(trimmed), &labels); err != nil {
+		runtimeLog().Debug("image capability inspect output was not JSON labels", "image", image, "error", err)
+		return
+	}
+	if !imageHasCapability(labels, SciontoolCapNetnsSetup) {
+		runtimeLog().Warn("agent image does not advertise netns-setup capability label; continuing and relying on netns-setup sidecar to verify support",
+			"image", image, "label", ImageSciontoolCapabilitiesLabel)
+	}
+}
+
+// buildNetnsSetupArgs builds the container CLI argv for the short-lived
+// netns-setup container that joins the agent container's network namespace
+// with least-privilege capabilities, runs init-firewall.sh if requested,
+// installs the metadata iptables rules, and exits. It carries only the minimal
+// metadata/firewall environment subset and a non-agent label so List ignores
+// it.
+func buildNetnsSetupArgs(containerID string, cfg RunConfig) []string {
+	args := []string{
+		"run", "--rm",
+		"--name", netnsSetupContainerName(containerID),
+		"--network", "container:" + containerID,
+		"--cap-drop", "ALL",
+		"--cap-add", "NET_ADMIN",
+		"--cap-add", "NET_RAW",
+		"--security-opt", "no-new-privileges",
+		"--user", "0",
+		"--entrypoint", "/usr/local/bin/sciontool",
+	}
+	envVals := make(map[string]string, 2)
+	for _, e := range cfg.Env {
+		k, v, ok := strings.Cut(e, "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "SCION_METADATA_MODE", "SCION_METADATA_PORT":
+			envVals[k] = v
+		}
+	}
+	for _, k := range []string{"SCION_METADATA_MODE", "SCION_METADATA_PORT"} {
+		if v := envVals[k]; v != "" {
+			args = append(args, "-e", k+"="+v)
+		}
+	}
+	if v, ok := effectiveInitFirewall(cfg); ok {
+		if norm, emit := normalizeInitFirewallArg(v); emit {
+			args = append(args, "-e", initFirewallEnvVar+"="+norm)
+			if norm == "true" {
+				for _, kv := range cfg.InitFirewall.Env() {
+					args = append(args, "-e", kv)
+				}
+			}
+		}
+	}
+	args = append(args,
+		"--label", netnsSetupLabelKey+"="+containerID,
+		cfg.Image,
+		"netns-setup",
+	)
+	return args
+}
+
+// runNetnsSetup runs the short-lived netns-setup container against
+// containerID with a 3-minute timeout, pre-clearing any leftover setup
+// container by name and force-removing it on any error.
+func runNetnsSetup(ctx context.Context, command, containerID string, cfg RunConfig) error {
+	return runNetnsSetupWith(ctx, runSimpleCommand, command, containerID, cfg)
+}
+
+func runNetnsSetupWith(ctx context.Context, run netnsCommandRunner, command, containerID string, cfg RunConfig) error {
+	name := netnsSetupContainerName(containerID)
+	setupCtx, cancel := context.WithTimeout(ctx, netnsSetupTimeout)
+	defer cancel()
+
+	// Best-effort pre-clear of any leftover setup container with the same
+	// deterministic name (for example after a broker crash).
+	preCleanCtx, preCleanCancel := context.WithTimeout(setupCtx, netnsSetupCleanupTimeout)
+	_, _ = run(preCleanCtx, command, "rm", "-f", name)
+	preCleanCancel()
+
+	args := buildNetnsSetupArgs(containerID, cfg)
+	out, err := run(setupCtx, command, args...)
+	if err != nil {
+		// Force-remove the named setup container on any error (timeout,
+		// cancel, or failure) with a fresh background context so cleanup still
+		// runs when the parent context is done.
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), netnsSetupCleanupTimeout)
+		_, _ = run(cleanupCtx, command, "rm", "-f", name)
+		cleanupCancel()
+
+		if setupCtx.Err() != nil {
+			return fmt.Errorf("netns-setup timed out or cancelled: %w", setupCtx.Err())
+		}
+		if trimmed := strings.TrimSpace(out); trimmed != "" {
+			if isUnknownNetnsSetupOutput(trimmed) {
+				return newLaunchFailure(
+					api.LaunchCodeImageLacksNetnsSetup,
+					api.LaunchStepContainerStart,
+					"",
+					fmt.Errorf("%w: %s", ErrImageLacksNetnsSetup, truncateForError(trimmed)),
+				)
+			}
+			return fmt.Errorf("netns-setup failed: %w (output: %s)", err, truncateForError(trimmed))
+		}
+		return fmt.Errorf("netns-setup failed: %w", err)
+	}
+	return nil
+}
+
+// removeNetnsSetupContainers best-effort removes any setup containers labelled
+// for agentContainerID. It is idempotent and never fails the caller.
+func removeNetnsSetupContainers(ctx context.Context, command, agentContainerID string) {
+	removeNetnsSetupContainersWith(ctx, runSimpleCommand, command, agentContainerID)
+}
+
+func removeNetnsSetupContainersWith(ctx context.Context, run netnsCommandRunner, command, agentContainerID string) {
+	if agentContainerID == "" {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), netnsSetupCleanupTimeout)
+	defer cancel()
+	out, err := run(cleanupCtx, command, "ps", "-aq", "--no-trunc", "--filter", "label="+netnsSetupLabelKey+"="+agentContainerID)
+	if err != nil {
+		runtimeLog().Debug("Could not list netns-setup containers for cleanup", "container_id", agentContainerID, "error", err)
+		return
+	}
+	var ids []string
+	for _, id := range strings.Fields(out) {
+		if containerIDRE.MatchString(id) {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	if _, err := run(cleanupCtx, command, append([]string{"rm", "-f"}, ids...)...); err != nil {
+		runtimeLog().Debug("Could not remove netns-setup containers", "container_id", agentContainerID, "count", len(ids), "error", err)
+	}
+}
+
+// removeCreatedContainer best-effort force-removes a container by ID using a
+// fresh context so cleanup still runs when the caller context was cancelled.
+func removeCreatedContainer(command, containerID string) error {
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := runSimpleCommand(cleanupCtx, command, "rm", "-f", containerID)
+	return err
+}
 
 // sharedDirGroups returns the guarded shared-dir leaf groups for config,
 // or nil when the agent mounts no shared dir from a shared backend.

@@ -74,7 +74,10 @@ field while an agent is held:
 ```
 
 The field carries no reason. The reason, root user, trigger and actor are in
-the audit log (`agent_hold_set` records).
+the audit log (`agent_hold_set` records). This membership-loss hold is separate
+from a normal lifecycle [`suspendReason`](/scion/local/agent-lifecycle/#suspending-an-agent)
+(`user`, `idle`, or `stalled`), and held agents are never auto-woken under the
+`lifecycle.idle_suspend` experiment.
 
 Starting, restarting, waking or reincarnating a held agent returns
 `409 conflict` with "This agent is suspended. A hub admin can lift the hold."
@@ -85,7 +88,7 @@ chat-integration messages routed to a held primary agent return
 `409 agent_not_running` (message `agent "<slug>" is suspended. A hub admin can lift the hold.`);
 `@`-mentions of a held agent on a user or routed message report `not_running` /
 `error` for that mention while unheld recipients still receive the message; topic
-messages and project broadcasts skip held agents without storing or dispatching to
+messages skip held agents without storing or dispatching to
 them (and notify an agent sender with `DELIVERY_FAILED`); and `group[...]` sends
 report `failed` for a held member without storing or dispatching to it while
 delivering to unheld members (while a held agent is actively reincarnating,

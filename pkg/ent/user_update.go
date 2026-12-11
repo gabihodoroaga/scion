@@ -19,6 +19,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/schema"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/testidentitylogincode"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/user"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/userexeccontainer"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/userterminalworkspace"
 	"github.com/google/uuid"
 )
@@ -225,6 +226,60 @@ func (_u *UserUpdate) AddSessionGeneration(v int64) *UserUpdate {
 	return _u
 }
 
+// SetScimExternalID sets the "scim_external_id" field.
+func (_u *UserUpdate) SetScimExternalID(v string) *UserUpdate {
+	_u.mutation.SetScimExternalID(v)
+	return _u
+}
+
+// SetNillableScimExternalID sets the "scim_external_id" field if the given value is not nil.
+func (_u *UserUpdate) SetNillableScimExternalID(v *string) *UserUpdate {
+	if v != nil {
+		_u.SetScimExternalID(*v)
+	}
+	return _u
+}
+
+// ClearScimExternalID clears the value of the "scim_external_id" field.
+func (_u *UserUpdate) ClearScimExternalID() *UserUpdate {
+	_u.mutation.ClearScimExternalID()
+	return _u
+}
+
+// SetScimManaged sets the "scim_managed" field.
+func (_u *UserUpdate) SetScimManaged(v bool) *UserUpdate {
+	_u.mutation.SetScimManaged(v)
+	return _u
+}
+
+// SetNillableScimManaged sets the "scim_managed" field if the given value is not nil.
+func (_u *UserUpdate) SetNillableScimManaged(v *bool) *UserUpdate {
+	if v != nil {
+		_u.SetScimManaged(*v)
+	}
+	return _u
+}
+
+// SetUpdated sets the "updated" field.
+func (_u *UserUpdate) SetUpdated(v time.Time) *UserUpdate {
+	_u.mutation.SetUpdated(v)
+	return _u
+}
+
+// SetNillableUpdated sets the "updated" field if the given value is not nil.
+func (_u *UserUpdate) SetNillableUpdated(v *time.Time) *UserUpdate {
+	if v != nil {
+		_u.SetUpdated(*v)
+	}
+	return _u
+}
+
+// ClearUpdated clears the value of the "updated" field.
+func (_u *UserUpdate) ClearUpdated() *UserUpdate {
+	_u.mutation.ClearUpdated()
+	return _u
+}
+
 // AddOwnedGroupIDs adds the "owned_groups" edge to the Group entity by IDs.
 func (_u *UserUpdate) AddOwnedGroupIDs(ids ...uuid.UUID) *UserUpdate {
 	_u.mutation.AddOwnedGroupIDs(ids...)
@@ -302,6 +357,25 @@ func (_u *UserUpdate) SetNillableTerminalWorkspaceID(id *uuid.UUID) *UserUpdate 
 // SetTerminalWorkspace sets the "terminal_workspace" edge to the UserTerminalWorkspace entity.
 func (_u *UserUpdate) SetTerminalWorkspace(v *UserTerminalWorkspace) *UserUpdate {
 	return _u.SetTerminalWorkspaceID(v.ID)
+}
+
+// SetExecContainerID sets the "exec_container" edge to the UserExecContainer entity by ID.
+func (_u *UserUpdate) SetExecContainerID(id uuid.UUID) *UserUpdate {
+	_u.mutation.SetExecContainerID(id)
+	return _u
+}
+
+// SetNillableExecContainerID sets the "exec_container" edge to the UserExecContainer entity by ID if the given value is not nil.
+func (_u *UserUpdate) SetNillableExecContainerID(id *uuid.UUID) *UserUpdate {
+	if id != nil {
+		_u = _u.SetExecContainerID(*id)
+	}
+	return _u
+}
+
+// SetExecContainer sets the "exec_container" edge to the UserExecContainer entity.
+func (_u *UserUpdate) SetExecContainer(v *UserExecContainer) *UserUpdate {
+	return _u.SetExecContainerID(v.ID)
 }
 
 // SetTestIdentityLoginCodeID sets the "test_identity_login_code" edge to the TestIdentityLoginCode entity by ID.
@@ -415,6 +489,12 @@ func (_u *UserUpdate) RemoveExternalIdentities(v ...*ExternalIdentity) *UserUpda
 // ClearTerminalWorkspace clears the "terminal_workspace" edge to the UserTerminalWorkspace entity.
 func (_u *UserUpdate) ClearTerminalWorkspace() *UserUpdate {
 	_u.mutation.ClearTerminalWorkspace()
+	return _u
+}
+
+// ClearExecContainer clears the "exec_container" edge to the UserExecContainer entity.
+func (_u *UserUpdate) ClearExecContainer() *UserUpdate {
+	_u.mutation.ClearExecContainer()
 	return _u
 }
 
@@ -560,6 +640,21 @@ func (_u *UserUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if _u.mutation.IssuerDelegationIDCleared() {
 		_spec.ClearField(user.FieldIssuerDelegationID, field.TypeString)
+	}
+	if value, ok := _u.mutation.ScimExternalID(); ok {
+		_spec.SetField(user.FieldScimExternalID, field.TypeString, value)
+	}
+	if _u.mutation.ScimExternalIDCleared() {
+		_spec.ClearField(user.FieldScimExternalID, field.TypeString)
+	}
+	if value, ok := _u.mutation.ScimManaged(); ok {
+		_spec.SetField(user.FieldScimManaged, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.Updated(); ok {
+		_spec.SetField(user.FieldUpdated, field.TypeTime, value)
+	}
+	if _u.mutation.UpdatedCleared() {
+		_spec.ClearField(user.FieldUpdated, field.TypeTime)
 	}
 	if _u.mutation.OwnedGroupsCleared() {
 		edge := &sqlgraph.EdgeSpec{
@@ -763,6 +858,35 @@ func (_u *UserUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 			Bidi:    false,
 			Target: &sqlgraph.EdgeTarget{
 				IDSpec: sqlgraph.NewFieldSpec(userterminalworkspace.FieldID, field.TypeUUID),
+			},
+		}
+		for _, k := range nodes {
+			edge.Target.Nodes = append(edge.Target.Nodes, k)
+		}
+		_spec.Edges.Add = append(_spec.Edges.Add, edge)
+	}
+	if _u.mutation.ExecContainerCleared() {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.O2O,
+			Inverse: false,
+			Table:   user.ExecContainerTable,
+			Columns: []string{user.ExecContainerColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(userexeccontainer.FieldID, field.TypeUUID),
+			},
+		}
+		_spec.Edges.Clear = append(_spec.Edges.Clear, edge)
+	}
+	if nodes := _u.mutation.ExecContainerIDs(); len(nodes) > 0 {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.O2O,
+			Inverse: false,
+			Table:   user.ExecContainerTable,
+			Columns: []string{user.ExecContainerColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(userexeccontainer.FieldID, field.TypeUUID),
 			},
 		}
 		for _, k := range nodes {
@@ -1008,6 +1132,60 @@ func (_u *UserUpdateOne) AddSessionGeneration(v int64) *UserUpdateOne {
 	return _u
 }
 
+// SetScimExternalID sets the "scim_external_id" field.
+func (_u *UserUpdateOne) SetScimExternalID(v string) *UserUpdateOne {
+	_u.mutation.SetScimExternalID(v)
+	return _u
+}
+
+// SetNillableScimExternalID sets the "scim_external_id" field if the given value is not nil.
+func (_u *UserUpdateOne) SetNillableScimExternalID(v *string) *UserUpdateOne {
+	if v != nil {
+		_u.SetScimExternalID(*v)
+	}
+	return _u
+}
+
+// ClearScimExternalID clears the value of the "scim_external_id" field.
+func (_u *UserUpdateOne) ClearScimExternalID() *UserUpdateOne {
+	_u.mutation.ClearScimExternalID()
+	return _u
+}
+
+// SetScimManaged sets the "scim_managed" field.
+func (_u *UserUpdateOne) SetScimManaged(v bool) *UserUpdateOne {
+	_u.mutation.SetScimManaged(v)
+	return _u
+}
+
+// SetNillableScimManaged sets the "scim_managed" field if the given value is not nil.
+func (_u *UserUpdateOne) SetNillableScimManaged(v *bool) *UserUpdateOne {
+	if v != nil {
+		_u.SetScimManaged(*v)
+	}
+	return _u
+}
+
+// SetUpdated sets the "updated" field.
+func (_u *UserUpdateOne) SetUpdated(v time.Time) *UserUpdateOne {
+	_u.mutation.SetUpdated(v)
+	return _u
+}
+
+// SetNillableUpdated sets the "updated" field if the given value is not nil.
+func (_u *UserUpdateOne) SetNillableUpdated(v *time.Time) *UserUpdateOne {
+	if v != nil {
+		_u.SetUpdated(*v)
+	}
+	return _u
+}
+
+// ClearUpdated clears the value of the "updated" field.
+func (_u *UserUpdateOne) ClearUpdated() *UserUpdateOne {
+	_u.mutation.ClearUpdated()
+	return _u
+}
+
 // AddOwnedGroupIDs adds the "owned_groups" edge to the Group entity by IDs.
 func (_u *UserUpdateOne) AddOwnedGroupIDs(ids ...uuid.UUID) *UserUpdateOne {
 	_u.mutation.AddOwnedGroupIDs(ids...)
@@ -1085,6 +1263,25 @@ func (_u *UserUpdateOne) SetNillableTerminalWorkspaceID(id *uuid.UUID) *UserUpda
 // SetTerminalWorkspace sets the "terminal_workspace" edge to the UserTerminalWorkspace entity.
 func (_u *UserUpdateOne) SetTerminalWorkspace(v *UserTerminalWorkspace) *UserUpdateOne {
 	return _u.SetTerminalWorkspaceID(v.ID)
+}
+
+// SetExecContainerID sets the "exec_container" edge to the UserExecContainer entity by ID.
+func (_u *UserUpdateOne) SetExecContainerID(id uuid.UUID) *UserUpdateOne {
+	_u.mutation.SetExecContainerID(id)
+	return _u
+}
+
+// SetNillableExecContainerID sets the "exec_container" edge to the UserExecContainer entity by ID if the given value is not nil.
+func (_u *UserUpdateOne) SetNillableExecContainerID(id *uuid.UUID) *UserUpdateOne {
+	if id != nil {
+		_u = _u.SetExecContainerID(*id)
+	}
+	return _u
+}
+
+// SetExecContainer sets the "exec_container" edge to the UserExecContainer entity.
+func (_u *UserUpdateOne) SetExecContainer(v *UserExecContainer) *UserUpdateOne {
+	return _u.SetExecContainerID(v.ID)
 }
 
 // SetTestIdentityLoginCodeID sets the "test_identity_login_code" edge to the TestIdentityLoginCode entity by ID.
@@ -1198,6 +1395,12 @@ func (_u *UserUpdateOne) RemoveExternalIdentities(v ...*ExternalIdentity) *UserU
 // ClearTerminalWorkspace clears the "terminal_workspace" edge to the UserTerminalWorkspace entity.
 func (_u *UserUpdateOne) ClearTerminalWorkspace() *UserUpdateOne {
 	_u.mutation.ClearTerminalWorkspace()
+	return _u
+}
+
+// ClearExecContainer clears the "exec_container" edge to the UserExecContainer entity.
+func (_u *UserUpdateOne) ClearExecContainer() *UserUpdateOne {
+	_u.mutation.ClearExecContainer()
 	return _u
 }
 
@@ -1373,6 +1576,21 @@ func (_u *UserUpdateOne) sqlSave(ctx context.Context) (_node *User, err error) {
 	}
 	if _u.mutation.IssuerDelegationIDCleared() {
 		_spec.ClearField(user.FieldIssuerDelegationID, field.TypeString)
+	}
+	if value, ok := _u.mutation.ScimExternalID(); ok {
+		_spec.SetField(user.FieldScimExternalID, field.TypeString, value)
+	}
+	if _u.mutation.ScimExternalIDCleared() {
+		_spec.ClearField(user.FieldScimExternalID, field.TypeString)
+	}
+	if value, ok := _u.mutation.ScimManaged(); ok {
+		_spec.SetField(user.FieldScimManaged, field.TypeBool, value)
+	}
+	if value, ok := _u.mutation.Updated(); ok {
+		_spec.SetField(user.FieldUpdated, field.TypeTime, value)
+	}
+	if _u.mutation.UpdatedCleared() {
+		_spec.ClearField(user.FieldUpdated, field.TypeTime)
 	}
 	if _u.mutation.OwnedGroupsCleared() {
 		edge := &sqlgraph.EdgeSpec{
@@ -1576,6 +1794,35 @@ func (_u *UserUpdateOne) sqlSave(ctx context.Context) (_node *User, err error) {
 			Bidi:    false,
 			Target: &sqlgraph.EdgeTarget{
 				IDSpec: sqlgraph.NewFieldSpec(userterminalworkspace.FieldID, field.TypeUUID),
+			},
+		}
+		for _, k := range nodes {
+			edge.Target.Nodes = append(edge.Target.Nodes, k)
+		}
+		_spec.Edges.Add = append(_spec.Edges.Add, edge)
+	}
+	if _u.mutation.ExecContainerCleared() {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.O2O,
+			Inverse: false,
+			Table:   user.ExecContainerTable,
+			Columns: []string{user.ExecContainerColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(userexeccontainer.FieldID, field.TypeUUID),
+			},
+		}
+		_spec.Edges.Clear = append(_spec.Edges.Clear, edge)
+	}
+	if nodes := _u.mutation.ExecContainerIDs(); len(nodes) > 0 {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.O2O,
+			Inverse: false,
+			Table:   user.ExecContainerTable,
+			Columns: []string{user.ExecContainerColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(userexeccontainer.FieldID, field.TypeUUID),
 			},
 		}
 		for _, k := range nodes {

@@ -829,10 +829,12 @@ func TestConduitTunnel_TypedErrors(t *testing.T) {
 	stopped := tf.newAgent(t, "tunnel-stopped")
 	stopped.Phase = string(state.PhaseStopped)
 	require.NoError(t, tf.store.UpdateAgent(ctx, stopped))
+	require.NoError(t, tf.store.UpdateAgentStatus(ctx, stopped.ID, store.AgentStatusUpdate{Phase: string(state.PhaseStopped)}))
 	// A stop clears the agent's exposed ports.
 	stoppedNoPort := tf.newAgent(t, "tunnel-stopped-no-port")
 	stoppedNoPort.Phase = string(state.PhaseStopped)
 	require.NoError(t, tf.store.UpdateAgent(ctx, stoppedNoPort))
+	require.NoError(t, tf.store.UpdateAgentStatus(ctx, stoppedNoPort.ID, store.AgentStatusUpdate{Phase: string(state.PhaseStopped)}))
 	stoppedNoPort = tf.exposePort(t, stoppedNoPort)
 	require.Empty(t, stoppedNoPort.ExposedPorts)
 	runningNoPort := tf.exposePort(t, tf.newAgent(t, "tunnel-running-no-port"))
@@ -988,6 +990,7 @@ func TestConduitTunnel_RecheckPortDecisionUnchanged(t *testing.T) {
 	a := tf.newAgent(t, "recheck-stopped-no-port")
 	a.Phase = string(state.PhaseStopped)
 	require.NoError(t, tf.store.UpdateAgent(ctx, a))
+	require.NoError(t, tf.store.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{Phase: string(state.PhaseStopped)}))
 	require.Empty(t, tf.exposePort(t, a).ExposedPorts)
 	st := &conduitUserStream{
 		Kind: grant.StreamKindTCP, Identity: tf.owner, UserID: tf.owner.ID(),
@@ -1016,6 +1019,7 @@ func TestConduitTunnel_ErrorTable(t *testing.T) {
 		tunnelRateLimited:              {http.StatusTooManyRequests, "rate_limited", ""},
 		tunnelBrokerUnavailable:        {http.StatusServiceUnavailable, "runtime_broker_unavailable", ""},
 		tunnelSessionUnavailable:       {http.StatusServiceUnavailable, "agent_session_unavailable", ""},
+		tunnelUpstreamUnreachable:      {http.StatusServiceUnavailable, "upstream_unreachable", ""},
 		tunnelStreamAuthzUnavailable:   {http.StatusServiceUnavailable, "unavailable", "stream_authz_unavailable"},
 		tunnelRegistryUnavailable:      {http.StatusServiceUnavailable, "unavailable", "registry_unavailable"},
 		tunnelGrantKeysUnavailable:     {http.StatusServiceUnavailable, "unavailable", "grant_keys_unavailable"},
@@ -1163,7 +1167,7 @@ type tunnelUserFaultStore struct {
 }
 
 func (s *tunnelUserFaultStore) GetUser(ctx context.Context, id string) (*store.User, error) {
-	if id == s.userID && s.fault.Active() {
+	if s.fault.Active() && id == s.userID {
 		return nil, errors.New("injected user read fault")
 	}
 	return s.Store.GetUser(ctx, id)
@@ -1173,12 +1177,18 @@ func (s *tunnelUserFaultStore) GetUser(ctx context.Context, id string) (*store.U
 // is 500 internal_error and goes no further: no tunnel is opened or
 // tracked, although the owner would otherwise be allowed (200).
 func TestConduitTunnel_UserLookupFaultIs500(t *testing.T) {
-	tf := newTunnelFixture(t)
+	var (
+		faultStore *tunnelUserFaultStore
+		fault      *storeFaultSwitch
+	)
+	tf := newTunnelFixtureServer(t, func(srv *Server) {
+		faultStore, fault = installStoreFault(t, srv, func(inner store.Store, f *storeFaultSwitch) *tunnelUserFaultStore {
+			return &tunnelUserFaultStore{Store: inner, fault: f}
+		})
+	})
 	tf.startAgent(t, tf.public.URL, tf.launched)
 	c := tf.ownerClient(t)
-	_, fault := installStoreFault(t, tf.srv, func(inner store.Store, f *storeFaultSwitch) *tunnelUserFaultStore {
-		return &tunnelUserFaultStore{Store: inner, fault: f, userID: tf.launched.OwnerID}
-	})
+	faultStore.userID = tf.launched.OwnerID
 	fault.Arm()
 	a := tf.srv.conduitAuthz.Load()
 
@@ -1271,7 +1281,7 @@ type tunnelBrokerFaultStore struct {
 }
 
 func (s *tunnelBrokerFaultStore) GetRuntimeBroker(ctx context.Context, id string) (*store.RuntimeBroker, error) {
-	if id == s.brokerID && s.fault.Active() {
+	if s.fault.Active() && id == s.brokerID {
 		return nil, errors.New("injected broker read fault")
 	}
 	return s.Store.GetRuntimeBroker(ctx, id)
@@ -1281,12 +1291,18 @@ func (s *tunnelBrokerFaultStore) GetRuntimeBroker(ctx context.Context, id string
 // is an internal error (generic 500), not "broker online": nothing is
 // opened.
 func TestConduitTunnel_BrokerLookupFaultIs500(t *testing.T) {
-	tf := newTunnelFixture(t)
+	var (
+		faultStore *tunnelBrokerFaultStore
+		fault      *storeFaultSwitch
+	)
+	tf := newTunnelFixtureServer(t, func(srv *Server) {
+		faultStore, fault = installStoreFault(t, srv, func(inner store.Store, f *storeFaultSwitch) *tunnelBrokerFaultStore {
+			return &tunnelBrokerFaultStore{Store: inner, fault: f}
+		})
+	})
 	tf.startAgent(t, tf.public.URL, tf.launched)
 	c := tf.ownerClient(t)
-	_, fault := installStoreFault(t, tf.srv, func(inner store.Store, f *storeFaultSwitch) *tunnelBrokerFaultStore {
-		return &tunnelBrokerFaultStore{Store: inner, fault: f, brokerID: tf.launched.RuntimeBrokerID}
-	})
+	faultStore.brokerID = tf.launched.RuntimeBrokerID
 	fault.Arm()
 
 	r := c.post(t, tf.launched.ID, grant.StreamKindTCP, tcpParams("3000"))
@@ -1463,9 +1479,9 @@ func TestConduitTunnel_TransientFaults(t *testing.T) {
 	// running goroutine sees a field change.
 	t.Run("stream_authz_unavailable", func(t *testing.T) {
 		tf := newTunnelFixture(t)
-		fs := &conduitFaultStore{Store: tf.srv.authzService.store}
-		tf.srv.authzService.store = fs
-		t.Cleanup(func() { tf.srv.authzService.store = fs.Store })
+		fs := newConduitFaultStore(tf.srv.authzService.Store())
+		tf.srv.setTestAuthzStore(fs.asStore())
+		t.Cleanup(func() { tf.srv.setTestAuthzStore(fs.Store) })
 		tf.startAgent(t, tf.public.URL, tf.launched)
 		c := tf.ownerClient(t)
 		fs.failBindingsList.Store(true)

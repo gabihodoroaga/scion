@@ -236,6 +236,22 @@ describe('scion-chat-file-preview artifact target', () => {
     expect(q(el, 'scion-artifact-markdown-frame')).toBeNull();
     expect(q(el, '.version-badge')?.textContent?.trim()).toBe('v1');
     expect(buttons(el)).toEqual(['Copy link', 'Open in artifact viewer']);
+    const viewer = el.shadowRoot?.querySelectorAll('.footer sl-button')[1];
+    expect(viewer?.getAttribute('href')).toBe(`/projects/proj-1/artifacts/${ID}/v/1`);
+  });
+
+  it('links "Open in artifact viewer" to /v/{seq} when pinned to the current version, and to the current page when unpinned', async () => {
+    apiFetchMock.mockImplementation((path: string) =>
+      Promise.resolve(path.includes('/files/') ? text('v3 text') : json(meta(3, 'text/plain')))
+    );
+    const pinned = await open(3);
+    const pinnedViewer = pinned.shadowRoot?.querySelectorAll('.footer sl-button')[1];
+    expect(pinnedViewer?.getAttribute('href')).toBe(`/projects/proj-1/artifacts/${ID}/v/3`);
+
+    document.body.innerHTML = '';
+    const unpinned = await open(0);
+    const unpinnedViewer = unpinned.shadowRoot?.querySelectorAll('.footer sl-button')[1];
+    expect(unpinnedViewer?.getAttribute('href')).toBe(`/projects/proj-1/artifacts/${ID}`);
   });
 
   it.each([403, 404])(
@@ -392,6 +408,198 @@ describe('scion-chat-file-preview artifact target', () => {
     expect(q(el, 'iframe')?.getAttribute('src')).toBe(VIEW_URL);
   });
 
+  it('shows the expiry notice when an HTML view expires and mints a fresh view on Reload view', async () => {
+    const freshUrl = 'https://view.example.test/v/tok-2/index.html';
+    let viewCount = 0;
+    apiFetchMock.mockImplementation((path: string, options?: RequestInit) => {
+      if (path.endsWith('/view') && options?.method === 'POST') {
+        viewCount++;
+        return Promise.resolve(
+          json(
+            viewCount === 1
+              ? { url: VIEW_URL, expiresAt: '2000-01-01T00:00:00Z' }
+              : { url: freshUrl, expiresAt: '2099-01-01T00:00:00Z' }
+          )
+        );
+      }
+      return Promise.resolve(json(htmlMeta(3)));
+    });
+    const el = await open();
+
+    const alert = q(el, 'sl-alert.expired');
+    expect(alert).not.toBeNull();
+    expect(alert?.textContent).toContain('This view has expired.');
+    const reloadBtn = alert?.querySelector('sl-button') as HTMLElement | null;
+    expect(reloadBtn?.textContent?.trim()).toBe('Reload view');
+
+    reloadBtn!.click();
+    for (let i = 0; i < 8; i++) {
+      await Promise.resolve();
+      await el.updateComplete;
+    }
+
+    // Re-minted the view directly without re-fetching artifact metadata.
+    expect(artifactCalls()).toEqual([
+      `/api/v1/artifacts/${ID}`,
+      `/api/v1/artifacts/${ID}/versions/3/view`,
+      `/api/v1/artifacts/${ID}/versions/3/view`,
+    ]);
+    expect(q(el, 'sl-alert.expired')).toBeNull();
+    expect(q(el, 'iframe')?.getAttribute('src')).toBe(freshUrl);
+  });
+
+  it('marks an HTML view expired when its expiresAt timer elapses, and cancels the timer on target change or disconnect', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-06-01T12:00:00Z'));
+      const soon = new Date('2026-06-01T12:01:00Z').toISOString();
+      const later = new Date('2026-06-01T12:05:00Z').toISOString();
+      const freshUrl = 'https://view.example.test/v/tok-fresh/index.html';
+      let viewCount = 0;
+      apiFetchMock.mockImplementation((path: string) => {
+        if (path.endsWith('/view')) {
+          viewCount++;
+          return Promise.resolve(
+            json(
+              viewCount === 1
+                ? { url: VIEW_URL, expiresAt: soon }
+                : { url: freshUrl, expiresAt: later }
+            )
+          );
+        }
+        return Promise.resolve(json(htmlMeta(3)));
+      });
+
+      const el = await open();
+      expect(q(el, 'sl-alert.expired')).toBeNull();
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      await el.updateComplete;
+      expect(q(el, 'sl-alert.expired')?.textContent).toContain('This view has expired.');
+
+      (q(el, 'sl-alert.expired sl-button') as HTMLElement).click();
+      for (let i = 0; i < 8; i++) {
+        await Promise.resolve();
+        await el.updateComplete;
+      }
+      expect(q(el, 'sl-alert.expired')).toBeNull();
+      expect(q(el, 'iframe')?.getAttribute('src')).toBe(freshUrl);
+
+      // Disconnecting cancels the pending timer; reconnecting reschedules it.
+      el.remove();
+      await vi.advanceTimersByTimeAsync(60_000);
+      document.body.appendChild(el);
+      await el.updateComplete;
+      expect(q(el, 'sl-alert.expired')).toBeNull();
+
+      await vi.advanceTimersByTimeAsync(240_000);
+      await el.updateComplete;
+      expect(q(el, 'sl-alert.expired')?.textContent).toContain('This view has expired.');
+
+      // Switching target clears the expired state and timer.
+      apiFetchMock.mockImplementation((path: string) =>
+        Promise.resolve(path.includes('/files/') ? text('# Notes') : json(meta(3)))
+      );
+      el.target = { kind: 'artifact', id: ID, seq: 1, name: 'Artifact' };
+      for (let i = 0; i < 8; i++) {
+        await Promise.resolve();
+        await el.updateComplete;
+      }
+      expect(q(el, 'sl-alert.expired')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('aborts an in-flight Reload view when the target changes and discards its late response', async () => {
+    let resolveReload: ((value: unknown) => void) | null = null;
+    let reloadSignal: AbortSignal | undefined;
+    let viewCount = 0;
+    apiFetchMock.mockImplementation((path: string, options?: RequestInit) => {
+      if (path.endsWith('/view')) {
+        viewCount++;
+        if (viewCount === 1) {
+          return Promise.resolve(json({ url: VIEW_URL, expiresAt: '2000-01-01T00:00:00Z' }));
+        }
+        reloadSignal = options?.signal ?? undefined;
+        return new Promise((resolve) => {
+          resolveReload = resolve;
+        });
+      }
+      if (path.includes('/files/')) return Promise.resolve(text('plain text'));
+      return Promise.resolve(
+        path.endsWith('/versions/1') ? json(meta(1, 'text/plain')) : json(htmlMeta(3))
+      );
+    });
+
+    const el = await open();
+    (q(el, 'sl-alert.expired sl-button') as HTMLElement).click();
+    await Promise.resolve();
+    expect(reloadSignal).toBeDefined();
+    expect(reloadSignal?.aborted).toBe(false);
+
+    // Switch target while Reload view is in flight.
+    el.target = { kind: 'artifact', id: ID, seq: 1, name: 'Artifact' };
+    for (let i = 0; i < 8; i++) {
+      await Promise.resolve();
+      await el.updateComplete;
+    }
+    expect(reloadSignal?.aborted).toBe(true);
+
+    // Resolving the superseded Reload view must not clobber the new target.
+    resolveReload!(
+      json({
+        url: 'https://view.example.test/v/stale/index.html',
+        expiresAt: '2099-01-01T00:00:00Z',
+      })
+    );
+    for (let i = 0; i < 4; i++) {
+      await Promise.resolve();
+      await el.updateComplete;
+    }
+    expect(q(el, 'iframe')).toBeNull();
+    expect(q(el, 'scion-code-editor')).not.toBeNull();
+  });
+
+  it('handles errors and refusal on Reload view the same as initial view minting', async () => {
+    let viewCount = 0;
+    let nextStatus = 500;
+    apiFetchMock.mockImplementation((path: string) => {
+      if (path.endsWith('/view')) {
+        viewCount++;
+        if (viewCount === 1) {
+          return Promise.resolve(json({ url: VIEW_URL, expiresAt: '2000-01-01T00:00:00Z' }));
+        }
+        return Promise.resolve(json({}, nextStatus));
+      }
+      return Promise.resolve(json(htmlMeta(3)));
+    });
+
+    const el = await open();
+    (q(el, 'sl-alert.expired sl-button') as HTMLElement).click();
+    for (let i = 0; i < 8; i++) {
+      await Promise.resolve();
+      await el.updateComplete;
+    }
+    expect(q(el, 'iframe')).toBeNull();
+    expect(q(el, '.file-preview-placeholder.error')?.textContent).toContain(
+      'Could not open the view'
+    );
+
+    // A 403 during Reload view transitions to the unavailable state.
+    viewCount = 0;
+    nextStatus = 403;
+    const el2 = await open();
+    (q(el2, 'sl-alert.expired sl-button') as HTMLElement).click();
+    for (let i = 0; i < 8; i++) {
+      await Promise.resolve();
+      await el2.updateComplete;
+    }
+    expect(q(el2, 'iframe')).toBeNull();
+    expect(q(el2, 'sl-dialog')?.getAttribute('label')).toBe('Artifact unavailable');
+    expect(buttons(el2)).toEqual(['Copy link', 'Close']);
+  });
+
   it('revokes the previous image URL when the target changes and on disconnect', async () => {
     const created: string[] = [];
     const revoked: string[] = [];
@@ -443,5 +651,209 @@ describe('scion-chat-file-preview artifact target', () => {
     (el.shadowRoot?.querySelector('.footer sl-button') as HTMLElement).click();
     await Promise.resolve();
     expect(writeText).toHaveBeenCalledWith(`scion://artifact/${ID}@2`);
+  });
+
+  describe('specific file preview mode (filePath)', () => {
+    function multiFileMeta(seq = 2) {
+      return {
+        artifact: {
+          id: ID,
+          ref: `scion://artifact/${ID}`,
+          scopeRef: 'proj-1',
+          ownerKind: 'agent',
+          ownerRef: 'agent-1',
+          title: 'Bundle',
+          currentSeq: 3,
+        },
+        version: {
+          seq,
+          entryPath: 'README.md',
+          state: 'ready',
+          files: [
+            { path: 'README.md', size: 12, sha256: 'a', mediaType: 'text/markdown' },
+            { path: 'docs/guide.md', size: 20, sha256: 'b', mediaType: 'text/markdown' },
+            { path: 'src/app.js', size: 30, sha256: 'c', mediaType: 'text/javascript' },
+            { path: 'img/shot.png', size: 40, sha256: 'd', mediaType: 'image/png' },
+            { path: 'extra/page.html', size: 50, sha256: 'e', mediaType: 'text/html' },
+            { path: 'report.pdf', size: 60, sha256: 'f', mediaType: 'application/pdf' },
+          ],
+        },
+      };
+    }
+
+    async function openFile(filePath: string, seq = 2): Promise<ScionChatFilePreview> {
+      const el = document.createElement('scion-chat-file-preview') as ScionChatFilePreview;
+      document.body.appendChild(el);
+      el.target = {
+        kind: 'artifact',
+        id: ID,
+        seq,
+        name: filePath.split('/').pop() ?? filePath,
+        filePath,
+      };
+      for (let i = 0; i < 8; i++) {
+        await Promise.resolve();
+        await el.updateComplete;
+      }
+      return el;
+    }
+
+    it('renders a non-entry markdown file in the sandboxed artifact frame with Open raw and Download', async () => {
+      apiFetchMock.mockImplementation((path: string) =>
+        Promise.resolve(path.includes('/files/') ? text('# Guide\n\nBody') : json(multiFileMeta(2)))
+      );
+      const el = await openFile('docs/guide.md', 2);
+
+      expect(artifactCalls()).toEqual([
+        `/api/v1/artifacts/${ID}/versions/2`,
+        `/api/v1/artifacts/${ID}/versions/2/files/docs/guide.md?stream=1`,
+      ]);
+      expect(q(el, 'sl-dialog')?.getAttribute('label')).toBe('guide.md');
+      expect(q(el, '.version-badge')?.textContent?.trim()).toBe('v2');
+      const frame = q<ScionArtifactMarkdownFrame>(el, 'scion-artifact-markdown-frame');
+      expect(frame).toBeInstanceOf(ScionArtifactMarkdownFrameCtor);
+      expect(frame?.content).toBe('# Guide\n\nBody');
+      expect(frame?.entryPath).toBe('docs/guide.md');
+      expect(q(el, '.footer .path')?.textContent).toBe('docs/guide.md');
+      expect(buttons(el)).toEqual(['Open raw', 'Download']);
+      const [rawBtn, dlBtn] = Array.from(el.shadowRoot!.querySelectorAll('.footer sl-button'));
+      expect(rawBtn.getAttribute('href')).toBe(
+        `/api/v1/artifacts/${ID}/versions/2/files/docs/guide.md`
+      );
+      expect(rawBtn.getAttribute('target')).toBe('_blank');
+      expect(rawBtn.getAttribute('rel')).toBe('noopener noreferrer');
+      expect(dlBtn.getAttribute('href')).toBe(
+        `/api/v1/artifacts/${ID}/versions/2/files/docs/guide.md?download=1`
+      );
+      expect(dlBtn.getAttribute('download')).toBe('guide.md');
+    });
+
+    it('renders a non-inline code file in the read-only code editor with Download only', async () => {
+      apiFetchMock.mockImplementation((path: string) =>
+        Promise.resolve(
+          path.includes('/files/') ? text('export const x = 1;\n') : json(multiFileMeta(2))
+        )
+      );
+      const el = await openFile('src/app.js', 2);
+
+      expect(artifactCalls()).toEqual([
+        `/api/v1/artifacts/${ID}/versions/2`,
+        `/api/v1/artifacts/${ID}/versions/2/files/src/app.js?stream=1`,
+      ]);
+      const editor = q<HTMLElement & { content: string; readonly: boolean }>(
+        el,
+        'scion-code-editor'
+      );
+      expect(editor).not.toBeNull();
+      expect(editor?.content).toBe('export const x = 1;\n');
+      expect(editor?.hasAttribute('readonly')).toBe(true);
+      expect(buttons(el)).toEqual(['Download']);
+    });
+
+    it('renders an image file with object URL preview and Open raw + Download', async () => {
+      const origCreate = URL.createObjectURL;
+      const origRevoke = URL.revokeObjectURL;
+      URL.createObjectURL = () => 'blob:shot-1';
+      URL.revokeObjectURL = vi.fn();
+      try {
+        apiFetchMock.mockImplementation((path: string) =>
+          Promise.resolve(
+            path.includes('/files/')
+              ? { ok: true, status: 200, blob: () => Promise.resolve(new Blob(['png'])) }
+              : json(multiFileMeta(2))
+          )
+        );
+        const el = await openFile('img/shot.png', 2);
+        expect(q<HTMLImageElement>(el, 'img.file-preview-image')?.getAttribute('src')).toBe(
+          'blob:shot-1'
+        );
+        expect(buttons(el)).toEqual(['Open raw', 'Download']);
+      } finally {
+        URL.createObjectURL = origCreate;
+        URL.revokeObjectURL = origRevoke;
+      }
+    });
+
+    it('renders an HTML entry file via a minted view in the sandboxed frame with Open in new tab and Download', async () => {
+      apiFetchMock.mockImplementation((path: string, options?: RequestInit) =>
+        Promise.resolve(
+          path.endsWith('/view') && options?.method === 'POST'
+            ? json({ url: VIEW_URL, expiresAt: '2099-01-01T00:00:00Z' })
+            : json(htmlMeta(3))
+        )
+      );
+      const el = await openFile('index.html', 3);
+
+      expect(artifactCalls()).toEqual([
+        `/api/v1/artifacts/${ID}/versions/3`,
+        `/api/v1/artifacts/${ID}/versions/3/view`,
+      ]);
+      const frame = q(el, 'iframe');
+      expect(frame?.getAttribute('sandbox')).toBe('allow-scripts');
+      expect(frame?.getAttribute('src')).toBe(VIEW_URL);
+      expect(buttons(el)).toEqual(['Open in new tab', 'Download']);
+      const [openTabBtn] = Array.from(el.shadowRoot!.querySelectorAll('.footer sl-button'));
+      expect(openTabBtn.getAttribute('href')).toBe(VIEW_URL);
+      expect(openTabBtn.getAttribute('rel')).toBe('noopener noreferrer');
+    });
+
+    it('hides Open in new tab when an HTML entry view expires in filePath mode and restores it on Reload view', async () => {
+      const freshUrl = 'https://view.example.test/v/tok-file-2/index.html';
+      let viewCount = 0;
+      apiFetchMock.mockImplementation((path: string, options?: RequestInit) => {
+        if (path.endsWith('/view') && options?.method === 'POST') {
+          viewCount++;
+          return Promise.resolve(
+            json(
+              viewCount === 1
+                ? { url: VIEW_URL, expiresAt: '2000-01-01T00:00:00Z' }
+                : { url: freshUrl, expiresAt: '2099-01-01T00:00:00Z' }
+            )
+          );
+        }
+        return Promise.resolve(json(htmlMeta(3)));
+      });
+      const el = await openFile('index.html', 3);
+
+      expect(q(el, 'sl-alert.expired')?.textContent).toContain('This view has expired.');
+      // Expired view hides Open in new tab without falling back to Open raw.
+      expect(buttons(el)).toEqual(['Download']);
+
+      (q(el, 'sl-alert.expired sl-button') as HTMLElement).click();
+      for (let i = 0; i < 8; i++) {
+        await Promise.resolve();
+        await el.updateComplete;
+      }
+      expect(q(el, 'sl-alert.expired')).toBeNull();
+      expect(buttons(el)).toEqual(['Open in new tab', 'Download']);
+      const [openTabBtn] = Array.from(el.shadowRoot!.querySelectorAll('.footer sl-button'));
+      expect(openTabBtn.getAttribute('href')).toBe(freshUrl);
+    });
+
+    it('does not mint a view or fetch raw bytes for a non-entry HTML file', async () => {
+      apiFetchMock.mockResolvedValue(json(multiFileMeta(2)));
+      const el = await openFile('extra/page.html', 2);
+
+      expect(artifactCalls()).toEqual([`/api/v1/artifacts/${ID}/versions/2`]);
+      expect(q(el, 'iframe')).toBeNull();
+      expect(q(el, 'scion-code-editor')).toBeNull();
+      expect(q(el, '.file-preview-placeholder')?.textContent).toContain('Use the Download button');
+      expect(buttons(el)).toEqual(['Download']);
+    });
+
+    it.each([403, 404])(
+      'enforces the same unavailable state for %i in filePath mode without exposing raw or download links',
+      async (status) => {
+        apiFetchMock.mockResolvedValue(json({}, status));
+        const el = await openFile('docs/guide.md', 2);
+
+        expect(q(el, 'sl-dialog')?.getAttribute('label')).toBe('File unavailable');
+        expect(q(el, '.file-preview-placeholder.error')?.textContent).toContain(
+          ARTIFACT_UNAVAILABLE_MESSAGE
+        );
+        expect(q(el, '.footer .path')?.textContent).toBe('');
+        expect(buttons(el)).toEqual(['Close']);
+      }
+    );
   });
 });

@@ -480,6 +480,7 @@ func TestWriteDeletionFailure_AdminVsNonAdmin(t *testing.T) {
 		wantAPI    string
 	}{
 		{store.DeletionCodeConflict, http.StatusConflict, ErrCodeConflict},
+		{store.DeletionCodePlacementConflict, http.StatusConflict, ErrCodeConflict},
 		{store.DeletionCodeRuntimeUnavailable, http.StatusServiceUnavailable, brokerCodeRuntimeUnavailable},
 		{store.DeletionCodeRuntimeError, http.StatusBadGateway, ErrCodeRuntimeError},
 		{store.DeletionCodeInDoubt, http.StatusBadGateway, ErrCodeRuntimeError},
@@ -651,7 +652,7 @@ func TestDeleteAccepted202_BodyAdminVsNonAdmin(t *testing.T) {
 		seedDeletionWithError(t, s, agent.ID, seedLiveDeleting, "lease renew detail")
 		body := func(isAdmin bool) map[string]json.RawMessage {
 			rec := httptest.NewRecorder()
-			srv.writeDeleteAccepted(rec, agent.ID, isAdmin)
+			srv.writeDeleteAccepted(rec, context.Background(), agent.ID, isAdmin)
 			require.Equal(t, http.StatusAccepted, rec.Code)
 			obj := decodeObject(t, rec.Body.Bytes())
 			assert.JSONEq(t, `"`+agent.ID+`"`, string(obj["agentId"]))
@@ -856,6 +857,15 @@ func TestDeletionViewOnlyBuiltThroughRedaction(t *testing.T) {
 					computeSites = append(computeSites, fset.Position(call.Pos()).String())
 					assert.Equal(t, "deletion_redact.go", name, "store.ComputeAgentDeletion called outside the redaction helper at %s", fset.Position(call.Pos()))
 				}
+				if fn.Sel.Name == "agentDeletionViewForCaller" && (len(call.Args) == 4 || len(call.Args) == 5) {
+					viewSites = append(viewSites, fset.Position(call.Pos()).String())
+					if lit, ok := call.Args[3].(*ast.Ident); ok && lit.Name == "true" {
+						t.Errorf("agentDeletionViewForCaller with a literal true at %s", fset.Position(call.Pos()))
+					}
+					if name == "events.go" {
+						t.Errorf("events.go must use deletionViewForCaller(..., false), not agentDeletionViewForCaller (%s)", fset.Position(call.Pos()))
+					}
+				}
 			case *ast.Ident:
 				if fn.Name == "deletionViewForCaller" && len(call.Args) == 3 {
 					viewSites = append(viewSites, fset.Position(call.Pos()).String())
@@ -881,9 +891,9 @@ func TestDeletionViewOnlyBuiltThroughRedaction(t *testing.T) {
 	}
 	sort.Strings(viewSites)
 	assert.Len(t, computeSites, 1, "only deletionViewForCaller computes the view: %v", computeSites)
-	// enrichAgents, enrichAgent, three lifecycle responses (stop no-op,
-	// stop not recorded, final), the managed response, the 202 writer and
-	// the status event.
-	assert.Len(t, viewSites, 8, "deletion view call sites: %v", viewSites)
+	// enrichAgents, enrichAgent, handleSpaceMembers, three lifecycle
+	// responses (stop no-op, stop not recorded, final), the managed
+	// response, the 202 writer and the status event.
+	assert.Len(t, viewSites, 9, "deletion view call sites: %v", viewSites)
 	assert.Equal(t, 1, eventSites, "events.go builds the status event's deletion view once")
 }

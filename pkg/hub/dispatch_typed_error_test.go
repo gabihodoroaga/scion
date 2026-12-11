@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -59,7 +60,8 @@ func requireSkillRelay(t *testing.T, err error) {
 	require.True(t, relaySkillResolutionError(rec, err), "error is not the broker's typed skill error: %v", err)
 	assert.Equal(t, http.StatusTooManyRequests, rec.Code)
 	assert.Equal(t, "30", rec.Header().Get("Retry-After"))
-	code, details := errorBody(t, rec)
+	apiErr := decodeAPIError(t, rec.Body.Bytes()).Error
+	code, details := apiErr.Code, apiErr.Details
 	assert.Equal(t, skillResolutionErrorCode, code)
 	assert.Equal(t, "rate_limited", details["cause"])
 	assert.Contains(t, rec.Body.String(), "could not be resolved: rate limited")
@@ -103,7 +105,7 @@ func TestCrossNodeStart_RelaysRuntimeUnavailable(t *testing.T) {
 	require.True(t, writeBrokerRuntimeUnavailable(rec, err, "docker"), "error is not the broker's runtime_unavailable: %v", err)
 	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
 	assert.Equal(t, "17", rec.Header().Get("Retry-After"))
-	code, _ := errorBody(t, rec)
+	code := decodeAPIError(t, rec.Body.Bytes()).Error.Code
 	assert.Equal(t, brokerCodeRuntimeUnavailable, code)
 }
 
@@ -239,7 +241,7 @@ func TestCrossNodeDataOps_RelayTypedBrokerError(t *testing.T) {
 		rec := httptest.NewRecorder()
 		dispatchCreateErrorResponse(rec, err, f.agent.ID)
 		assert.Equal(t, http.StatusTooManyRequests, rec.Code, rec.Body.String())
-		code, _ := errorBody(t, rec)
+		code := decodeAPIError(t, rec.Body.Bytes()).Error.Code
 		assert.Equal(t, skillResolutionErrorCode, code)
 	})
 	t.Run("finalize_env", func(t *testing.T) {
@@ -483,7 +485,8 @@ func TestCrossNodeFinalizeEnvHandler_RelaysEnvStillMissing(t *testing.T) {
 	rec := doRequest(t, srv, http.MethodPost, "/api/v1/projects/"+agent.ProjectID+"/agents/"+agent.Slug+"/env",
 		map[string]interface{}{"env": map[string]string{"A_KEY": "v"}})
 	require.Equal(t, http.StatusUnprocessableEntity, rec.Code, rec.Body.String())
-	code, details := errorBody(t, rec)
+	apiErr := decodeAPIError(t, rec.Body.Bytes()).Error
+	code, details := apiErr.Code, apiErr.Details
 	assert.Equal(t, ErrCodeMissingEnvVars, code)
 	assert.Equal(t, []interface{}{"B_KEY"}, details["missingKeys"])
 	gather, ok := details["envGather"].(map[string]interface{})
@@ -551,7 +554,6 @@ func crossNodeHandlerServerWithOwner(t *testing.T, ownerErr error, phase state.P
 	ownerDisp := &ownerErrDispatcher{err: ownerErr}
 	owner.SetDispatcher(ownerDisp)
 	owner.execDispatch = owner.executeDispatch
-	owner.deliverMsg = owner.deliverMessage
 
 	requester := NewHTTPAgentDispatcherWithClient(s, &mockRuntimeBrokerClient{returnErr: ErrLifecycleDeferred}, false, slog.Default())
 	requester.SetTokenGenerator(staticTokenGenerator{token: "test-token"})
@@ -569,7 +571,8 @@ func TestCrossNodeStartHandler_RelaysTypedSkillError(t *testing.T) {
 	rec := doRequest(t, srv, http.MethodPost, "/api/v1/agents/"+agent.ID+"/"+string(api.AgentActionStart), nil)
 	require.Equal(t, http.StatusTooManyRequests, rec.Code, rec.Body.String())
 	assert.Equal(t, "30", rec.Header().Get("Retry-After"))
-	code, details := errorBody(t, rec)
+	apiErr := decodeAPIError(t, rec.Body.Bytes()).Error
+	code, details := apiErr.Code, apiErr.Details
 	assert.Equal(t, skillResolutionErrorCode, code)
 	assert.Equal(t, "rate_limited", details["cause"])
 }
@@ -581,7 +584,7 @@ func TestCrossNodeStopHandler_RelaysRuntimeUnavailable(t *testing.T) {
 	rec := doRequest(t, srv, http.MethodPost, "/api/v1/agents/"+agent.ID+"/"+string(api.AgentActionStop), nil)
 	require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
 	assert.Equal(t, "17", rec.Header().Get("Retry-After"))
-	code, _ := errorBody(t, rec)
+	code := decodeAPIError(t, rec.Body.Bytes()).Error.Code
 	assert.Equal(t, brokerCodeRuntimeUnavailable, code)
 }
 
@@ -605,7 +608,7 @@ func TestCrossNodeFinalizeEnvHandler_RelaysHubRefusals(t *testing.T) {
 			rec := doRequest(t, srv, http.MethodPost, "/api/v1/projects/"+agent.ProjectID+"/agents/"+agent.Slug+"/env",
 				map[string]interface{}{"env": map[string]string{"A_KEY": "v"}})
 			require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
-			code, _ := errorBody(t, rec)
+			code := decodeAPIError(t, rec.Body.Bytes()).Error.Code
 			assert.Equal(t, tc.wantCode, code)
 		})
 	}
@@ -621,7 +624,8 @@ func TestCrossNodeCreate_RelaysDeleteInProgress(t *testing.T) {
 	rec := httptest.NewRecorder()
 	dispatchCreateErrorResponse(rec, err, f.agent.ID)
 	assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
-	code, details := errorBody(t, rec)
+	apiErr := decodeAPIError(t, rec.Body.Bytes()).Error
+	code, details := apiErr.Code, apiErr.Details
 	assert.Equal(t, ErrCodeDeleteInProgress, code)
 	assert.Equal(t, f.agent.ID, details["agentId"])
 }
@@ -657,6 +661,25 @@ func TestDispatchFailureError_HubSentinels(t *testing.T) {
 		assert.ErrorAs(t, err, &missing)
 		assert.NotErrorIs(t, err, store.ErrDeleteInProgress)
 	})
+
+	t.Run("pre-send start sentinels and dial failure round trip", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			exec error
+			want error
+		}{
+			{"broker not connected", fmt.Errorf("broker b1 not connected: %w", errStartBrokerNotConnected), errStartBrokerNotConnected},
+			{"request not sent", fmt.Errorf("failed to send: %w (%w)", context.DeadlineExceeded, errStartRequestNotSent), errStartRequestNotSent},
+			{"run not begun", fmt.Errorf("%w: %w", errStartRunNotBegun, errors.New("store down")), errStartRunNotBegun},
+			{"bare dial OpError", fmt.Errorf("failed to send: %w", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}), errStartRequestNotSent},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				err := dispatchFailureError(row(dispatchFailureResult(tc.exec)))
+				assert.ErrorIs(t, err, tc.want)
+				assert.Equal(t, startReleased, startOutcomeOf(err))
+			})
+		}
+	})
 }
 
 // A cross-node create that the owner refused because the agent left the
@@ -678,7 +701,6 @@ func TestCrossNodeCreateHandler_LaunchInvalidPhaseKeepsRecord(t *testing.T) {
 	ownerDisp := &ownerErrDispatcher{err: fmt.Errorf("%w: %w", ErrLaunchInvalidPhase, store.ErrInvalidPhase)}
 	owner.SetDispatcher(ownerDisp)
 	owner.execDispatch = owner.executeDispatch
-	owner.deliverMsg = owner.deliverMessage
 
 	requesterClient := &mockRuntimeBrokerClient{returnErr: ErrLifecycleDeferred}
 	requester := NewHTTPAgentDispatcherWithClient(s, requesterClient, false, slog.Default())

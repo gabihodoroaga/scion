@@ -16,6 +16,7 @@ package tmuxdeliver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -82,8 +83,8 @@ func (t Timings) WithDefaults() Timings {
 // empty values. The script is a constant: nothing in it comes from a
 // request.
 func ProbeArgv() []string {
-	script := `if tmux has-session -t scion 2>/dev/null; then ` +
-		`echo "session=$(tmux display-message -p -t scion: '#{session_created}' 2>/dev/null)"; ` +
+	script := `if tmux has-session -t ` + Session + ` 2>/dev/null; then ` +
+		`echo "session=$(tmux display-message -p -t ` + Session + `: '#{session_created}' 2>/dev/null)"; ` +
 		`else echo "session="; fi; ` +
 		`echo "now=$(date +%s)"; ` +
 		`echo "initrun=$(` + regularFileGuard(state.HarnessInitRunFile) + ` && head -c 256 ` + state.HarnessInitRunFile + ` 2>/dev/null | head -n 1)"; ` +
@@ -120,6 +121,13 @@ type Probe struct {
 	// Deadline is line 2's hook-mode deadline; zero when the probe has no
 	// line 2 or is not in hook mode, which keeps the caller's deadline.
 	Deadline time.Duration
+	// HasSpec reports that the init-run file has a line 2 (the image's own
+	// ready spec); SpecSettle and SpecTimeout are its settle (the post-marker
+	// settle in hook mode, the session age in settle mode) and its hook
+	// deadline (zero in settle mode).
+	HasSpec     bool
+	SpecSettle  time.Duration
+	SpecTimeout time.Duration
 }
 
 // ParseProbe interprets ProbeArgv's output.
@@ -149,6 +157,10 @@ func ParseProbe(out string, settleFallback, settle time.Duration) Probe {
 	if run, ok := state.ParseInitRunSpec(fields["initrun"] + "\n" + fields["initspec"]); ok {
 		res.Mode, res.Nonce = run.Mode, run.Nonce
 		if run.HasSpec {
+			res.HasSpec, res.SpecSettle = true, run.Spec.Settle
+			if run.Mode == state.ReadyModeHook {
+				res.SpecTimeout = run.Spec.Timeout
+			}
 			if run.Mode == state.ReadyModeHook {
 				settle = run.Spec.Settle
 				res.Deadline = run.Spec.Timeout
@@ -217,6 +229,11 @@ const (
 	// WaitTargetGone: a probe failed and the Gone hook reported the target
 	// gone.
 	WaitTargetGone
+	// WaitOutOfBounds: the image's own ready spec (init-run line 2) has a
+	// settle or timeout above WaitConfig.BoundSettle or BoundTimeout. The
+	// wait stopped at once, without waiting or settling; Reason names the
+	// field (FieldReadySettle or FieldReadyTimeout).
+	WaitOutOfBounds
 )
 
 // WaitResult is what Wait returns. The caller logs it; Wait logs nothing.
@@ -231,6 +248,13 @@ type WaitResult struct {
 	FirstTimeout bool
 	// ProbeErr is the last probe error, if any.
 	ProbeErr error
+	// CompletedProbes is the number of probes that completed without error
+	// during the wait.
+	CompletedProbes int
+	// FinalProbeCutByDeadline is set with WaitTimedOut when the final probe's
+	// exec timeout was clipped to the remaining readiness deadline and failed
+	// with a deadline error while the caller's context remained live.
+	FinalProbeCutByDeadline bool
 }
 
 // WaitConfig configures one Wait.
@@ -250,12 +274,23 @@ type WaitConfig struct {
 	// before its hard stop. Zero means no cap: the exec path is unchanged.
 	MaxDeadline time.Duration
 	MaxSettle   time.Duration
+	// BoundSettle and BoundTimeout, when not zero, refuse an image ready
+	// spec above them: Wait returns WaitOutOfBounds after the first probe
+	// that shows it, instead of capping the spec. The deliver-message route
+	// sets them to its bounds (MaxReadySettle, MaxReadyTimeout), so it never
+	// shortens a harness's readiness policy; the caller then uses exec.
+	BoundSettle  time.Duration
+	BoundTimeout time.Duration
 	// Gone, when set, is asked after a failed probe whether the target is
 	// gone; true ends the wait at once.
 	Gone func(ctx context.Context, probeErr error) bool
 	// Now and Sleep replace the clock in tests; nil uses the real clock.
 	Now   func() time.Time
 	Sleep func(ctx context.Context, d time.Duration) bool
+	// ProbeTimeoutCtx derives a per-probe context bounded by d; nil uses
+	// context.WithTimeout. Tests set it so fake-clock tests create no real
+	// timers.
+	ProbeTimeoutCtx func(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc)
 }
 
 // Wait waits until the harness is ready to read a pasted message, polling
@@ -286,6 +321,10 @@ func Wait(ctx context.Context, cfg WaitConfig) WaitResult {
 	if sleep == nil {
 		sleep = sleepCtx
 	}
+	probeTimeoutCtx := cfg.ProbeTimeoutCtx
+	if probeTimeoutCtx == nil {
+		probeTimeoutCtx = context.WithTimeout
+	}
 	start := now()
 	capDeadline := func(d time.Duration) time.Duration {
 		if cfg.MaxDeadline > 0 && d > cfg.MaxDeadline {
@@ -301,27 +340,44 @@ func Wait(ctx context.Context, cfg WaitConfig) WaitResult {
 	}
 	deadline := start.Add(capDeadline(timings.Deadline))
 
-	probe := func() (Probe, error) {
-		probeTimeout := deadline.Sub(now())
+	probe := func() (Probe, bool, error) {
+		remainingBefore := deadline.Sub(now())
+		clipped := remainingBefore < ReadyProbeTimeout
+		probeTimeout := remainingBefore
 		if probeTimeout > ReadyProbeTimeout {
 			probeTimeout = ReadyProbeTimeout
 		}
 		if probeTimeout <= 0 {
 			probeTimeout = time.Millisecond
 		}
-		pctx, cancel := context.WithTimeout(ctx, probeTimeout)
+		pctx, cancel := probeTimeoutCtx(ctx, probeTimeout)
 		defer cancel()
 		out, err := cfg.Runner.Run(pctx, ProbeArgv(), nil)
 		if err != nil {
-			return Probe{Mode: ModeNoInitRun, Reason: "probe failed: " + err.Error()}, err
+			cutByDeadline := clipped && ctx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(pctx.Err(), context.DeadlineExceeded))
+			return Probe{Mode: ModeNoInitRun, Reason: "probe failed: " + err.Error()}, cutByDeadline, err
 		}
-		return ParseProbe(out, timings.SettleFallback, timings.Settle), nil
+		return ParseProbe(out, timings.SettleFallback, timings.Settle), false, nil
 	}
 
 	lastNonce := ""
 	var memo memoEntry
+	var lastCompleted Probe
+	completedProbes := 0
 	for first := true; ; first = false {
-		res, perr := probe()
+		res, cutByDeadline, perr := probe()
+		if perr == nil {
+			completedProbes++
+			lastCompleted = res
+		}
+		if res.HasSpec {
+			if cfg.BoundSettle > 0 && res.SpecSettle > cfg.BoundSettle {
+				return WaitResult{Outcome: WaitOutOfBounds, Mode: res.Mode, Reason: FieldReadySettle, Waited: now().Sub(start), CompletedProbes: completedProbes}
+			}
+			if cfg.BoundTimeout > 0 && res.SpecTimeout > cfg.BoundTimeout {
+				return WaitResult{Outcome: WaitOutOfBounds, Mode: res.Mode, Reason: FieldReadyTimeout, Waited: now().Sub(start), CompletedProbes: completedProbes}
+			}
+		}
 		if res.Deadline > 0 {
 			deadline = start.Add(capDeadline(res.Deadline))
 		}
@@ -331,7 +387,7 @@ func Wait(ctx context.Context, cfg WaitConfig) WaitResult {
 			}
 			lastNonce = res.Nonce
 		}
-		result := WaitResult{Mode: res.Mode, Reason: res.Reason, ProbeErr: perr}
+		result := WaitResult{Mode: res.Mode, Reason: res.Reason, ProbeErr: perr, CompletedProbes: completedProbes}
 		if res.Ready {
 			if res.Nonce != "" {
 				cfg.Memo.markReady(cfg.Key, res.Nonce)
@@ -364,8 +420,15 @@ func Wait(ctx context.Context, cfg WaitConfig) WaitResult {
 		}
 		remaining := deadline.Sub(now())
 		if remaining <= 0 {
+			report := res
+			if perr != nil && completedProbes > 0 {
+				report = lastCompleted
+			}
+			result.Mode = report.Mode
+			result.Reason = report.Reason
+			result.FinalProbeCutByDeadline = cutByDeadline
 			result.FirstTimeout = true
-			if res.Mode == state.ReadyModeHook && lastNonce != "" {
+			if report.Mode == state.ReadyModeHook && lastNonce != "" {
 				result.FirstTimeout = cfg.Memo.markTimedOut(cfg.Key, lastNonce)
 			}
 			result.Outcome, result.Waited = WaitTimedOut, now().Sub(start)

@@ -60,6 +60,10 @@ const (
 	FieldRuntimeState = "runtime_state"
 	// FieldStalledFromActivity holds the string denoting the stalled_from_activity field in the database.
 	FieldStalledFromActivity = "stalled_from_activity"
+	// FieldSuspendReason holds the string denoting the suspend_reason field in the database.
+	FieldSuspendReason = "suspend_reason"
+	// FieldSuspendPolicy holds the string denoting the suspend_policy field in the database.
+	FieldSuspendPolicy = "suspend_policy"
 	// FieldCurrentTurns holds the string denoting the current_turns field in the database.
 	FieldCurrentTurns = "current_turns"
 	// FieldCurrentModelCalls holds the string denoting the current_model_calls field in the database.
@@ -106,6 +110,10 @@ const (
 	FieldLastSeen = "last_seen"
 	// FieldLastActivityEvent holds the string denoting the last_activity_event field in the database.
 	FieldLastActivityEvent = "last_activity_event"
+	// FieldLastLiveProcessAt holds the string denoting the last_live_process_at field in the database.
+	FieldLastLiveProcessAt = "last_live_process_at"
+	// FieldLastLiveWorkAt holds the string denoting the last_live_work_at field in the database.
+	FieldLastLiveWorkAt = "last_live_work_at"
 	// FieldStartedAt holds the string denoting the started_at field in the database.
 	FieldStartedAt = "started_at"
 	// FieldDeletedAt holds the string denoting the deleted_at field in the database.
@@ -178,6 +186,10 @@ const (
 	FieldDeletionPrior = "deletion_prior"
 	// FieldDeletionRequest holds the string denoting the deletion_request field in the database.
 	FieldDeletionRequest = "deletion_request"
+	// FieldDeletionRetryCount holds the string denoting the deletion_retry_count field in the database.
+	FieldDeletionRetryCount = "deletion_retry_count"
+	// FieldDeletionNextRetryAt holds the string denoting the deletion_next_retry_at field in the database.
+	FieldDeletionNextRetryAt = "deletion_next_retry_at"
 	// FieldRunIntent holds the string denoting the run_intent field in the database.
 	FieldRunIntent = "run_intent"
 	// FieldRunIntentAt holds the string denoting the run_intent_at field in the database.
@@ -206,6 +218,16 @@ const (
 	FieldStartClaimLaunchID = "start_claim_launch_id"
 	// FieldSoftDeleteOpID holds the string denoting the soft_delete_op_id field in the database.
 	FieldSoftDeleteOpID = "soft_delete_op_id"
+	// FieldActivitySince holds the string denoting the activity_since field in the database.
+	FieldActivitySince = "activity_since"
+	// FieldLastDeliveryAt holds the string denoting the last_delivery_at field in the database.
+	FieldLastDeliveryAt = "last_delivery_at"
+	// FieldLastAttachedAt holds the string denoting the last_attached_at field in the database.
+	FieldLastAttachedAt = "last_attached_at"
+	// FieldIdleSuspendClaimUntil holds the string denoting the idle_suspend_claim_until field in the database.
+	FieldIdleSuspendClaimUntil = "idle_suspend_claim_until"
+	// FieldAutoSuspendClaimReason holds the string denoting the auto_suspend_claim_reason field in the database.
+	FieldAutoSuspendClaimReason = "auto_suspend_claim_reason"
 	// EdgeProject holds the string denoting the project edge name in mutations.
 	EdgeProject = "project"
 	// EdgeMemberships holds the string denoting the memberships edge name in mutations.
@@ -216,6 +238,8 @@ const (
 	EdgeHolds = "holds"
 	// EdgeReportedRuns holds the string denoting the reported_runs edge name in mutations.
 	EdgeReportedRuns = "reported_runs"
+	// EdgeSuspendScreen holds the string denoting the suspend_screen edge name in mutations.
+	EdgeSuspendScreen = "suspend_screen"
 	// Table holds the table name of the agent in the database.
 	Table = "agents"
 	// ProjectTable is the table that holds the project relation/edge.
@@ -253,6 +277,13 @@ const (
 	ReportedRunsInverseTable = "broker_reported_runs"
 	// ReportedRunsColumn is the table column denoting the reported_runs relation/edge.
 	ReportedRunsColumn = "agent_id"
+	// SuspendScreenTable is the table that holds the suspend_screen relation/edge.
+	SuspendScreenTable = "agent_suspend_screens"
+	// SuspendScreenInverseTable is the table name for the AgentSuspendScreen entity.
+	// It exists in this package in order to avoid circular dependency with the "agentsuspendscreen" package.
+	SuspendScreenInverseTable = "agent_suspend_screens"
+	// SuspendScreenColumn is the table column denoting the suspend_screen relation/edge.
+	SuspendScreenColumn = "agent_id"
 )
 
 // Columns holds all SQL columns for agent fields.
@@ -280,6 +311,8 @@ var Columns = []string{
 	FieldExitReason,
 	FieldRuntimeState,
 	FieldStalledFromActivity,
+	FieldSuspendReason,
+	FieldSuspendPolicy,
 	FieldCurrentTurns,
 	FieldCurrentModelCalls,
 	FieldImage,
@@ -303,6 +336,8 @@ var Columns = []string{
 	FieldUpdated,
 	FieldLastSeen,
 	FieldLastActivityEvent,
+	FieldLastLiveProcessAt,
+	FieldLastLiveWorkAt,
 	FieldStartedAt,
 	FieldDeletedAt,
 	FieldStateVersion,
@@ -339,6 +374,8 @@ var Columns = []string{
 	FieldDeletionError,
 	FieldDeletionPrior,
 	FieldDeletionRequest,
+	FieldDeletionRetryCount,
+	FieldDeletionNextRetryAt,
 	FieldRunIntent,
 	FieldRunIntentAt,
 	FieldRunIntentMarkedAt,
@@ -353,6 +390,11 @@ var Columns = []string{
 	FieldStartClaimHoldUntil,
 	FieldStartClaimLaunchID,
 	FieldSoftDeleteOpID,
+	FieldActivitySince,
+	FieldLastDeliveryAt,
+	FieldLastAttachedAt,
+	FieldIdleSuspendClaimUntil,
+	FieldAutoSuspendClaimReason,
 }
 
 // ValidColumn reports if the column name is valid (part of the table columns).
@@ -438,6 +480,8 @@ var (
 	DefaultDeletionPrior string
 	// DefaultDeletionRequest holds the default value on creation for the "deletion_request" field.
 	DefaultDeletionRequest string
+	// DefaultDeletionRetryCount holds the default value on creation for the "deletion_retry_count" field.
+	DefaultDeletionRetryCount int
 	// DefaultStartClaimKind holds the default value on creation for the "start_claim_kind" field.
 	DefaultStartClaimKind string
 	// DefaultStartClaimState holds the default value on creation for the "start_claim_state" field.
@@ -494,8 +538,9 @@ const DefaultMessageMode = MessageModeProject
 // MessageMode values.
 const (
 	MessageModeNone    MessageMode = "none"
-	MessageModeLineage MessageMode = "lineage"
-	MessageModeBranch  MessageMode = "branch"
+	MessageModeOwner   MessageMode = "owner"
+	MessageModeDirect  MessageMode = "direct"
+	MessageModeTree    MessageMode = "tree"
 	MessageModeProject MessageMode = "project"
 	MessageModeHub     MessageMode = "hub"
 )
@@ -507,10 +552,36 @@ func (mm MessageMode) String() string {
 // MessageModeValidator is a validator for the "message_mode" field enum values. It is called by the builders before save.
 func MessageModeValidator(mm MessageMode) error {
 	switch mm {
-	case MessageModeNone, MessageModeLineage, MessageModeBranch, MessageModeProject, MessageModeHub:
+	case MessageModeNone, MessageModeOwner, MessageModeDirect, MessageModeTree, MessageModeProject, MessageModeHub:
 		return nil
 	default:
 		return fmt.Errorf("agent: invalid enum value for message_mode field: %q", mm)
+	}
+}
+
+// SuspendPolicy defines the type for the "suspend_policy" enum field.
+type SuspendPolicy string
+
+// SuspendPolicyAuto is the default value of the SuspendPolicy enum.
+const DefaultSuspendPolicy = SuspendPolicyAuto
+
+// SuspendPolicy values.
+const (
+	SuspendPolicyAuto  SuspendPolicy = "auto"
+	SuspendPolicyNever SuspendPolicy = "never"
+)
+
+func (sp SuspendPolicy) String() string {
+	return string(sp)
+}
+
+// SuspendPolicyValidator is a validator for the "suspend_policy" field enum values. It is called by the builders before save.
+func SuspendPolicyValidator(sp SuspendPolicy) error {
+	switch sp {
+	case SuspendPolicyAuto, SuspendPolicyNever:
+		return nil
+	default:
+		return fmt.Errorf("agent: invalid enum value for suspend_policy field: %q", sp)
 	}
 }
 
@@ -622,6 +693,16 @@ func ByStalledFromActivity(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldStalledFromActivity, opts...).ToFunc()
 }
 
+// BySuspendReason orders the results by the suspend_reason field.
+func BySuspendReason(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldSuspendReason, opts...).ToFunc()
+}
+
+// BySuspendPolicy orders the results by the suspend_policy field.
+func BySuspendPolicy(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldSuspendPolicy, opts...).ToFunc()
+}
+
 // ByCurrentTurns orders the results by the current_turns field.
 func ByCurrentTurns(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldCurrentTurns, opts...).ToFunc()
@@ -725,6 +806,16 @@ func ByLastSeen(opts ...sql.OrderTermOption) OrderOption {
 // ByLastActivityEvent orders the results by the last_activity_event field.
 func ByLastActivityEvent(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldLastActivityEvent, opts...).ToFunc()
+}
+
+// ByLastLiveProcessAt orders the results by the last_live_process_at field.
+func ByLastLiveProcessAt(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldLastLiveProcessAt, opts...).ToFunc()
+}
+
+// ByLastLiveWorkAt orders the results by the last_live_work_at field.
+func ByLastLiveWorkAt(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldLastLiveWorkAt, opts...).ToFunc()
 }
 
 // ByStartedAt orders the results by the started_at field.
@@ -902,6 +993,16 @@ func ByDeletionRequest(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldDeletionRequest, opts...).ToFunc()
 }
 
+// ByDeletionRetryCount orders the results by the deletion_retry_count field.
+func ByDeletionRetryCount(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldDeletionRetryCount, opts...).ToFunc()
+}
+
+// ByDeletionNextRetryAt orders the results by the deletion_next_retry_at field.
+func ByDeletionNextRetryAt(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldDeletionNextRetryAt, opts...).ToFunc()
+}
+
 // ByRunIntent orders the results by the run_intent field.
 func ByRunIntent(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldRunIntent, opts...).ToFunc()
@@ -972,6 +1073,31 @@ func BySoftDeleteOpID(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldSoftDeleteOpID, opts...).ToFunc()
 }
 
+// ByActivitySince orders the results by the activity_since field.
+func ByActivitySince(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldActivitySince, opts...).ToFunc()
+}
+
+// ByLastDeliveryAt orders the results by the last_delivery_at field.
+func ByLastDeliveryAt(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldLastDeliveryAt, opts...).ToFunc()
+}
+
+// ByLastAttachedAt orders the results by the last_attached_at field.
+func ByLastAttachedAt(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldLastAttachedAt, opts...).ToFunc()
+}
+
+// ByIdleSuspendClaimUntil orders the results by the idle_suspend_claim_until field.
+func ByIdleSuspendClaimUntil(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldIdleSuspendClaimUntil, opts...).ToFunc()
+}
+
+// ByAutoSuspendClaimReason orders the results by the auto_suspend_claim_reason field.
+func ByAutoSuspendClaimReason(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldAutoSuspendClaimReason, opts...).ToFunc()
+}
+
 // ByProjectField orders the results by project field.
 func ByProjectField(field string, opts ...sql.OrderTermOption) OrderOption {
 	return func(s *sql.Selector) {
@@ -1034,6 +1160,13 @@ func ByReportedRuns(term sql.OrderTerm, terms ...sql.OrderTerm) OrderOption {
 		sqlgraph.OrderByNeighborTerms(s, newReportedRunsStep(), append([]sql.OrderTerm{term}, terms...)...)
 	}
 }
+
+// BySuspendScreenField orders the results by suspend_screen field.
+func BySuspendScreenField(field string, opts ...sql.OrderTermOption) OrderOption {
+	return func(s *sql.Selector) {
+		sqlgraph.OrderByNeighborTerms(s, newSuspendScreenStep(), sql.OrderByField(field, opts...))
+	}
+}
 func newProjectStep() *sqlgraph.Step {
 	return sqlgraph.NewStep(
 		sqlgraph.From(Table, FieldID),
@@ -1067,5 +1200,12 @@ func newReportedRunsStep() *sqlgraph.Step {
 		sqlgraph.From(Table, FieldID),
 		sqlgraph.To(ReportedRunsInverseTable, FieldID),
 		sqlgraph.Edge(sqlgraph.O2M, false, ReportedRunsTable, ReportedRunsColumn),
+	)
+}
+func newSuspendScreenStep() *sqlgraph.Step {
+	return sqlgraph.NewStep(
+		sqlgraph.From(Table, FieldID),
+		sqlgraph.To(SuspendScreenInverseTable, FieldID),
+		sqlgraph.Edge(sqlgraph.O2O, false, SuspendScreenTable, SuspendScreenColumn),
 	)
 }

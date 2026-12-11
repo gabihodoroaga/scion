@@ -13,7 +13,7 @@
 // limitations under the License.
 
 /**
- * A mocked hub for the Starred rail (web.chat_starred_messages): it serves
+ * A mocked hub for the Starred rail: it serves
  * GET /api/v1/chat/starred-conversations from its own star state (sorted
  * and paged as the hub does), the starred-only history and the star routes,
  * with mock data only. Used by star-rail.pw.ts.
@@ -140,12 +140,6 @@ export async function setupStarRail(
 ): Promise<StarRailHub> {
   const hub: StarRailHub = { conversations, sortMode, starredCalls: [] };
   await setupChatMobileMocks(pw);
-  await pw.addInitScript(() => {
-    window.__SCION_FEATURES__ = {
-      ...(window.__SCION_FEATURES__ ?? {}),
-      'web.chat_starred_messages': true,
-    };
-  });
   await pw.route('**/api/v1/chat/user-prefs', (route) => {
     if (route.request().method() === 'PUT') {
       void route.fulfill({ json: {} });
@@ -234,7 +228,42 @@ export async function setupStarRail(
       return;
     }
     if (path === '/api/v1/chat/stars') {
-      void route.fulfill({ json: { items: [] } });
+      const key = url.searchParams.get('conversationKey') ?? '';
+      const conv = byKey(key);
+      if (!conv) {
+        void route.fulfill({ json: { items: [] } });
+        return;
+      }
+      const limit = Number(url.searchParams.get('limit') ?? '20');
+      const offset = Number((url.searchParams.get('cursor') ?? 'o-0').slice(2));
+      const rows = [...conv.starred].sort((a, b) => b - a);
+      const slice = rows.slice(offset, offset + limit);
+      void route.fulfill({
+        json: {
+          items: slice.map((n) => {
+            const permalink =
+              conv.kind === 'dm'
+                ? `/chat/dm/${encodeURIComponent(conv.key)}#msg-${msgId(conv.key, n)}`
+                : `/chat/space/${conv.projectId}/thread/${conv.key}#msg-${msgId(conv.key, n)}`;
+            return {
+              messageId: msgId(conv.key, n),
+              conversationKey: conv.key,
+              conversationKind: conv.kind,
+              ...(conv.projectId
+                ? { projectId: conv.projectId, projectName: conv.projectName }
+                : {}),
+              conversationName: conv.name,
+              senderName: 'Mock Person',
+              messageCreatedAt: messageBody(conv, n).createdAt,
+              starredAt: new Date(Date.parse('2026-10-22T08:00:00Z') + n * 60_000).toISOString(),
+              excerpt: String(messageBody(conv, n).msg),
+              edited: false,
+              permalink,
+            };
+          }),
+          ...(offset + limit < rows.length ? { nextCursor: `o-${offset + limit}` } : {}),
+        },
+      });
       return;
     }
     const target = find(decodeURIComponent(path.split('/').pop() ?? ''));

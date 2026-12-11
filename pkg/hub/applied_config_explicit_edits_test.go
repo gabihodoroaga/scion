@@ -25,8 +25,10 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -54,6 +56,7 @@ import (
 func TestApplyAgentUpdate_ExplicitEditsSurviveReincarnate(t *testing.T) {
 	disp := newReincarnateTestDispatcher()
 	srv, s, project, broker := setupReincarnateTestServer(t, disp)
+	setServerExperimentDefault(t, srv, experiments.AgentEditHeld, false)
 	ctx := context.Background()
 
 	agent := newReincarnateTestAgent(t, s, project, broker, func(a *store.Agent) {
@@ -192,7 +195,7 @@ func TestApplyAgentUpdate_TemplateEnvRefreshesAfterEchoPatch(t *testing.T) {
 	updated, err := s.GetAgent(ctx, agent.ID)
 	require.NoError(t, err)
 	if updated.AppliedConfig.CreateInputs.InlineConfig != nil {
-		assert.NotContains(t, updated.AppliedConfig.CreateInputs.InlineConfig.Env, "K",
+		testutil.AssertEnvMapNotContainsKey(t, updated.AppliedConfig.CreateInputs.InlineConfig.Env, "K",
 			"an echoed template-sourced env key must not be recorded as explicit")
 	}
 
@@ -206,7 +209,7 @@ func TestApplyAgentUpdate_TemplateEnvRefreshesAfterEchoPatch(t *testing.T) {
 	// The echoed value is not frozen, and the template's env is not copied
 	// into the agent config either: it reaches the agent from the
 	// template's own file on the broker (ptone/scion#4222).
-	assert.NotContains(t, fresh.Env, "K", "reincarnate must not freeze the echoed value")
+	testutil.AssertEnvMapNotContainsKey(t, fresh.Env, "K", "reincarnate must not freeze the echoed value")
 }
 
 // TestApplyAgentUpdate_DeletesEnvKeyAndThinkingLevel is test-plan item 4: a
@@ -229,9 +232,9 @@ func TestApplyAgentUpdate_DeletesEnvKeyAndThinkingLevel(t *testing.T) {
 		}
 	})
 
-	// env without FOO -> deleted. thinking_level: null -> unset.
+	// env with FOO: null -> deleted (ptone/scion#5599). thinking_level: null -> unset.
 	rec := patchAgentConfig(t, srv, agent.ID, map[string]interface{}{
-		"env":            map[string]interface{}{},
+		"env":            map[string]interface{}{"FOO": nil},
 		"thinking_level": nil,
 	})
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
@@ -242,7 +245,7 @@ func TestApplyAgentUpdate_DeletesEnvKeyAndThinkingLevel(t *testing.T) {
 	require.NotNil(t, ci)
 	assert.Nil(t, ci.ThinkingLevel, "thinking_level:null must clear CreateInputs.ThinkingLevel")
 	if ci.InlineConfig != nil {
-		assert.NotContains(t, ci.InlineConfig.Env, "FOO", "a removed env key must be deleted from CreateInputs")
+		testutil.AssertEnvMapNotContainsKey(t, ci.InlineConfig.Env, "FOO", "a removed env key must be deleted from CreateInputs")
 		assert.Nil(t, ci.InlineConfig.ThinkingLevel, "thinking_level:null must clear the InlineConfig mirror too")
 	}
 }
@@ -273,6 +276,7 @@ func TestApplyAgentUpdate_AbsentVolumesKeptPresentEmptySystemPromptCleared(t *te
 
 	// The raw config object below has no "volumes" key at all (this page
 	// does not render volumes), and an explicit empty "system_prompt".
+	setServerExperimentDefault(t, srv, experiments.AgentEditHeld, false)
 	rec := patchAgentConfig(t, srv, agent.ID, map[string]interface{}{
 		"system_prompt": "",
 	})
@@ -317,7 +321,7 @@ func TestApplyAgentUpdate_SecretNamedEnvKeyStrippedByCleanup(t *testing.T) {
 	secretBackend := &cleanupTestSecretBackend{
 		byScope: map[string][]secret.SecretMeta{
 			"user/" + updated.OwnerID: {
-				{Name: "OWNER_SECRET", SecretType: "variable"},
+				{Name: "OWNER_SECRET", SecretType: store.SecretTypeEnvironment},
 			},
 		},
 	}
@@ -328,7 +332,7 @@ func TestApplyAgentUpdate_SecretNamedEnvKeyStrippedByCleanup(t *testing.T) {
 	cleaned, err := s.GetAgent(ctx, agent.ID)
 	require.NoError(t, err)
 	require.NotNil(t, cleaned.AppliedConfig.CreateInputs.InlineConfig)
-	assert.NotContains(t, cleaned.AppliedConfig.CreateInputs.InlineConfig.Env, "OWNER_SECRET",
+	testutil.AssertEnvMapNotContainsKey(t, cleaned.AppliedConfig.CreateInputs.InlineConfig.Env, "OWNER_SECRET",
 		"the existing applied-config-env-cleanup sweep must strip a secret-named key recorded by recordExplicitEdits")
 }
 
@@ -600,11 +604,11 @@ func TestApplyAgentUpdate_UntouchedSaveLeavesHubTelemetryAndEnvAlone(t *testing.
 	final, err := s.GetAgent(ctx, agent.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "changed-value", final.AppliedConfig.Env["EXPLICIT_KEY"])
-	assert.NotContains(t, final.AppliedConfig.Env, "SCION_AUTO_EXPOSE_PORTS",
+	testutil.AssertEnvMapNotContainsKey(t, final.AppliedConfig.Env, "SCION_AUTO_EXPOSE_PORTS",
 		"a fixture whose live env never had an auto-expose key must never gain one just because an unrelated row changed")
 	require.NotNil(t, final.AppliedConfig.CreateInputs.InlineConfig)
 	assert.Equal(t, "changed-value", final.AppliedConfig.CreateInputs.InlineConfig.Env["EXPLICIT_KEY"])
-	assert.NotContains(t, final.AppliedConfig.CreateInputs.InlineConfig.Env, "SCION_AUTO_EXPOSE_PORTS")
+	testutil.AssertEnvMapNotContainsKey(t, final.AppliedConfig.CreateInputs.InlineConfig.Env, "SCION_AUTO_EXPOSE_PORTS")
 	// recordExplicitEdits never saw a "telemetry" key in either step's body
 	// (buildConfig only sends it when the user actually toggles it), so
 	// CreateInputs never picks it up as explicit -- the one thing Option C
@@ -969,6 +973,7 @@ func TestApplyAgentUpdate_GitHubTokenNeverTreatedAsRemoved(t *testing.T) {
 func TestApplyAgentUpdate_PresenceDetectionIsCaseInsensitive(t *testing.T) {
 	disp := newReincarnateTestDispatcher()
 	srv, s, project, broker := setupReincarnateTestServer(t, disp)
+	setServerExperimentDefault(t, srv, experiments.AgentEditHeld, false)
 	ctx := context.Background()
 
 	agent := newReincarnateTestAgent(t, s, project, broker, func(a *store.Agent) {

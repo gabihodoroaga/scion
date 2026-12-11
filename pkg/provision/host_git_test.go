@@ -21,11 +21,14 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -115,6 +118,7 @@ func fakeGit(t *testing.T) string {
 	// host-scoped credential helper; clear any inherited value first.
 	t.Setenv("SCION_SCOPED_GIT_CREDENTIAL", "")
 	t.Setenv("GIT_CONFIG_COUNT", "")
+	t.Setenv(EnvGitCheckoutWorkers, "")
 	return record
 }
 
@@ -160,7 +164,7 @@ func TestRunGitClone_ArgvEndsOptionsBeforeURL(t *testing.T) {
 			// Union: a non-hardened clone still carries the base host-side git pins.
 			want = append(want, util.HostGitArgs()...)
 		}
-		want = append(want, "clone", "--branch", "main", "--", cloneURL, dest)
+		want = append(want, "-c", "checkout.workers=16", "clone", "--branch", "main", "--", cloneURL, dest)
 		assert.Equal(t, want, argv, "hardened=%v", hardened)
 		if hardened {
 			assert.Equal(t, HostCloneProtocols, allow)
@@ -274,6 +278,84 @@ func TestCloneTokenHost_BoundToRecordedRemote(t *testing.T) {
 		_, ok := cloneTokenHost(tc.remote, tc.cloneURL)
 		assert.False(t, ok, "%s / %s must get no token", tc.remote, tc.cloneURL)
 	}
+}
+
+func TestCloneSSHKeyBound(t *testing.T) {
+	matched := []struct {
+		name, remote, cloneURL string
+	}{
+		{"scp standard", "github.com/org/repo", "git@github.com:org/repo.git"},
+		{"scp without .git", "github.com/org/repo", "git@github.com:org/repo"},
+		{"scp trailing slash", "github.com/org/repo", "git@github.com:org/repo.git/"},
+		{"scp custom user", "github.com/org/repo", "alice@github.com:org/repo.git"},
+		{"scp no user", "github.com/org/repo", "github.com:org/repo.git"},
+		{"scp case insensitive", "github.com/org/repo", "GIT@GitHub.COM:Org/Repo.git"},
+		{"scp from https remote", "https://github.com/org/repo.git", "git@github.com:org/repo.git"},
+		{"scp ipv6", "git@[::1]:org/repo.git", "git@[::1]:org/repo.git"},
+		{"ssh:// standard", "github.com/org/repo", "ssh://git@github.com/org/repo.git"},
+		{"ssh:// no user", "github.com/org/repo", "ssh://github.com/org/repo"},
+		{"ssh:// custom user", "github.com/org/repo", "ssh://deploy@github.com/org/repo.git"},
+		{"ssh:// case insensitive", "github.com/org/repo", "ssh://git@GitHub.COM/Org/Repo.git/"},
+		{"ssh:// explicit default port 22", "github.com/org/repo", "ssh://git@github.com:22/org/repo.git"},
+		{"ssh:// matching port from normalized", "altssh.gitlab.com:443/group/sub/repo", "ssh://git@altssh.gitlab.com:443/group/sub/repo.git"},
+		{"ssh:// matching port from ssh://", "ssh://git@host:2222/org/repo", "ssh://git@host:2222/org/repo.git"},
+		{"ssh:// matching loopback port", "ssh://git@127.0.0.1:45678/org/repo.git", "ssh://git@127.0.0.1:45678/org/repo"},
+		{"ssh:// https remote binds port 22", "https://github.com/org/repo.git", "ssh://git@github.com:22/org/repo.git"},
+		{"ssh:// ipv6", "ssh://git@[::1]/org/repo.git", "ssh://git@[::1]/org/repo"},
+		{"ssh:// ipv6 matching port", "ssh://git@[::1]:2222/org/repo.git", "ssh://git@[::1]:2222/org/repo"},
+		{"ssh:// from scp remote", "git@github.com:org/repo.git", "ssh://git@github.com/org/repo.git"},
+		{"git+ssh:// alias", "github.com/org/repo", "git+ssh://git@github.com/org/repo.git"},
+		{"ssh+git:// alias", "github.com/org/repo", "ssh+git://git@github.com/org/repo.git"},
+		{"uppercase SSH scheme", "github.com/org/repo", "SSH://git@github.com/org/repo.git"},
+	}
+	for _, tc := range matched {
+		t.Run("match/"+tc.name, func(t *testing.T) {
+			assert.True(t, CloneSSHKeyBound(tc.remote, tc.cloneURL), "%s / %s", tc.remote, tc.cloneURL)
+		})
+	}
+
+	refused := []struct {
+		name, remote, cloneURL string
+	}{
+		{"D11 https never matches", "github.com/org/repo", "https://github.com/org/repo.git"},
+		{"D11 https against ssh remote", "git@github.com:org/repo.git", "https://github.com/org/repo.git"},
+		{"http never matches", "github.com/org/repo", "http://github.com/org/repo.git"},
+		{"git:// never matches", "github.com/org/repo", "git://github.com/org/repo.git"},
+		{"file:// never matches", "github.com/org/repo", "file:///org/repo.git"},
+		{"local path", "github.com/org/repo", "/org/repo.git"},
+		{"different host scp", "github.com/org/repo", "git@gitlab.com:org/repo.git"},
+		{"different host ssh://", "github.com/org/repo", "ssh://git@gitlab.com/org/repo.git"},
+		{"look-alike host", "github.com/org/repo", "git@github.com.evil.example:org/repo.git"},
+		{"different owner", "github.com/org/repo", "git@github.com:other/repo.git"},
+		{"different repo", "github.com/org/repo", "git@github.com:org/other.git"},
+		{"extra path segment", "github.com/org/repo", "ssh://git@github.com/org/repo/extra.git"},
+		{"different port clone", "github.com/org/repo", "ssh://git@github.com:2222/org/repo.git"},
+		{"different port remote", "github.com:2222/org/repo", "ssh://git@github.com/org/repo.git"},
+		{"ssh:// port vs scp colon-number path", "ssh://git@host:2222/org/repo", "git@host:2222/org/repo"},
+		{"scp colon-number path vs ssh:// port", "git@host:2222/org/repo", "ssh://git@host:2222/org/repo"},
+		{"https project remote rejects non-22 ssh port", "https://github.com/org/repo.git", "ssh://git@github.com:2222/org/repo.git"},
+		{"https project remote with custom https port rejects same ssh port", "https://github.com:8443/org/repo.git", "ssh://git@github.com:8443/org/repo.git"},
+		{"ssh:// password", "github.com/org/repo", "ssh://git:pw@github.com/org/repo.git"},
+		{"scp password", "github.com/org/repo", "git@user:pw@github.com:org/repo.git"},
+		{"ssh:// query", "github.com/org/repo", "ssh://git@github.com/org/repo.git?x=1"},
+		{"ssh:// fragment", "github.com/org/repo", "ssh://git@github.com/org/repo.git#frag"},
+		{"empty remote", "", "git@github.com:org/repo.git"},
+		{"host-only remote", "github.com", "ssh://git@github.com"},
+		{"leading dash", "github.com/org/repo", "-oProxyCommand=id:org/repo.git"},
+		{"ext remote helper", "github.com/org/repo", "ext::sh -c id"},
+		{"control char", "github.com/org/repo", "git@github.com:org/repo\n.git"},
+		{"surrounding space", "github.com/org/repo", " git@github.com:org/repo.git"},
+	}
+	for _, tc := range refused {
+		t.Run("refuse/"+tc.name, func(t *testing.T) {
+			assert.False(t, CloneSSHKeyBound(tc.remote, tc.cloneURL), "%s / %s must be refused", tc.remote, tc.cloneURL)
+		})
+	}
+
+	// D11 symmetry: CloneTokenBound refuses SSH URLs and CloneSSHKeyBound refuses HTTPS URLs.
+	assert.False(t, CloneTokenBound("github.com/org/repo", "git@github.com:org/repo.git"))
+	assert.False(t, CloneTokenBound("github.com/org/repo", "ssh://git@github.com/org/repo.git"))
+	assert.False(t, CloneSSHKeyBound("github.com/org/repo", "https://github.com/org/repo.git"))
 }
 
 // tlsGitServer serves bareRepo over https (dumb HTTP) at /org/<name>,
@@ -419,4 +501,132 @@ func TestRunGitClone_TokenNotUsedForNonHTTPS(t *testing.T) {
 	assert.Contains(t, got, "SCOPED="+testCloneToken+"\n", "fixture check: the matching https URL gets the token via the scoped helper env")
 	assert.Contains(t, got, "CFG=5\n", "the host-scoped credential helper is installed after the resets")
 	assert.Contains(t, got, "TOKEN=\n", "the token is delivered via the scoped helper, never GITHUB_TOKEN")
+}
+
+// recordingGit puts a git on PATH that appends its argv (NUL-separated, one
+// invocation per line) to a log and then runs the real git, and returns the
+// log path.
+func recordingGit(t *testing.T) string {
+	t.Helper()
+	realGit, err := exec.LookPath("git")
+	require.NoError(t, err)
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "argv.log")
+	script := "#!/bin/sh\n" +
+		"for a in \"$@\"; do printf '%s\\0' \"$a\"; done >> '" + logPath + "'\n" +
+		"printf '\\n' >> '" + logPath + "'\n" +
+		"exec '" + realGit + "' \"$@\"\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return logPath
+}
+
+// recordedCalls returns the recorded invocations that contain every word of
+// sub, in order and adjacent.
+func recordedCalls(t *testing.T, logPath string, sub ...string) [][]string {
+	t.Helper()
+	data, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	var out [][]string
+	for _, line := range strings.Split(string(data), "\n") {
+		if line == "" {
+			continue
+		}
+		argv := strings.Split(strings.TrimSuffix(line, "\x00"), "\x00")
+		for i := 0; i+len(sub) <= len(argv); i++ {
+			if slices.Equal(argv[i:i+len(sub)], sub) {
+				out = append(out, argv)
+				break
+			}
+		}
+	}
+	return out
+}
+
+// assertCheckoutWorkers checks that argv carries "-c checkout.workers=<n>"
+// ahead of the subcommand word sub.
+func assertCheckoutWorkers(t *testing.T, argv []string, sub string, n int) {
+	t.Helper()
+	want := fmt.Sprintf("checkout.workers=%d", n)
+	cfg := slices.Index(argv, want)
+	cmd := slices.Index(argv, sub)
+	require.GreaterOrEqual(t, cfg, 1, "%q missing from %q", want, argv)
+	assert.Equal(t, "-c", argv[cfg-1], "checkout.workers must be passed with -c: %q", argv)
+	assert.Less(t, cfg, cmd, "checkout.workers must come before %q: %q", sub, argv)
+}
+
+// ProvisionShared's work-tree-writing git commands (the shared clone and
+// both forms of worktree add) run with parallel checkout workers, the
+// default 16 or SCION_GIT_CHECKOUT_WORKERS, passed on the command line: the
+// setting never lands in the repository config.
+func TestProvisionShared_ParallelCheckoutWorkers(t *testing.T) {
+	for _, tc := range []struct {
+		env  string
+		want int
+	}{
+		{env: "", want: DefaultGitCheckoutWorkers},
+		{env: "4", want: 4},
+		{env: "bogus", want: DefaultGitCheckoutWorkers},
+	} {
+		t.Run("env="+tc.env, func(t *testing.T) {
+			isolateGitConfig(t)
+			origin := initBareGitRepo(t)
+			workspace := filepath.Join(t.TempDir(), "workspace")
+			t.Setenv(EnvGitCheckoutWorkers, tc.env)
+			logPath := recordingGit(t)
+
+			require.NoError(t, ProvisionShared(mountedWorktreeInput(workspace, origin, "agent-1", "agent-one")))
+
+			clones := recordedCalls(t, logPath, "clone")
+			require.Len(t, clones, 1)
+			assertCheckoutWorkers(t, clones[0], "clone", tc.want)
+			adds := recordedCalls(t, logPath, "worktree", "add")
+			require.Len(t, adds, 1)
+			assert.Contains(t, adds[0], "-b")
+			assertCheckoutWorkers(t, adds[0], "worktree", tc.want)
+
+			// An existing branch that is not checked out: the -b form fails
+			// and the retry without -b also carries the setting.
+			runIn(t, workspace, "git", "branch", "reuse")
+			require.NoError(t, os.Truncate(logPath, 0))
+			require.NoError(t, ProvisionShared(mountedWorktreeInput(workspace, origin, "agent-2", "reuse")))
+			adds = recordedCalls(t, logPath, "worktree", "add")
+			require.Len(t, adds, 2)
+			assert.Contains(t, adds[0], "-b")
+			assert.NotContains(t, adds[1], "-b")
+			for _, argv := range adds {
+				assertCheckoutWorkers(t, argv, "worktree", tc.want)
+			}
+			assert.FileExists(t, filepath.Join(workspace, "worktrees", "agent-2", "README.md"))
+
+			repoConfig, err := os.ReadFile(filepath.Join(workspace, ".git", "config"))
+			require.NoError(t, err)
+			assert.NotContains(t, string(repoConfig), "workers", "checkout.workers must not be written to .git/config")
+		})
+	}
+}
+
+func TestParseSSHCloneHostPort(t *testing.T) {
+	cases := []struct {
+		url      string
+		wantHost string
+		wantPort int
+		wantOK   bool
+	}{
+		{"ssh://git@github.com/org/repo.git", "github.com", 22, true},
+		{"ssh://git@altssh.gitlab.com:443/group/repo.git", "altssh.gitlab.com", 443, true},
+		{"ssh://git@127.0.0.1:2222/org/repo.git", "127.0.0.1", 2222, true},
+		{"git@github.com:org/repo.git", "github.com", 22, true},
+		{"git@[::1]:org/repo.git", "::1", 22, true},
+		{"https://github.com/org/repo.git", "", 0, false},
+		{"git+ssh://git@github.com/org/repo.git", "github.com", 22, true},
+		{"ssh+git://git@github.com/org/repo.git", "github.com", 22, true},
+		{"SSH://git@github.com/org/repo.git", "github.com", 22, true},
+	}
+	for _, tc := range cases {
+		h, p, ok := ParseSSHCloneHostPort(tc.url)
+		assert.Equal(t, tc.wantOK, ok, tc.url)
+		assert.Equal(t, tc.wantHost, h, tc.url)
+		assert.Equal(t, tc.wantPort, p, tc.url)
+	}
 }

@@ -16,12 +16,17 @@ package hub
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
+	"net/http"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/gcp"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -61,6 +66,110 @@ import (
 
 // envTelemetryEnabled is the requester's telemetry on/off flag.
 const envTelemetryEnabled = "SCION_TELEMETRY_ENABLED"
+
+// ErrCodeTelemetryEnforcedByHub is returned when a caller tries to disable
+// telemetry while the hub operator has enforced telemetry fleet-wide.
+const ErrCodeTelemetryEnforcedByHub = "telemetry_enforced_by_hub"
+
+// configDisablesTelemetry reports whether cfg explicitly disables telemetry
+// via config.telemetry.enabled=false or a non-truthy SCION_TELEMETRY_ENABLED
+// env entry (matching the broker's resolveTelemetryOverride, which treats any
+// value other than "true" or "1" as disabled).
+func configDisablesTelemetry(cfg *api.ScionConfig) (string, bool) {
+	if cfg == nil {
+		return "", false
+	}
+	if cfg.Telemetry != nil && cfg.Telemetry.Enabled != nil && !*cfg.Telemetry.Enabled {
+		return "config.telemetry.enabled", true
+	}
+	if cfg.Env != nil {
+		if v, ok := cfg.Env[envTelemetryEnabled]; ok {
+			trimmed := strings.TrimSpace(v)
+			if trimmed != "true" && trimmed != "1" {
+				return "config.env." + envTelemetryEnabled, true
+			}
+		}
+	}
+	return "", false
+}
+
+// agentHasStoredTelemetryFalse reports whether agent's requester-stored
+// telemetry (CreateInputs.InlineConfig.Telemetry) is already explicitly
+// disabled, so an unchanged PATCH resend is allowed (mirroring project
+// settings PUT I1). Non-requester AppliedConfig.InlineConfig.Telemetry is
+// intentionally ignored so a copied non-requester false cannot be echoed as
+// requester intent while hub enforcement is active.
+func agentHasStoredTelemetryFalse(agent *store.Agent) bool {
+	if agent == nil || agent.AppliedConfig == nil {
+		return false
+	}
+	if t := requesterTelemetry(agent.AppliedConfig); t != nil && t.Enabled != nil && !*t.Enabled {
+		return true
+	}
+	return false
+}
+
+// writeTelemetryEnforcedRefusal writes a 400 telemetry_enforced_by_hub error
+// when a caller tries to disable telemetry on an agent while hub enforcement
+// is active.
+func writeTelemetryEnforcedRefusal(w http.ResponseWriter, field string) {
+	writeError(w, http.StatusBadRequest, ErrCodeTelemetryEnforcedByHub,
+		"telemetry is enforced by the hub operator and cannot be disabled for this agent",
+		map[string]interface{}{"field": field})
+}
+
+// telemetryEnforcementPrecheck refuses dispatch when hub-level telemetry
+// enforcement is active and the target runtime broker does not report the
+// templateTiers capability required to apply TelemetryPolicy.
+func (d *HTTPAgentDispatcher) telemetryEnforcementPrecheck(ctx context.Context, agent *store.Agent) error {
+	if d.telemetryEnforcedProvider == nil || !d.telemetryEnforcedProvider() {
+		return nil
+	}
+	if agent == nil || agent.RuntimeBrokerID == "" || d.store == nil {
+		return nil
+	}
+	broker, err := d.store.GetRuntimeBroker(ctx, agent.RuntimeBrokerID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		return fmt.Errorf("resolve runtime broker %s for telemetry enforcement check: %w", agent.RuntimeBrokerID, err)
+	}
+	if broker != nil && (broker.Capabilities == nil || !broker.Capabilities.TemplateTiers) {
+		slog.Warn("Dispatch refused: runtime broker lacks templateTiers capability required for enforced telemetry",
+			"agent_id", agent.ID,
+			"broker_id", agent.RuntimeBrokerID,
+			"code", api.LaunchCodeTelemetryEnforcementUnsupported)
+		return &RuntimeTargetRefusal{
+			Code:    api.LaunchCodeTelemetryEnforcementUnsupported,
+			Status:  http.StatusPreconditionFailed,
+			Message: "the runtime broker does not support enforced telemetry; upgrade the broker",
+			Details: map[string]interface{}{
+				"brokerId":   agent.RuntimeBrokerID,
+				"capability": "templateTiers",
+			},
+		}
+	}
+	return nil
+}
+
+// writeTelemetryEnforcementExperimentDisabled writes the 412 experiment_disabled
+// refusal when saving telemetry.enforced=true while experiment
+// agent_policy.telemetry_enforcement is off.
+func writeTelemetryEnforcementExperimentDisabled(w http.ResponseWriter) {
+	writeError(w, http.StatusPreconditionFailed, ErrCodeExperimentDisabled,
+		"telemetry.enforced is not enabled on this Hub (experiment "+experiments.AgentPolicyTelemetryEnforcement+" is off)",
+		map[string]interface{}{"experiment": experiments.AgentPolicyTelemetryEnforcement})
+}
+
+// telemetryGCPCredentialsSecretName is the well-known file secret name that
+// delivers a GCP service account key for sciontool telemetry export.
+const telemetryGCPCredentialsSecretName = "scion-telemetry-gcp-credentials"
+
+// gcpTelemetryBlockedWithoutCredentialsWarning is surfaced on dispatch when
+// GCP cloud telemetry is enabled for an agent in metadata mode block without
+// the telemetry credentials secret.
+const gcpTelemetryBlockedWithoutCredentialsWarning = "cloud telemetry is enabled for GCP, but this agent's metadata mode is block and the scion-telemetry-gcp-credentials secret is missing; cloud export will be disabled. Assign a service account (--service-account) or configure the scion-telemetry-gcp-credentials hub secret."
 
 // telemetryDispatch is the telemetry one dispatch delivers.
 type telemetryDispatch struct {
@@ -141,6 +250,10 @@ func (d *HTTPAgentDispatcher) dispatchTelemetry(agent *store.Agent, policy *bool
 		policy:    policy,
 		requester: requesterTelemetry(agent.AppliedConfig),
 	}
+	if d.telemetryEnforcedProvider != nil && d.telemetryEnforcedProvider() {
+		enforced := true
+		t.policy = &enforced
+	}
 	if d.hubTelemetryProvider != nil {
 		t.hubDefault = d.hubTelemetryProvider()
 	}
@@ -162,12 +275,14 @@ func (t telemetryDispatch) inlineConfig(stored *api.ScionConfig) *api.ScionConfi
 
 // wireTelemetry is the hub telemetry default the hub-defaults builder
 // (remoteHubAgentDefaults / startHubAgentDefaults) puts in
-// HubAgentDefaults.Telemetry: a copy, nil when there is none.
+// HubAgentDefaults.Telemetry: a copy with Hub-only Retention cleared, nil when
+// there is none.
 func (t telemetryDispatch) wireTelemetry() *api.TelemetryConfig {
 	if t.hubDefault == nil {
 		return nil
 	}
 	c := *t.hubDefault
+	c.Retention = nil
 	return &c
 }
 
@@ -209,6 +324,19 @@ func (s *Server) hubTelemetryDefault() *api.TelemetryConfig {
 	return &c
 }
 
+// telemetryEnforced reports whether hub-level telemetry enforcement is active:
+// both experiment agent_policy.telemetry_enforcement and opsettings
+// telemetry.enforced must be on. Single reader across the Hub.
+func (s *Server) telemetryEnforced() bool {
+	if !s.experimentEnabled(experiments.AgentPolicyTelemetryEnforcement) {
+		return false
+	}
+	s.mu.RLock()
+	enforced := s.config.TelemetryEnforced
+	s.mu.RUnlock()
+	return enforced
+}
+
 // warnRequesterTelemetryDropped adds a create warning when the requester's
 // telemetry sets fields other than enabled: no broker receives them, only
 // the on/off (injectRequesterEnabled).
@@ -248,4 +376,107 @@ func (s *Server) warnBrokerWithoutTemplateTiers(brokerID, brokerName string, cap
 		name = brokerID
 	}
 	s.agentLifecycleLog.Warn(brokerWithoutTemplateTiersWarning(name), "broker_id", brokerID)
+}
+
+// isGCPCloudEnabled reports whether this dispatch has telemetry enabled and
+// configured for GCP-native cloud export.
+func (t telemetryDispatch) isGCPCloudEnabled() bool {
+	if t.hubDefault == nil || t.hubDefault.Cloud == nil {
+		return false
+	}
+	if t.hubDefault.Cloud.Enabled != nil && !*t.hubDefault.Cloud.Enabled {
+		return false
+	}
+	if t.hubDefault.Cloud.Provider != "gcp" {
+		return false
+	}
+	if t.policy != nil {
+		return *t.policy
+	}
+	if t.requester != nil && t.requester.Enabled != nil {
+		return *t.requester.Enabled
+	}
+	if t.hubDefault.Enabled != nil {
+		return *t.hubDefault.Enabled
+	}
+	return true
+}
+
+func hasTelemetryGCPCredentials(env map[string]string, secrets []ResolvedSecret) bool {
+	if env != nil && strings.TrimSpace(env["SCION_OTEL_GCP_CREDENTIALS"]) != "" {
+		return true
+	}
+	for _, s := range secrets {
+		if s.Name == telemetryGCPCredentialsSecretName && s.Type == store.SecretTypeFile && s.Source == store.ScopeHub {
+			return true
+		}
+	}
+	return false
+}
+
+// dispatchRuntimeType returns the resolved runtime type for agent's dispatch
+// target, using the broker's stored profile when available and falling back to
+// agent.Runtime.
+func (d *HTTPAgentDispatcher) dispatchRuntimeType(ctx context.Context, agent *store.Agent) string {
+	if agent == nil {
+		return ""
+	}
+	var profileName string
+	if agent.AppliedConfig != nil {
+		profileName = agent.AppliedConfig.Profile
+	}
+	if d.store != nil && agent.RuntimeBrokerID != "" {
+		if broker, err := d.store.GetRuntimeBroker(ctx, agent.RuntimeBrokerID); err == nil && broker != nil {
+			if _, typ, ok := resolveAgentRuntimeProfileType(broker, profileName); ok && typ != "" {
+				return typ
+			}
+		}
+	}
+	return agent.Runtime
+}
+
+// effectiveDispatchGCPMetadataMode mirrors the broker's effectiveGCPMetadataMode
+// resolution: nil or empty MetadataMode defaults to block on non-Kubernetes
+// runtimes and passthrough on Kubernetes. A passthrough grant constrained by
+// RequireLocalRuntime folds to block on non-local runtimes.
+func (d *HTTPAgentDispatcher) effectiveDispatchGCPMetadataMode(ctx context.Context, agent *store.Agent) string {
+	if agent == nil {
+		return ""
+	}
+	runtimeType := d.dispatchRuntimeType(ctx, agent)
+	var mode string
+	var requireLocal bool
+	if agent.AppliedConfig != nil && agent.AppliedConfig.GCPIdentity != nil {
+		mode = agent.AppliedConfig.GCPIdentity.MetadataMode
+		requireLocal = agent.AppliedConfig.GCPIdentity.RequireLocalRuntime
+	}
+	if mode == "" {
+		if isKubernetesRuntimeType(runtimeType) {
+			return store.GCPMetadataModePassthrough
+		}
+		return store.GCPMetadataModeBlock
+	}
+	if mode == store.GCPMetadataModePassthrough && requireLocal && runtimeType != "" && !gcp.LocalOnlyProfileTypes[runtimeType] {
+		return store.GCPMetadataModeBlock
+	}
+	return mode
+}
+
+// warnGCPTelemetryBlockedWithoutCredentials adds a dispatch warning when GCP
+// cloud telemetry is enabled for an agent whose effective metadata mode is
+// block without the scion-telemetry-gcp-credentials secret.
+func (d *HTTPAgentDispatcher) warnGCPTelemetryBlockedWithoutCredentials(ctx context.Context, agent *store.Agent, tel telemetryDispatch, env map[string]string, secrets []ResolvedSecret) {
+	if agent == nil {
+		return
+	}
+	if d.effectiveDispatchGCPMetadataMode(ctx, agent) != store.GCPMetadataModeBlock {
+		return
+	}
+	if !tel.isGCPCloudEnabled() {
+		return
+	}
+	if hasTelemetryGCPCredentials(env, secrets) {
+		return
+	}
+	addDispatchWarnings(ctx, gcpTelemetryBlockedWithoutCredentialsWarning)
 }

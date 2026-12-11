@@ -120,7 +120,7 @@ func (e *ws4Env) adminLogin(iss *store.User, id string) []*http.Cookie {
 // sse opens the event stream with jar. Only refusals are asserted here: a
 // stream that is accepted would not return.
 func (e *ws4Env) sse(jar []*http.Cookie) *httptest.ResponseRecorder {
-	return e.do(tiReq{path: "/events?sub=notification.ti", cookies: jar})
+	return e.do(tiReq{path: "/events?sub=broker.ti", cookies: jar})
 }
 
 func (e *ws4Env) classify(jar []*http.Cookie) tiSessionResult {
@@ -911,7 +911,7 @@ func TestAdminWebSessions_MemberMintDecidesOnlyTheMemberCapability(t *testing.T)
 	e := newWS4Env(t, false, true)
 	fx := e.issue()
 	rec := &ws4DecisionRecorder{}
-	prev := e.srv.authzService.decisionAuditEmitter
+	prev := e.srv.authzService.DecisionAuditEmitter()
 	e.srv.authzService.SetDecisionAuditEmitter(rec)
 	t.Cleanup(func() { e.srv.authzService.SetDecisionAuditEmitter(prev) })
 

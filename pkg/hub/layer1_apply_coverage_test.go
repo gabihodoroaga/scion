@@ -57,8 +57,9 @@ type layer1LiveProbe struct {
 // dbUnwrittenLayer1Paths; when one becomes writable it needs a probe or the
 // restart_required flag.
 var layer1NotWritableKeys = map[string]string{
-	"default_max_agent_role": "accepted only as an unchanged echo of GET (dbUnwrittenLayer1Paths)",
-	"default_agent_role":     "accepted only as an unchanged echo of GET (dbUnwrittenLayer1Paths)",
+	"default_max_agent_role":          "accepted only as an unchanged echo of GET (dbUnwrittenLayer1Paths)",
+	"default_agent_role":              "accepted only as an unchanged echo of GET (dbUnwrittenLayer1Paths)",
+	"default_installation_agent_role": "accepted only as an unchanged echo of GET (dbUnwrittenLayer1Paths)",
 }
 
 func observeLocked[T any](f func(s *Server) T) func(s *Server, _ *OperationalSettings) any {
@@ -76,6 +77,17 @@ func observeTelemetry(s *Server, _ *OperationalSettings) any {
 		Default any
 		Config  any
 	}{s.config.TelemetryDefault, s.config.TelemetryConfig})
+	return string(b)
+}
+
+func observeBranding(s *Server, _ *OperationalSettings) any {
+	s.mu.RLock()
+	cfg := s.config.Branding.Clone()
+	s.mu.RUnlock()
+	b, _ := json.Marshal(struct {
+		Config *config.BrandingConfig
+		Public *config.PublicBranding
+	}{cfg, s.ResolvedBranding().Public()})
 	return string(b)
 }
 
@@ -183,7 +195,71 @@ var telemetryProbeDocs = map[string]string{
 	"telemetry.filter.sampling":                `{"filter":{"sampling":{"default":0.5}}}`,
 	"telemetry.filter.sampling.default":        `{"filter":{"sampling":{"default":0.5}}}`,
 	"telemetry.filter.sampling.rates":          `{"filter":{"sampling":{"rates":{"agent.tool.call":0.25}}}}`,
+	"telemetry.retention":                      `{"retention":{"usage_events_days":40}}`,
+	"telemetry.retention.usage_events_days":    `{"retention":{"usage_events_days":40}}`,
+	"telemetry.retention.hourly_rollups_days":  `{"retention":{"hourly_rollups_days":7}}`,
+	"telemetry.retention.daily_rollups_days":   `{"retention":{"daily_rollups_days":180}}`,
+	"telemetry.retention.scope_counters_days":  `{"retention":{"scope_counters_days":75}}`,
+	"telemetry.retention.group_rollups_days":   `{"retention":{"group_rollups_days":180}}`,
+	"telemetry.retention.budget_state_days":    `{"retention":{"budget_state_days":45}}`,
+	"telemetry.retention.meter_health_days":    `{"retention":{"meter_health_days":15}}`,
+	"telemetry.retention.sweep_interval":       `{"retention":{"sweep_interval":"12h"}}`,
+	"telemetry.retention.batch_size":           `{"retention":{"batch_size":2500}}`,
 	"telemetry.resource":                       `{"resource":{"service.namespace":"probe"}}`,
+}
+
+// brandingProbeDocs maps each branding koanf path to a valid section document
+// that sets it and changes the running branding snapshot.
+var brandingProbeDocs = map[string]string{
+	"server.hub.branding":                              `{"name":"Probe Brand"}`,
+	"server.hub.branding.name":                         `{"name":"Probe Brand"}`,
+	"server.hub.branding.short_name":                   `{"short_name":"Probe"}`,
+	"server.hub.branding.subtitle":                     `{"subtitle":"Probe Subtitle"}`,
+	"server.hub.branding.attribution":                  `{"attribution":"hidden"}`,
+	"server.hub.branding.corners":                      `{"corners":"square"}`,
+	"server.hub.branding.font_sans":                    `{"font_sans":"ibm-plex-sans"}`,
+	"server.hub.branding.logo":                         `{"logo":{"light":"https://cdn.example.com/logo.svg"}}`,
+	"server.hub.branding.logo.light":                   `{"logo":{"light":"https://cdn.example.com/logo-light.svg"}}`,
+	"server.hub.branding.logo.dark":                    `{"logo":{"dark":"https://cdn.example.com/logo-dark.svg"}}`,
+	"server.hub.branding.icons":                        `{"icons":{"favicon":"https://cdn.example.com/favicon.svg"}}`,
+	"server.hub.branding.icons.favicon":                `{"icons":{"favicon":"https://cdn.example.com/favicon.svg"}}`,
+	"server.hub.branding.icons.apple_touch_icon":       `{"icons":{"apple_touch_icon":"https://cdn.example.com/apple.png"}}`,
+	"server.hub.branding.icons.icon_192":               `{"icons":{"icon_192":"https://cdn.example.com/192.png"}}`,
+	"server.hub.branding.icons.icon_512":               `{"icons":{"icon_512":"https://cdn.example.com/512.png"}}`,
+	"server.hub.branding.icons.icon_maskable_512":      `{"icons":{"icon_maskable_512":"https://cdn.example.com/maskable.png"}}`,
+	"server.hub.branding.accent_color":                 `{"accent_color":"#0d9488"}`,
+	"server.hub.branding.palette":                      `{"palette":{"primary":{"600":"#0f766e"}}}`,
+	"server.hub.branding.palette.primary":              `{"palette":{"primary":{"600":"#0f766e"}}}`,
+	"server.hub.branding.palette.neutral":              `{"palette":{"neutral":{"900":"#111827"}}}`,
+	"server.hub.branding.palette.success":              `{"palette":{"success":{"600":"#15803d"}}}`,
+	"server.hub.branding.palette.warning":              `{"palette":{"warning":{"600":"#b45309"}}}`,
+	"server.hub.branding.palette.danger":               `{"palette":{"danger":{"600":"#b91c1c"}}}`,
+	"server.hub.branding.palette.light":                `{"palette":{"light":{"primary":"#0f766e"}}}`,
+	"server.hub.branding.palette.light.bg":             `{"palette":{"light":{"bg":"#fafaf9"}}}`,
+	"server.hub.branding.palette.light.bg_subtle":      `{"palette":{"light":{"bg_subtle":"#ffffff"}}}`,
+	"server.hub.branding.palette.light.surface":        `{"palette":{"light":{"surface":"#fafaf9"}}}`,
+	"server.hub.branding.palette.light.surface_raised": `{"palette":{"light":{"surface_raised":"#fafaf9"}}}`,
+	"server.hub.branding.palette.light.text":           `{"palette":{"light":{"text":"#111827"}}}`,
+	"server.hub.branding.palette.light.text_secondary": `{"palette":{"light":{"text_secondary":"#334155"}}}`,
+	"server.hub.branding.palette.light.text_muted":     `{"palette":{"light":{"text_muted":"#475569"}}}`,
+	"server.hub.branding.palette.light.border":         `{"palette":{"light":{"border":"#cbd5e1"}}}`,
+	"server.hub.branding.palette.light.primary":        `{"palette":{"light":{"primary":"#0f766e"}}}`,
+	"server.hub.branding.palette.light.primary_hover":  `{"palette":{"light":{"primary_hover":"#115e59"}}}`,
+	"server.hub.branding.palette.light.primary_active": `{"palette":{"light":{"primary_active":"#134e4a"}}}`,
+	"server.hub.branding.palette.light.primary_text":   `{"palette":{"light":{"primary_text":"#f8fafc"}}}`,
+	"server.hub.branding.palette.dark":                 `{"palette":{"dark":{"primary":"#2dd4bf"}}}`,
+	"server.hub.branding.palette.dark.bg":              `{"palette":{"dark":{"bg":"#020617"}}}`,
+	"server.hub.branding.palette.dark.bg_subtle":       `{"palette":{"dark":{"bg_subtle":"#0f172a"}}}`,
+	"server.hub.branding.palette.dark.surface":         `{"palette":{"dark":{"surface":"#0f172a"}}}`,
+	"server.hub.branding.palette.dark.surface_raised":  `{"palette":{"dark":{"surface_raised":"#1e293b"}}}`,
+	"server.hub.branding.palette.dark.text":            `{"palette":{"dark":{"text":"#ffffff"}}}`,
+	"server.hub.branding.palette.dark.text_secondary":  `{"palette":{"dark":{"text_secondary":"#e2e8f0"}}}`,
+	"server.hub.branding.palette.dark.text_muted":      `{"palette":{"dark":{"text_muted":"#cbd5e1"}}}`,
+	"server.hub.branding.palette.dark.border":          `{"palette":{"dark":{"border":"#475569"}}}`,
+	"server.hub.branding.palette.dark.primary":         `{"palette":{"dark":{"primary":"#2dd4bf"}}}`,
+	"server.hub.branding.palette.dark.primary_hover":   `{"palette":{"dark":{"primary_hover":"#5eead4"}}}`,
+	"server.hub.branding.palette.dark.primary_active":  `{"palette":{"dark":{"primary_active":"#99f6e4"}}}`,
+	"server.hub.branding.palette.dark.primary_text":    `{"palette":{"dark":{"primary_text":"#020617"}}}`,
 }
 
 func layer1LiveProbes(t *testing.T) map[string]layer1LiveProbe {
@@ -212,6 +288,14 @@ func layer1LiveProbes(t *testing.T) map[string]layer1LiveProbe {
 			observe: observeLocked(func(s *Server) any { return s.config.AutoSuspendStalled })},
 		"server.hub.stalled_threshold": {section: "lifecycle", doc: `{"stalled_threshold":"17m"}`,
 			observe: observeLocked(func(s *Server) any { return s.config.StalledThreshold })},
+		"server.hub.auto_suspend_idle": {section: "lifecycle", doc: `{"auto_suspend_idle":true}`,
+			observe: observeLocked(func(s *Server) any { return s.config.AutoSuspendIdle })},
+		"server.hub.idle_suspend_after": {section: "lifecycle", doc: `{"idle_suspend_after":"23m"}`,
+			observe: observeLocked(func(s *Server) any { return s.config.IdleSuspendAfter })},
+		"server.hub.background_liveness_cap_local": {section: "lifecycle", doc: `{"background_liveness_cap_local":"3h"}`,
+			observe: func(s *Server, _ *OperationalSettings) any { return s.backgroundLivenessCaps().Local }},
+		"server.hub.background_liveness_cap_reserved": {section: "lifecycle", doc: `{"background_liveness_cap_reserved":"45m"}`,
+			observe: func(s *Server, _ *OperationalSettings) any { return s.backgroundLivenessCaps().Reserved }},
 		"server.hub.soft_delete_retention": {section: "lifecycle", doc: `{"soft_delete_retention":"3h"}`,
 			observe: func(s *Server, _ *OperationalSettings) any { r, _ := s.softDeleteSettings(); return r }},
 		"server.hub.soft_delete_retain_files": {section: "lifecycle", doc: `{"soft_delete_retain_files":true}`,
@@ -228,6 +312,8 @@ func layer1LiveProbes(t *testing.T) map[string]layer1LiveProbe {
 			observe: observeLocked(func(s *Server) any { return s.config.EnforceBrokerQuotas })},
 		"agent_secrets.user_scope_only": {section: "agent_secrets", doc: `{"user_scope_only":true}`,
 			observe: observeLocked(func(s *Server) any { return s.config.AgentSecretsUserScopeOnly })},
+		"broker_policy.admin_managed_only": {section: "broker_policy", doc: `{"admin_managed_only":true}`,
+			observe: observeLocked(func(s *Server) any { return s.config.BrokerPolicyAdminManagedOnly })},
 		"project_defaults.default_scratchpad": {section: "project_defaults", doc: `{"default_scratchpad":false}`,
 			observe: func(_ *Server, o *OperationalSettings) any { return o.ProjectDefaultScratchpad() }},
 
@@ -266,11 +352,32 @@ func layer1LiveProbes(t *testing.T) map[string]layer1LiveProbe {
 			observe: func(s *Server, _ *OperationalSettings) any { return s.contentURLAllowSameSiteLiveValue() }},
 
 		// github_app
-		"server.github_app":                  {section: "github_app", base: ghBase + `}`, doc: ghBase + `,"api_base_url":"https://ghe.example.com/api/v3"}`, observe: observeGitHubApp},
-		"server.github_app.api_base_url":     {section: "github_app", base: ghBase + `}`, doc: ghBase + `,"api_base_url":"https://ghe.example.com/api/v3"}`, observe: observeGitHubApp},
-		"server.github_app.webhooks_enabled": {section: "github_app", base: ghBase + `}`, doc: ghBase + `,"webhooks_enabled":true}`, observe: observeGitHubApp},
-		"server.github_app.installation_url": {section: "github_app", base: ghBase + `}`, doc: ghBase + `,"installation_url":"https://github.com/apps/probe/installations/new"}`, observe: observeGitHubApp},
-		"server.github_app.private_key_path": {section: "github_app", base: ghBase + `}`, doc: ghBase + `,"private_key_path":"/etc/probe.pem"}`, observe: observeGitHubApp},
+		"server.github_app":                         {section: "github_app", base: ghBase + `}`, doc: ghBase + `,"api_base_url":"https://ghe.example.com/api/v3"}`, observe: observeGitHubApp},
+		"server.github_app.api_base_url":            {section: "github_app", base: ghBase + `}`, doc: ghBase + `,"api_base_url":"https://ghe.example.com/api/v3"}`, observe: observeGitHubApp},
+		"server.github_app.webhooks_enabled":        {section: "github_app", base: ghBase + `}`, doc: ghBase + `,"webhooks_enabled":true}`, observe: observeGitHubApp},
+		"server.github_app.installation_url":        {section: "github_app", base: ghBase + `}`, doc: ghBase + `,"installation_url":"https://github.com/apps/probe/installations/new"}`, observe: observeGitHubApp},
+		"server.github_app.private_key_path":        {section: "github_app", base: ghBase + `}`, doc: ghBase + `,"private_key_path":"/etc/probe.pem"}`, observe: observeGitHubApp},
+		"server.github_app.app_slug":                {section: "github_app", base: ghBase + `}`, doc: ghBase + `,"app_slug":"scion-probe"}`, observe: observeGitHubApp},
+		"server.github_app.command_mention_aliases": {section: "github_app", base: ghBase + `}`, doc: ghBase + `,"command_mention_aliases":["scion","scion-probe"]}`, observe: observeGitHubApp},
+		"server.github_app.extra_repos_policy":      {section: "github_app", base: ghBase + `}`, doc: ghBase + `,"extra_repos_policy":"hub_admin"}`, observe: observeGitHubApp},
+
+		// jira
+		"server.jira":                  {section: "jira", doc: `{"site_url":"https://probe.atlassian.net"}`, observe: observeLocked(func(s *Server) any { return s.config.JiraConfig })},
+		"server.jira.site_url":         {section: "jira", doc: `{"site_url":"https://probe.atlassian.net"}`, observe: observeLocked(func(s *Server) any { return s.config.JiraConfig })},
+		"server.jira.cloud_id":         {section: "jira", doc: `{"cloud_id":"11111111-2222-3333-4444-555555555555"}`, observe: observeLocked(func(s *Server) any { return s.config.JiraConfig })},
+		"server.jira.webhooks_enabled": {section: "jira", doc: `{"webhooks_enabled":true}`, observe: observeLocked(func(s *Server) any { return s.config.JiraConfig })},
+		"server.jira.mcp_enabled":      {section: "jira", doc: `{"mcp_enabled":true}`, observe: observeLocked(func(s *Server) any { return s.config.JiraConfig })},
+		"server.jira.mcp_url":          {section: "jira", doc: `{"mcp_url":"https://mcp.example.com/v2/mcp"}`, observe: observeLocked(func(s *Server) any { return s.config.JiraConfig })},
+		"server.jira.api_base_url":     {section: "jira", doc: `{"api_base_url":"https://api.example.com"}`, observe: observeLocked(func(s *Server) any { return s.config.JiraConfig })},
+		"server.jira.auth_url":         {section: "jira", doc: `{"auth_url":"https://auth.example.com"}`, observe: observeLocked(func(s *Server) any { return s.config.JiraConfig })},
+
+		// scim
+		"server.scim":                       {section: "scim", doc: `{"enabled":true}`, observe: observeLocked(func(s *Server) any { return s.config.SCIMConfig })},
+		"server.scim.enabled":               {section: "scim", doc: `{"enabled":true}`, observe: observeLocked(func(s *Server) any { return s.config.SCIMConfig })},
+		"server.scim.max_tokens":            {section: "scim", doc: `{"max_tokens":25}`, observe: observeLocked(func(s *Server) any { return s.config.SCIMConfig })},
+		"server.scim.token_max_expiry_days": {section: "scim", doc: `{"token_max_expiry_days":180}`, observe: observeLocked(func(s *Server) any { return s.config.SCIMConfig })},
+		"server.scim.rate_limit_per_minute": {section: "scim", doc: `{"rate_limit_per_minute":240}`, observe: observeLocked(func(s *Server) any { return s.config.SCIMConfig })},
+		"server.scim.delete_mode":           {section: "scim", doc: `{"delete_mode":"safe_delete"}`, observe: observeLocked(func(s *Server) any { return s.config.SCIMConfig })},
 
 		// notifications
 		"server.notification_channels": {section: "notifications",
@@ -297,9 +404,9 @@ func layer1LiveProbes(t *testing.T) map[string]layer1LiveProbe {
 		// Sections with no koanf paths, read through getters.
 		"maintenance": {section: "maintenance", doc: `{"admin_mode":true,"maintenance_message":"probe"}`,
 			observe: func(s *Server, _ *OperationalSettings) any { on, msg := s.maintenance.State(); return []any{on, msg} }},
-		"messaging": {section: "messaging", doc: `{"conversation_envelope_switch":false}`,
-			observe: func(_ *Server, o *OperationalSettings) any { return o.ConversationEnvelopeSwitch() }},
-		"experiments": {section: "experiments", doc: `{"overrides":{"web.gcs_links":true}}`,
+		"messaging": {section: "messaging", doc: `{"offload_threshold_runes":4000}`,
+			observe: func(_ *Server, o *OperationalSettings) any { return o.OffloadThresholdRunes() }},
+		"experiments": {section: "experiments", doc: `{"overrides":{"web.fixture_flag":true}}`,
 			observe: func(_ *Server, o *OperationalSettings) any { return o.ExperimentsSnapshot().Overrides }},
 		"artifacts": {section: "artifacts", doc: `{"enabled":false}`,
 			observe: func(_ *Server, o *OperationalSettings) any { return o.Artifacts() }},
@@ -307,14 +414,59 @@ func layer1LiveProbes(t *testing.T) map[string]layer1LiveProbe {
 			observe: func(_ *Server, o *OperationalSettings) any { return o.ReadinessMarks() }},
 		"chat_retention": {section: "chat_retention", doc: `{"enabled":true,"messages_retention_days":30}`,
 			observe: func(_ *Server, o *OperationalSettings) any { return o.ChatRetention() }},
+		"decision_retention": {section: "decision_retention", doc: `{"enabled":true,"retention_days":30}`,
+			observe: func(_ *Server, o *OperationalSettings) any { return o.DecisionRetention() }},
 		"agent_delegation_policy": {section: "agent_delegation_policy", doc: `{"remove":{"hub":["agent.read"]}}`,
 			observe: func(_ *Server, o *OperationalSettings) any {
 				p, err := o.AgentDelegationPolicy()
 				return []any{p.Removes("hub", "agent.read"), err == nil}
 			}},
+		opsettings.RuleProposalsSectionName: {section: opsettings.RuleProposalsSectionName, doc: `{"max_pending_per_agent":7,"expiry_ttl":"24h"}`,
+			observe: func(s *Server, _ *OperationalSettings) any {
+				return s.ruleProposalsConfig(context.Background())
+			}},
+		"agent_limits": {section: opsettings.AgentLimitsSectionName, doc: `{"max_turns":50}`,
+			observe: func(_ *Server, o *OperationalSettings) any {
+				return o.AgentLimits()
+			}},
+		"server.hub.uploads.max_attachment_size": {section: opsettings.UploadsSectionName, doc: `{"max_attachment_size":20971520}`,
+			observe: func(s *Server, _ *OperationalSettings) any {
+				return s.ResolvedUploads().MaxAttachmentSize
+			}},
+		"server.hub.uploads.max_workspace_file_size": {section: opsettings.UploadsSectionName, doc: `{"max_workspace_file_size":83886080}`,
+			observe: func(s *Server, _ *OperationalSettings) any {
+				return s.ResolvedUploads().MaxWorkspaceFileSize
+			}},
+		"server.hub.uploads.chunk_bytes": {section: opsettings.UploadsSectionName, doc: `{"chunk_bytes":4194304}`,
+			observe: func(_ *Server, o *OperationalSettings) any {
+				return o.Uploads().ChunkBytes
+			}},
+		"server.hub.uploads.session_idle_ttl": {section: opsettings.UploadsSectionName, doc: `{"session_idle_ttl":"30m"}`,
+			observe: func(_ *Server, o *OperationalSettings) any {
+				return o.Uploads().SessionIdleTTL
+			}},
+		"server.hub.uploads.session_max_lifetime": {section: opsettings.UploadsSectionName, doc: `{"session_max_lifetime":"48h"}`,
+			observe: func(_ *Server, o *OperationalSettings) any {
+				return o.Uploads().SessionMaxLifetime
+			}},
+		"server.hub.uploads.max_sessions_per_user": {section: opsettings.UploadsSectionName, doc: `{"max_sessions_per_user":8}`,
+			observe: func(_ *Server, o *OperationalSettings) any {
+				return o.Uploads().MaxSessionsPerUser
+			}},
+		"server.hub.uploads.max_pending_bytes_per_user": {section: opsettings.UploadsSectionName, doc: `{"max_pending_bytes_per_user":4294967296}`,
+			observe: func(_ *Server, o *OperationalSettings) any {
+				return o.Uploads().MaxPendingBytesPerUser
+			}},
+		"server.hub.uploads.max_pending_bytes_hub": {section: opsettings.UploadsSectionName, doc: `{"max_pending_bytes_hub":34359738368}`,
+			observe: func(_ *Server, o *OperationalSettings) any {
+				return o.Uploads().MaxPendingBytesHub
+			}},
 	}
 	for path, doc := range telemetryProbeDocs {
 		p[path] = layer1LiveProbe{section: "telemetry", doc: doc, observe: observeTelemetry}
+	}
+	for path, doc := range brandingProbeDocs {
+		p[path] = layer1LiveProbe{section: opsettings.BrandingSectionName, doc: doc, observe: observeBranding}
 	}
 	return p
 }

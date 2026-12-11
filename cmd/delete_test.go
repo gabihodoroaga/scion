@@ -15,7 +15,6 @@
 package cmd
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -24,12 +23,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
 	"github.com/GoogleCloudPlatform/scion/pkg/hubclient"
-	"github.com/GoogleCloudPlatform/scion/pkg/hubsync"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -342,75 +339,6 @@ func TestDeleteAgentsViaHub_NoLocalFiles(t *testing.T) {
 	assert.Equal(t, "hub-only-agent", (*deletedAgents)[0])
 }
 
-func TestDeleteAgentsViaHub_LocalCleanupFailureCreatesStaleLocalNotToRegister(t *testing.T) {
-	orig := saveDeleteTestState()
-	defer orig.restore()
-
-	tmpHome := t.TempDir()
-	_ = os.Setenv("HOME", tmpHome)
-	preserveBranch = true
-
-	projectID := "project-stale-202"
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case r.URL.Path == "/healthz" && r.Method == http.MethodGet:
-			_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok"})
-		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/projects/"+projectID+"/agents/stale-agent":
-			w.WriteHeader(http.StatusNoContent)
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/projects/"+projectID+"/agents":
-			_ = json.NewEncoder(w).Encode(map[string]interface{}{
-				"agents":     []interface{}{},
-				"serverTime": time.Now().UTC().Format(time.RFC3339Nano),
-				"totalCount": 0,
-				"nextCursor": "",
-			})
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer server.Close()
-
-	projectDir := filepath.Join(tmpHome, "project", ".scion")
-	require.NoError(t, os.MkdirAll(projectDir, 0755))
-	createAgentDir(t, projectDir, "stale-agent")
-
-	// Force local cleanup to fail while keeping hubCtx.ProjectPath valid for state checkpointing.
-	projectPath = filepath.Join(tmpHome, "nonexistent-project-path")
-
-	client, err := hubclient.New(server.URL)
-	require.NoError(t, err)
-
-	hubCtx := &HubContext{
-		Client:      client,
-		Endpoint:    server.URL,
-		ProjectID:   projectID,
-		ProjectPath: projectDir,
-		IsGlobal:    false,
-	}
-
-	err = deleteAgentsViaHub(hubCtx, []string{"stale-agent"})
-	require.NoError(t, err)
-
-	state, err := config.LoadProjectState(projectDir)
-	require.NoError(t, err)
-	require.NotEmpty(t, state.LastSyncedAt, "expected watermark checkpoint after hub delete")
-
-	syncCtx := &hubsync.HubContext{
-		Client:      client,
-		ProjectID:   projectID,
-		BrokerID:    "",
-		ProjectPath: projectDir,
-		IsGlobal:    false,
-		Settings:    &config.Settings{},
-	}
-	result, err := hubsync.CompareAgents(context.Background(), syncCtx)
-	require.NoError(t, err)
-	assert.Empty(t, result.ToRegister, "stale local artifact should not be forced into ToRegister")
-	assert.Contains(t, result.StaleLocal, "stale-agent")
-	assert.True(t, result.IsInSync(), "stale-local-only result should still be in sync")
-}
-
 func TestDeleteStopped_AcceptsGlobalFlag(t *testing.T) {
 	orig := saveDeleteTestState()
 	defer orig.restore()
@@ -645,4 +573,58 @@ func TestDeleteCmd_ForceViaHubDoesNotWarnLocalMode(t *testing.T) {
 	assert.NotContains(t, stderr, "--force has no effect without a Hub")
 	require.Contains(t, queries, "hub-agent")
 	assert.Equal(t, "true", queries["hub-agent"].Get("force"))
+}
+
+// Synchronous 409 placement refusals on `scion delete` preserve local files
+// and never suggest retrying with `--force` (ptone/scion#4844).
+func TestDeleteAgentsViaHub_SynchronousPlacementRefusalDoesNotSuggestForce(t *testing.T) {
+	for _, apiCode := range []string{
+		"runtime_target_pin_stale",
+		"runtime_target_mismatch",
+		"runtime_broker_missing",
+	} {
+		t.Run(apiCode, func(t *testing.T) {
+			orig := saveDeleteTestState()
+			defer orig.restore()
+
+			tmpHome := t.TempDir()
+			_ = os.Setenv("HOME", tmpHome)
+			preserveBranch = true
+
+			projectDir := filepath.Join(tmpHome, "project", ".scion")
+			require.NoError(t, os.MkdirAll(projectDir, 0755))
+			projectPath = projectDir
+			agentDir := createAgentDir(t, projectDir, "pinned-agent")
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/healthz" {
+					_ = json.NewEncoder(w).Encode(map[string]interface{}{"status": "ok"})
+					return
+				}
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"error": map[string]interface{}{
+						"code":    apiCode,
+						"message": "agent a-1 is pinned to Runtime Broker \"b-1\" (target \"t-1\") but its saved placement is inconsistent; Scion will not operate on it through another Runtime Broker.",
+						"details": map[string]interface{}{
+							"agentId":      "a-1",
+							"deletionCode": "placement_conflict",
+						},
+					},
+				})
+			}))
+			defer server.Close()
+
+			hubCtx := newDeleteForceHubContext(t, server.URL, "project-placement")
+			hubCtx.ProjectPath = projectDir
+			err := deleteAgentsViaHub(hubCtx, []string{"pinned-agent"})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "saved placement is inconsistent")
+			assert.NotContains(t, err.Error(), "--force")
+			assert.NotContains(t, err.Error(), "force delete")
+			_, statErr := os.Stat(agentDir)
+			assert.NoError(t, statErr, "local agent directory must stay intact on placement refusal")
+		})
+	}
 }

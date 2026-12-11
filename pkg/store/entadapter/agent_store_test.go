@@ -18,10 +18,12 @@ package entadapter
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/store/enttest"
@@ -46,7 +48,11 @@ func newTestAgentStore(t *testing.T) (*AgentStore, string) {
 		Save(context.Background())
 	require.NoError(t, err)
 
-	return NewAgentStore(client), agentTestProjectUID.String()
+	as := NewAgentStore(client)
+	// The hub installs this gate (lifecycle.idle_suspend on); without one the
+	// store is lease-only.
+	as.SetIdleSuspendInProgressGate(func() bool { return true })
+	return as, agentTestProjectUID.String()
 }
 
 // makeAgent builds a minimal valid agent for the seeded project.
@@ -96,8 +102,9 @@ func TestAgentStore_CRUD(t *testing.T) {
 	_, err = s.GetAgentBySlug(ctx, projectID, "does-not-exist")
 	assert.ErrorIs(t, err, store.ErrNotFound)
 
-	// Update bumps state_version and persists changes.
+	// Update bumps state_version and persists config/identity changes without touching runtime status.
 	got.Name = "Renamed"
+	got.Image = "updated:v2"
 	got.Phase = "stopped"
 	require.NoError(t, s.UpdateAgent(ctx, got))
 	assert.Equal(t, int64(2), got.StateVersion)
@@ -105,7 +112,8 @@ func TestAgentStore_CRUD(t *testing.T) {
 	reread, err := s.GetAgent(ctx, a.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "Renamed", reread.Name)
-	assert.Equal(t, "stopped", reread.Phase)
+	assert.Equal(t, "updated:v2", reread.Image)
+	assert.Equal(t, "running", reread.Phase, "UpdateAgent must not overwrite runtime status phase")
 	assert.Equal(t, int64(2), reread.StateVersion)
 
 	// Delete is a hard delete.
@@ -183,6 +191,15 @@ func TestAgentStore_AncestryFilter(t *testing.T) {
 	assert.Empty(t, none.Items)
 }
 
+// softDeleteAgentAt marks agent id as soft-deleted at the given timestamp
+// through UpdateAgentDeletion (the store's soft-delete writer).
+func softDeleteAgentAt(t *testing.T, ctx context.Context, s store.AgentStore, id string, at time.Time) {
+	t.Helper()
+	n, err := s.UpdateAgentDeletion(ctx, id, store.DeletionPredicate{}, store.DeletionFields{DeletedAt: &at})
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+}
+
 // TestAgentStore_SoftDeleteExclusion verifies soft-deleted agents are hidden
 // from default listings but returned when explicitly included.
 func TestAgentStore_SoftDeleteExclusion(t *testing.T) {
@@ -195,9 +212,8 @@ func TestAgentStore_SoftDeleteExclusion(t *testing.T) {
 	gone := makeAgent(projectID, "gone")
 	require.NoError(t, s.CreateAgent(ctx, gone))
 
-	// Soft-delete via UpdateAgent setting DeletedAt.
-	gone.DeletedAt = time.Now()
-	require.NoError(t, s.UpdateAgent(ctx, gone))
+	// Soft-delete via UpdateAgentDeletion setting DeletedAt.
+	softDeleteAgentAt(t, ctx, s, gone.ID, time.Now())
 
 	// Default listing excludes the soft-deleted agent.
 	def, err := s.ListAgents(ctx, store.AgentFilter{}, store.ListOptions{})
@@ -223,8 +239,7 @@ func TestAgentStore_GetAgentBySlugExcludesSoftDeleted(t *testing.T) {
 	require.NoError(t, s.CreateAgent(ctx, a))
 
 	// Soft-delete the agent.
-	a.DeletedAt = time.Now()
-	require.NoError(t, s.UpdateAgent(ctx, a))
+	softDeleteAgentAt(t, ctx, s, a.ID, time.Now())
 
 	// Slug lookup must not return the soft-deleted record.
 	_, err := s.GetAgentBySlug(ctx, projectID, "reusable-slug")
@@ -534,7 +549,7 @@ func TestAgentStore_MarkStalledAgents(t *testing.T) {
 	active.LastSeen = now
 	require.NoError(t, s.CreateAgent(ctx, active))
 
-	updated, err := s.MarkStalledAgents(ctx, activityThreshold, heartbeatRecency)
+	updated, err := s.MarkStalledAgents(ctx, store.StallCutoffs{Activity: activityThreshold, Thinking: activityThreshold}, heartbeatRecency)
 	require.NoError(t, err)
 	require.Len(t, updated, 1)
 	assert.Equal(t, stalled.ID, updated[0].ID)
@@ -543,6 +558,247 @@ func TestAgentStore_MarkStalledAgents(t *testing.T) {
 
 	gotActive, _ := s.GetAgent(ctx, active.ID)
 	assert.Equal(t, "executing", gotActive.Activity)
+}
+
+func TestAgentStore_MarkStalledAgents_NoHookSinceStartHint(t *testing.T) {
+	ctx := context.Background()
+	s, projectID := newTestAgentStore(t)
+
+	now := time.Now()
+	staleStart := now.Add(-30 * time.Minute)
+	activityThreshold := now.Add(-15 * time.Minute)
+	heartbeatRecency := now.Add(-2 * time.Minute)
+
+	mkCandidate := func(slug, activity, msg string, startedAt, lastAct time.Time, turns int) *store.Agent {
+		a := makeAgent(projectID, slug)
+		a.Phase = string(state.PhaseRunning)
+		a.Activity = activity
+		a.Message = msg
+		a.StartedAt = startedAt
+		a.LastActivityEvent = lastAct
+		a.LastSeen = now
+		a.CurrentTurns = turns
+		require.NoError(t, s.CreateAgent(ctx, a))
+		return a
+	}
+
+	// Agents that never reported a hook event since start get the hint.
+	initOnly := mkCandidate("init-only", string(state.ActivityInitializing), "Agent started", staleStart, staleStart, 0)
+	settleReady := mkCandidate("settle-ready", string(state.ActivityWorking), "Harness started", staleStart, staleStart.Add(8*time.Second), 0)
+	deadlineReady := mkCandidate("deadline-ready", string(state.ActivityWorking), "Harness readiness not confirmed by deadline; assuming ready", staleStart, staleStart.Add(90*time.Second), 0)
+	startTimestampOnly := mkCandidate("start-ts-only", string(state.ActivityWorking), "", staleStart.Truncate(time.Second), staleStart, 0)
+
+	// Agents that reported hook activity before stalling do NOT get the hint.
+	sessionStarted := mkCandidate("session-started", string(state.ActivityWorking), "Session started", staleStart, staleStart.Add(2*time.Second), 0)
+	afterTurnReady := mkCandidate("after-turn-ready", string(state.ActivityWorking), "Ready", staleStart, staleStart.Add(5*time.Minute), 0)
+	thinking := mkCandidate("thinking", string(state.ActivityThinking), "Processing", staleStart, staleStart.Add(3*time.Minute), 0)
+	executing := mkCandidate("executing", string(state.ActivityExecuting), "Executing: Bash", staleStart, staleStart.Add(4*time.Minute), 0)
+	hadTurns := mkCandidate("had-turns", string(state.ActivityWorking), "Harness started", staleStart, staleStart.Add(8*time.Second), 1)
+
+	updated, err := s.MarkStalledAgents(ctx, store.StallCutoffs{Activity: activityThreshold, Thinking: activityThreshold}, heartbeatRecency)
+	require.NoError(t, err)
+	require.Len(t, updated, 9)
+
+	byID := make(map[string]store.Agent, len(updated))
+	for _, a := range updated {
+		byID[a.ID] = a
+	}
+
+	for _, wantHint := range []*store.Agent{initOnly, settleReady, deadlineReady, startTimestampOnly} {
+		got := byID[wantHint.ID]
+		assert.Equal(t, string(state.ActivityStalled), got.Activity, wantHint.Slug)
+		assert.Equal(t, state.StalledNoHookActivityHint, got.Message, "%s returned row should carry no-hook hint", wantHint.Slug)
+		persisted, err := s.GetAgent(ctx, wantHint.ID)
+		require.NoError(t, err)
+		assert.Equal(t, state.StalledNoHookActivityHint, persisted.Message, "%s persisted row should carry no-hook hint", wantHint.Slug)
+	}
+
+	for _, noHint := range []*store.Agent{sessionStarted, afterTurnReady, thinking, executing, hadTurns} {
+		got := byID[noHint.ID]
+		assert.Equal(t, string(state.ActivityStalled), got.Activity, noHint.Slug)
+		assert.Equal(t, noHint.Message, got.Message, "%s returned row must not get no-hook hint", noHint.Slug)
+		persisted, err := s.GetAgent(ctx, noHint.ID)
+		require.NoError(t, err)
+		assert.Equal(t, noHint.Message, persisted.Message, "%s persisted row must not get no-hook hint", noHint.Slug)
+	}
+
+	// Recovery without an explicit message (e.g. response-complete or live-work unstall)
+	// clears the stall hint so a recovered agent does not keep displaying it.
+	require.NoError(t, s.UpdateAgentStatus(ctx, initOnly.ID, store.AgentStatusUpdate{
+		Activity:    string(state.ActivityCompleted),
+		TaskSummary: "Done",
+	}))
+	gotCompleted, err := s.GetAgent(ctx, initOnly.ID)
+	require.NoError(t, err)
+	assert.Equal(t, string(state.ActivityCompleted), gotCompleted.Activity)
+	assert.Empty(t, gotCompleted.Message)
+
+	require.NoError(t, s.UpdateAgentStatus(ctx, settleReady.ID, store.AgentStatusUpdate{
+		Heartbeat:    true,
+		LiveWork:     &store.LiveWork{Kind: "tool", SuppressStall: true},
+		ReportSource: store.StatusReportSourceAgent,
+	}))
+	gotUnstalled, err := s.GetAgent(ctx, settleReady.ID)
+	require.NoError(t, err)
+	assert.Equal(t, string(state.ActivityWorking), gotUnstalled.Activity)
+	assert.Empty(t, gotUnstalled.Message)
+
+	// Recovery with an explicit hook message replaces the hint with the hook's message.
+	require.NoError(t, s.UpdateAgentStatus(ctx, deadlineReady.ID, store.AgentStatusUpdate{
+		Activity: string(state.ActivityThinking),
+		Message:  "Processing",
+	}))
+	gotThinking, err := s.GetAgent(ctx, deadlineReady.ID)
+	require.NoError(t, err)
+	assert.Equal(t, string(state.ActivityThinking), gotThinking.Activity)
+	assert.Equal(t, "Processing", gotThinking.Message)
+}
+
+// TestAgentStore_MarkStalledAgents_HarnessErrorExcluded pins that a
+// harness_error agent is never marked stalled (its reported reason must not
+// be replaced), but is still swept to offline when its heartbeats stop.
+func TestAgentStore_MarkStalledAgents_HarnessErrorExcluded(t *testing.T) {
+	ctx := context.Background()
+	s, projectID := newTestAgentStore(t)
+
+	now := time.Now()
+	errored := makeAgent(projectID, "harness-error")
+	errored.Phase = "running"
+	errored.Activity = string(state.ActivityHarnessError)
+	errored.Message = "model API: APIError (status 400)"
+	errored.LastActivityEvent = now.Add(-30 * time.Minute)
+	errored.LastSeen = now
+	require.NoError(t, s.CreateAgent(ctx, errored))
+
+	cutoff := now.Add(-15 * time.Minute)
+	updated, err := s.MarkStalledAgents(ctx, store.StallCutoffs{Activity: cutoff, Thinking: cutoff}, now.Add(-2*time.Minute))
+	require.NoError(t, err)
+	assert.Empty(t, updated)
+	got, err := s.GetAgent(ctx, errored.ID)
+	require.NoError(t, err)
+	assert.Equal(t, string(state.ActivityHarnessError), got.Activity)
+	assert.Equal(t, "model API: APIError (status 400)", got.Message)
+
+	// Heartbeats stop: offline is the truth.
+	require.NoError(t, s.client.Agent.UpdateOneID(uuid.MustParse(got.ID)).
+		SetLastSeen(now.Add(-10*time.Minute)).
+		Exec(ctx))
+	offline, err := s.MarkStaleAgentsOffline(ctx, now.Add(-5*time.Minute))
+	require.NoError(t, err)
+	require.Len(t, offline, 1)
+	assert.Equal(t, "offline", offline[0].Activity)
+}
+
+// TestAgentStore_MarkStalledAgents_QuotaExhaustedExcluded pins that a
+// quota_exhausted agent is never marked stalled (its reason and retry-after
+// hint must not be replaced), but is still swept to offline when its
+// heartbeats stop.
+func TestAgentStore_MarkStalledAgents_QuotaExhaustedExcluded(t *testing.T) {
+	ctx := context.Background()
+	s, projectID := newTestAgentStore(t)
+
+	now := time.Now()
+	limited := makeAgent(projectID, "quota-exhausted")
+	limited.Phase = "running"
+	limited.Activity = string(state.ActivityQuotaExhausted)
+	limited.Message = "model API: RESOURCE_EXHAUSTED (code 429): TPM quota exhausted (retry after 5m)"
+	limited.LastActivityEvent = now.Add(-30 * time.Minute)
+	limited.LastSeen = now
+	require.NoError(t, s.CreateAgent(ctx, limited))
+
+	cutoff := now.Add(-15 * time.Minute)
+	updated, err := s.MarkStalledAgents(ctx, store.StallCutoffs{Activity: cutoff, Thinking: cutoff}, now.Add(-2*time.Minute))
+	require.NoError(t, err)
+	assert.Empty(t, updated)
+	got, err := s.GetAgent(ctx, limited.ID)
+	require.NoError(t, err)
+	assert.Equal(t, string(state.ActivityQuotaExhausted), got.Activity)
+	assert.Equal(t, limited.Message, got.Message)
+
+	// Heartbeats stop: offline is the truth.
+	require.NoError(t, s.client.Agent.UpdateOneID(uuid.MustParse(got.ID)).
+		SetLastSeen(now.Add(-10*time.Minute)).
+		Exec(ctx))
+	offline, err := s.MarkStaleAgentsOffline(ctx, now.Add(-5*time.Minute))
+	require.NoError(t, err)
+	require.Len(t, offline, 1)
+	assert.Equal(t, "offline", offline[0].Activity)
+}
+
+func TestAgentStore_MarkStalledAgents_ThinkingCutoff(t *testing.T) {
+	ctx := context.Background()
+	s, projectID := newTestAgentStore(t)
+
+	now := time.Now()
+	cutoffs := store.StallCutoffs{
+		Activity: now.Add(-5 * time.Minute),
+		Thinking: now.Add(-20 * time.Minute),
+	}
+	heartbeatRecency := now.Add(-2 * time.Minute)
+
+	mk := func(slug, activity string, age time.Duration) *store.Agent {
+		t.Helper()
+		a := makeAgent(projectID, slug)
+		a.Phase = string(state.PhaseRunning)
+		a.Activity = activity
+		a.LastActivityEvent = now.Add(-age)
+		a.LastSeen = now
+		require.NoError(t, s.CreateAgent(ctx, a))
+		return a
+	}
+	setLiveWork := func(a *store.Agent, age time.Duration) {
+		t.Helper()
+		require.NoError(t, s.client.Agent.UpdateOneID(uuid.MustParse(a.ID)).
+			SetLastLiveWorkAt(now.Add(-age)).
+			Exec(ctx))
+	}
+
+	thinkingUnderCap := mk("thinking-6m", string(state.ActivityThinking), 6*time.Minute)
+	thinkingOverCap := mk("thinking-21m", string(state.ActivityThinking), 21*time.Minute)
+	thinkingRecentLive := mk("thinking-live-10m", string(state.ActivityThinking), 25*time.Minute)
+	setLiveWork(thinkingRecentLive, 10*time.Minute)
+	thinkingOldLive := mk("thinking-live-21m", string(state.ActivityThinking), 25*time.Minute)
+	setLiveWork(thinkingOldLive, 21*time.Minute)
+
+	workingStale := mk("working-6m", string(state.ActivityWorking), 6*time.Minute)
+	executingStale := mk("executing-6m", string(state.ActivityExecuting), 6*time.Minute)
+	workingRecentLive := mk("working-live-2m", string(state.ActivityWorking), 10*time.Minute)
+	setLiveWork(workingRecentLive, 2*time.Minute)
+
+	blockedExcluded := mk("blocked-30m", string(state.ActivityBlocked), 30*time.Minute)
+	idleExcluded := mk("idle-30m", string(state.ActivityIdle), 30*time.Minute)
+
+	updated, err := s.MarkStalledAgents(ctx, cutoffs, heartbeatRecency)
+	require.NoError(t, err)
+
+	byID := make(map[string]store.Agent, len(updated))
+	for _, a := range updated {
+		byID[a.ID] = a
+	}
+
+	assert.Len(t, updated, 4)
+	for _, want := range []struct {
+		agent *store.Agent
+		from  state.Activity
+	}{
+		{thinkingOverCap, state.ActivityThinking},
+		{thinkingOldLive, state.ActivityThinking},
+		{workingStale, state.ActivityWorking},
+		{executingStale, state.ActivityExecuting},
+	} {
+		got, ok := byID[want.agent.ID]
+		require.True(t, ok, "%s should be marked stalled", want.agent.Slug)
+		assert.Equal(t, string(state.ActivityStalled), got.Activity, want.agent.Slug)
+		assert.Equal(t, string(want.from), got.StalledFromActivity, want.agent.Slug)
+	}
+
+	for _, stay := range []*store.Agent{thinkingUnderCap, thinkingRecentLive, workingRecentLive, blockedExcluded, idleExcluded} {
+		_, stalled := byID[stay.ID]
+		assert.False(t, stalled, "%s should not be marked stalled", stay.Slug)
+		got, err := s.GetAgent(ctx, stay.ID)
+		require.NoError(t, err)
+		assert.Equal(t, stay.Activity, got.Activity, stay.Slug)
+	}
 }
 
 // TestCompositeStore_PurgeDeletedAgents_Cutoff pins the purge's eligibility
@@ -562,14 +818,12 @@ func TestCompositeStore_PurgeDeletedAgents_Cutoff(t *testing.T) {
 	// Old soft-deleted agent -> purged.
 	oldDeleted := makeAgent(projectID, "old-deleted")
 	require.NoError(t, s.CreateAgent(ctx, oldDeleted))
-	oldDeleted.DeletedAt = time.Now().Add(-48 * time.Hour)
-	require.NoError(t, s.UpdateAgent(ctx, oldDeleted))
+	softDeleteAgentAt(t, ctx, s, oldDeleted.ID, time.Now().Add(-48*time.Hour))
 
 	// Recently soft-deleted agent -> retained.
 	recentDeleted := makeAgent(projectID, "recent-deleted")
 	require.NoError(t, s.CreateAgent(ctx, recentDeleted))
-	recentDeleted.DeletedAt = time.Now().Add(-1 * time.Hour)
-	require.NoError(t, s.UpdateAgent(ctx, recentDeleted))
+	softDeleteAgentAt(t, ctx, s, recentDeleted.ID, time.Now().Add(-1*time.Hour))
 
 	// Live agent -> retained.
 	live := makeAgent(projectID, "live")
@@ -969,14 +1223,23 @@ func TestAgentStore_ExitCodeExitReason_Persistence(t *testing.T) {
 		assert.Equal(t, "crashed", got.ExitReason, "empty ExitReason in status update must not clear existing value")
 	})
 
-	t.Run("UpdateAgent round-trips ExitCode and ExitReason", func(t *testing.T) {
+	t.Run("UpdateAgent preserves ExitCode and ExitReason written by UpdateAgentStatus", func(t *testing.T) {
 		s, projectID := newTestAgentStore(t)
 		a := makeAgent(projectID, "exit-update")
 		require.NoError(t, s.CreateAgent(ctx, a))
 
 		ec := 42
-		a.ExitCode = &ec
-		a.ExitReason = "limits_exceeded"
+		require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{
+			Phase:      "error",
+			Activity:   "crashed",
+			ExitCode:   &ec,
+			ExitReason: "limits_exceeded",
+		}))
+
+		// Stale UpdateAgent with nil ExitCode and empty ExitReason must not clobber them.
+		a.ExitCode = nil
+		a.ExitReason = ""
+		a.TaskSummary = "metadata edit"
 		require.NoError(t, s.UpdateAgent(ctx, a))
 
 		got, err := s.GetAgent(ctx, a.ID)
@@ -984,6 +1247,7 @@ func TestAgentStore_ExitCodeExitReason_Persistence(t *testing.T) {
 		require.NotNil(t, got.ExitCode)
 		assert.Equal(t, 42, *got.ExitCode)
 		assert.Equal(t, "limits_exceeded", got.ExitReason)
+		assert.Equal(t, "metadata edit", got.TaskSummary)
 	})
 
 	t.Run("restart clears ExitCode and ExitReason", func(t *testing.T) {
@@ -1021,31 +1285,32 @@ func TestAgentStore_ExitCodeExitReason_Persistence(t *testing.T) {
 		assert.Equal(t, "", got.ExitReason, "ExitReason must be cleared on restart")
 	})
 
-	t.Run("UpdateAgent clears nil ExitCode", func(t *testing.T) {
+	t.Run("UpdateAgentStatus ClearExit clears ExitCode and ExitReason", func(t *testing.T) {
 		s, projectID := newTestAgentStore(t)
 		a := makeAgent(projectID, "exit-clear")
 		require.NoError(t, s.CreateAgent(ctx, a))
 
-		// Set an exit code via UpdateAgent
 		ec := 42
-		a.ExitCode = &ec
-		a.ExitReason = "crashed"
-		require.NoError(t, s.UpdateAgent(ctx, a))
+		require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{
+			Phase:      "error",
+			Activity:   "crashed",
+			ExitCode:   &ec,
+			ExitReason: "crashed",
+		}))
 
 		got, err := s.GetAgent(ctx, a.ID)
 		require.NoError(t, err)
 		require.NotNil(t, got.ExitCode)
 		assert.Equal(t, 42, *got.ExitCode)
 
-		// Clear ExitCode by setting it to nil via UpdateAgent
-		got.ExitCode = nil
-		got.ExitReason = ""
-		require.NoError(t, s.UpdateAgent(ctx, got))
+		require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{
+			ClearExit: true,
+		}))
 
 		got2, err := s.GetAgent(ctx, a.ID)
 		require.NoError(t, err)
-		assert.Nil(t, got2.ExitCode, "nil ExitCode via UpdateAgent must clear the field")
-		assert.Equal(t, "", got2.ExitReason, "empty ExitReason via UpdateAgent must clear the field")
+		assert.Nil(t, got2.ExitCode, "ClearExit via UpdateAgentStatus must clear ExitCode")
+		assert.Equal(t, "", got2.ExitReason, "ClearExit via UpdateAgentStatus must clear ExitReason")
 	})
 }
 
@@ -1333,6 +1598,87 @@ func TestListAgentsWithStaleNonTerminalReincarnationState_ExcludesAgentWithNonTe
 	assert.False(t, ids[owned.ID], "a stale agent with a fresh non-terminal record must be excluded")
 }
 
+// TestListAgentsWithStaleNonTerminalReincarnationState_ExcludesSoftDeletedAndCompletedAhead
+// covers ptone/scion#10731 (D1a): soft-deleted agents are excluded so the
+// orphan sweep does not retry them forever, and agents with a completed
+// reincarnation record ahead of their stored generation are excluded so the
+// orphan sweep does not clobber a live, completed reincarnation whose agent
+// bookkeeping write has not landed yet.
+func TestListAgentsWithStaleNonTerminalReincarnationState_ExcludesSoftDeletedAndCompletedAhead(t *testing.T) {
+	ctx := context.Background()
+	s, projectID := newTestAgentStore(t)
+	recStore := NewAgentReincarnationStore(s.client)
+	cutoff := time.Now()
+	staleClock := time.Now().Add(-time.Hour)
+
+	// Soft-deleted orphan: must be excluded.
+	deletedOrphan := makeAgent(projectID, "backstop-soft-deleted-orphan")
+	deletedOrphan.ReincarnationState = store.ReincarnationStateStarting
+	require.NoError(t, s.CreateAgent(ctx, deletedOrphan))
+	deletedOrphan.ReincarnationUpdatedAt = &staleClock
+	require.NoError(t, s.UpdateAgent(ctx, deletedOrphan))
+	deletedAt := time.Now()
+	n, err := s.UpdateAgentDeletion(ctx, deletedOrphan.ID, store.DeletionPredicate{}, store.DeletionFields{DeletedAt: &deletedAt})
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
+	softDeleted, err := s.GetAgent(ctx, deletedOrphan.ID)
+	require.NoError(t, err)
+	require.False(t, softDeleted.DeletedAt.IsZero(), "agent must be soft-deleted")
+
+	// Live agent at gen 1 whose record freshly reached completed (to_gen=2,
+	// completed_at >= cutoff): must be excluded so the live worker can finish
+	// persisting the agent completion write.
+	freshCompletedAt := cutoff.Add(time.Second)
+	completedAhead := makeAgent(projectID, "backstop-completed-ahead")
+	completedAhead.Generation = 1
+	completedAhead.ReincarnationState = store.ReincarnationStateStarting
+	require.NoError(t, s.CreateAgent(ctx, completedAhead))
+	completedAhead.ReincarnationUpdatedAt = &staleClock
+	require.NoError(t, s.UpdateAgent(ctx, completedAhead))
+	require.NoError(t, recStore.CreateAgentReincarnation(ctx, &store.AgentReincarnation{
+		AgentID: completedAhead.ID, FromGeneration: 1, ToGeneration: 2, State: store.AgentReincarnationStateCompleted, CompletedAt: &freshCompletedAt,
+	}))
+
+	// Live agent at gen 1 whose completed record (to_gen=2) is ALSO stale
+	// (completed_at < cutoff): the worker died or failed before writing the
+	// agent row, so Pass 2 must see it to roll it forward instead of wedging
+	// the agent forever (ptone/scion#10731 R1).
+	staleCompletedAt := cutoff.Add(-30 * time.Minute)
+	staleCompletedAhead := makeAgent(projectID, "backstop-stale-completed-ahead")
+	staleCompletedAhead.Generation = 1
+	staleCompletedAhead.ReincarnationState = store.ReincarnationStateStarting
+	require.NoError(t, s.CreateAgent(ctx, staleCompletedAhead))
+	staleCompletedAhead.ReincarnationUpdatedAt = &staleClock
+	require.NoError(t, s.UpdateAgent(ctx, staleCompletedAhead))
+	require.NoError(t, recStore.CreateAgentReincarnation(ctx, &store.AgentReincarnation{
+		AgentID: staleCompletedAhead.ID, FromGeneration: 1, ToGeneration: 2, State: store.AgentReincarnationStateCompleted, CompletedAt: &staleCompletedAt,
+	}))
+
+	// Live agent at gen 2 with only an older completed record (to_gen=2) and
+	// a stale non-terminal state (from a later orphaned migration): must still
+	// be included.
+	gen2Orphan := makeAgent(projectID, "backstop-gen2-orphan")
+	gen2Orphan.ReincarnationState = store.ReincarnationStateProvisioning
+	require.NoError(t, s.CreateAgent(ctx, gen2Orphan))
+	gen2Orphan.Generation = 2
+	gen2Orphan.ReincarnationUpdatedAt = &staleClock
+	require.NoError(t, s.UpdateAgent(ctx, gen2Orphan))
+	require.NoError(t, recStore.CreateAgentReincarnation(ctx, &store.AgentReincarnation{
+		AgentID: gen2Orphan.ID, FromGeneration: 1, ToGeneration: 2, State: store.AgentReincarnationStateCompleted,
+	}))
+
+	got, err := s.ListAgentsWithStaleNonTerminalReincarnationState(ctx, cutoff)
+	require.NoError(t, err)
+	ids := make(map[string]bool, len(got))
+	for _, a := range got {
+		ids[a.ID] = true
+	}
+	assert.False(t, ids[deletedOrphan.ID], "soft-deleted orphan must be excluded")
+	assert.False(t, ids[completedAhead.ID], "agent with fresh completed record ahead of its generation must be excluded")
+	assert.True(t, ids[staleCompletedAhead.ID], "agent with stale completed record ahead of its generation must be included for roll-forward")
+	assert.True(t, ids[gen2Orphan.ID], "live orphan at gen 2 with only a prior gen-2 completed record must be included")
+}
+
 // TestAgentStore_HarnessConfigFilter verifies filtering agents by the
 // harness_config shadow column (pkg/ent/schema/agent.go), which
 // CreateAgent/UpdateAgent keep in sync with the top-level
@@ -1376,6 +1722,74 @@ func TestAgentStore_HarnessConfigFilter(t *testing.T) {
 	all, err := s.ListAgents(ctx, store.AgentFilter{ProjectID: projectID}, store.ListOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, 3, all.TotalCount)
+}
+
+func TestEntAgentToStore_PopulatesHarnessConfigOnUnparsableAppliedConfig(t *testing.T) {
+	ctx := context.Background()
+	s, projectID := newTestAgentStore(t)
+
+	shell := makeAgent(projectID, "shell-corrupt-applied")
+	shell.AppliedConfig = &store.AgentAppliedConfig{HarnessConfig: "shell"}
+	require.NoError(t, s.CreateAgent(ctx, shell))
+
+	// Corrupt the JSON blob directly while keeping the indexed harness_config column intact.
+	uid := uuid.MustParse(shell.ID)
+	_, err := s.client.Agent.UpdateOneID(uid).SetAppliedConfig("{not json").Save(ctx)
+	require.NoError(t, err)
+
+	loaded, err := s.GetAgent(ctx, shell.ID)
+	require.NoError(t, err)
+	assert.Nil(t, loaded.AppliedConfig, "unparsable applied_config must decode to nil")
+	assert.Equal(t, "shell", loaded.HarnessConfig, "HarnessConfig must be populated from the indexed harness_config column")
+
+	// A subsequent whole-row UpdateAgent on the loaded struct (AppliedConfig=nil)
+	// must not erase the indexed harness_config shell marker.
+	loaded.Message = "routine status update"
+	require.NoError(t, s.UpdateAgent(ctx, loaded))
+
+	reloaded, err := s.GetAgent(ctx, shell.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "shell", reloaded.HarnessConfig, "UpdateAgent must preserve the shell marker when AppliedConfig is nil")
+
+	// UpdateAgentConfig with applied == nil (e.g. pending-config discard on a
+	// row whose applied_config failed to parse) must also leave harness_config
+	// untouched.
+	_, err = s.UpdateAgentConfig(ctx, shell.ID, reloaded.StateVersion, nil, nil)
+	require.NoError(t, err)
+
+	afterConfigUpdate, err := s.GetAgent(ctx, shell.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "shell", afterConfigUpdate.HarnessConfig, "UpdateAgentConfig(applied=nil) must preserve the shell marker")
+}
+
+func TestApplySucceededAgentInfo_PreservesShellHarnessConfig(t *testing.T) {
+	ctx := context.Background()
+	s, projectID := newTestAgentStore(t)
+
+	shell := makeAgent(projectID, "shell-launch-report")
+	shell.AppliedConfig = &store.AgentAppliedConfig{HarnessConfig: "shell"}
+	require.NoError(t, s.CreateAgent(ctx, shell))
+
+	uid := uuid.MustParse(shell.ID)
+	current, err := s.client.Agent.Get(ctx, uid)
+	require.NoError(t, err)
+
+	upd := s.client.Agent.UpdateOneID(uid)
+	applySucceededAgentInfo(upd, current, store.LaunchReport{
+		AgentConfig: store.BrokerAgentConfig{
+			HarnessConfig: "claude",
+			Image:         "scion-base:latest",
+		},
+	})
+	_, err = upd.Save(ctx)
+	require.NoError(t, err)
+
+	loaded, err := s.GetAgent(ctx, shell.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "shell", loaded.HarnessConfig, "broker launch report must not overwrite indexed shell harness_config")
+	require.NotNil(t, loaded.AppliedConfig)
+	assert.Equal(t, "shell", loaded.AppliedConfig.HarnessConfig, "broker launch report must not overwrite AppliedConfig.HarnessConfig on a shell agent")
+	assert.Equal(t, "scion-base:latest", loaded.AppliedConfig.Image, "non-harness fields from broker launch report must still apply")
 }
 
 // TestAgentStore_HarnessConfigFilter_NoEnv is an explicit no-env-field case:
@@ -1828,6 +2242,149 @@ func TestUpdateAgentStatus_ClearMessageIf(t *testing.T) {
 	assert.Equal(t, "newer", got.Message)
 }
 
+func TestUpdateAgentStatus_ContainerStatusIfAndRuntimeStateIf(t *testing.T) {
+	ctx := context.Background()
+	s, projectID := newTestAgentStore(t)
+	a := makeAgent(projectID, "conditional-echo-fields")
+	require.NoError(t, s.CreateAgent(ctx, a))
+
+	// Security: json:"-" prevents external callers from setting either
+	// precondition via JSON under any casing.
+	var decoded store.AgentStatusUpdate
+	require.NoError(t, json.Unmarshal([]byte(`{
+		"containerStatus": "running",
+		"runtimeState": "container:1",
+		"containerStatusIf": "stopped",
+		"ContainerStatusIf": "stopped",
+		"container_status_if": "stopped",
+		"runtimeStateIf": "container:0",
+		"RuntimeStateIf": "container:0",
+		"runtime_state_if": "container:0"
+	}`), &decoded))
+	assert.Equal(t, "running", decoded.ContainerStatus)
+	assert.Equal(t, "container:1", decoded.RuntimeState)
+	assert.Nil(t, decoded.ContainerStatusIf, "ContainerStatusIf must not be settable via JSON")
+	assert.Nil(t, decoded.RuntimeStateIf, "RuntimeStateIf must not be settable via JSON")
+
+	strPtr := func(v string) *string { return &v }
+
+	// Initial empty values: matching "" pointer applies both fields.
+	require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{
+		ContainerStatus:   "Up 1 hour",
+		ContainerStatusIf: strPtr(""),
+		RuntimeState:      "container:old",
+		RuntimeStateIf:    strPtr(""),
+	}))
+	got, err := s.GetAgent(ctx, a.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "Up 1 hour", got.ContainerStatus)
+	assert.Equal(t, "container:old", got.RuntimeState)
+
+	// Mismatched "" pointer preserves existing non-empty values.
+	require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{
+		ContainerStatus:   "Up 1 second",
+		ContainerStatusIf: strPtr(""),
+		RuntimeState:      "container:new",
+		RuntimeStateIf:    strPtr(""),
+	}))
+	got, err = s.GetAgent(ctx, a.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "Up 1 hour", got.ContainerStatus)
+	assert.Equal(t, "container:old", got.RuntimeState)
+
+	// Partial match: matching ContainerStatusIf applies ContainerStatus while
+	// mismatched RuntimeStateIf preserves RuntimeState (and ClearMessageIf still works).
+	const notice = "migrating"
+	require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{Message: notice}))
+	require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{
+		ContainerStatus:   "Up 2 seconds",
+		ContainerStatusIf: strPtr("Up 1 hour"),
+		RuntimeState:      "container:new",
+		RuntimeStateIf:    strPtr("container:wrong"),
+		ClearMessageIf:    notice,
+	}))
+	got, err = s.GetAgent(ctx, a.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "Up 2 seconds", got.ContainerStatus)
+	assert.Equal(t, "container:old", got.RuntimeState)
+	assert.Empty(t, got.Message)
+
+	// Reverse partial match: mismatched ContainerStatusIf preserves ContainerStatus
+	// while matching RuntimeStateIf applies RuntimeState.
+	require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{
+		ContainerStatus:   "Up 9 seconds",
+		ContainerStatusIf: strPtr("Up 1 hour"),
+		RuntimeState:      "container:new",
+		RuntimeStateIf:    strPtr("container:old"),
+	}))
+	got, err = s.GetAgent(ctx, a.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "Up 2 seconds", got.ContainerStatus)
+	assert.Equal(t, "container:new", got.RuntimeState)
+
+	// Nil pointers write unconditionally (existing behavior).
+	require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{
+		ContainerStatus: "Up 10 seconds",
+		RuntimeState:    "container:latest",
+	}))
+	got, err = s.GetAgent(ctx, a.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "Up 10 seconds", got.ContainerStatus)
+	assert.Equal(t, "container:latest", got.RuntimeState)
+
+	// Defensive guard (m7): a mismatched ContainerStatusIf on a phase
+	// transition across PhaseAtRest must NOT fall through into
+	// containerStatusOutlived and wipe current.ContainerStatus.
+	require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{
+		Phase:           string(state.PhaseRunning),
+		ContainerStatus: "Up 10 seconds",
+	}))
+	require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{
+		Phase:             string(state.PhaseStopped),
+		ContainerStatus:   "Up 1 second",
+		ContainerStatusIf: strPtr("Up 99 seconds"),
+	}))
+	got, err = s.GetAgent(ctx, a.ID)
+	require.NoError(t, err)
+	assert.Equal(t, string(state.PhaseStopped), got.Phase)
+	assert.Equal(t, "Up 10 seconds", got.ContainerStatus,
+		"mismatched ContainerStatusIf must not fall through to containerStatusOutlived")
+
+	// Defensive guard (m8): a rejected stop_queued write (mismatched
+	// ContainerStatusIf) must NOT clear an active idle-suspend claim.
+	claimUntil := time.Now().UTC().Add(time.Minute).Truncate(time.Microsecond)
+	_, err = s.client.Agent.UpdateOneID(uuid.MustParse(a.ID)).
+		SetIdleSuspendClaimUntil(claimUntil).
+		SetAutoSuspendClaimReason("idle").
+		Save(ctx)
+	require.NoError(t, err)
+
+	require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{
+		ContainerStatus:   store.ContainerStatusStopQueued,
+		ContainerStatusIf: strPtr("Up 99 seconds"),
+	}))
+	got, err = s.GetAgent(ctx, a.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "Up 10 seconds", got.ContainerStatus)
+	require.NotNil(t, got.IdleSuspendClaimUntil,
+		"mismatched stop_queued ContainerStatusIf must not clear IdleSuspendClaimUntil")
+	assert.True(t, got.IdleSuspendClaimUntil.Equal(claimUntil))
+	assert.Equal(t, "idle", got.AutoSuspendClaimReason,
+		"mismatched stop_queued ContainerStatusIf must not clear AutoSuspendClaimReason")
+
+	// Positive counterpart: when ContainerStatusIf matches for stop_queued,
+	// both ContainerStatus and the idle-suspend claim invalidation apply.
+	require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{
+		ContainerStatus:   store.ContainerStatusStopQueued,
+		ContainerStatusIf: strPtr("Up 10 seconds"),
+	}))
+	got, err = s.GetAgent(ctx, a.ID)
+	require.NoError(t, err)
+	assert.Equal(t, store.ContainerStatusStopQueued, got.ContainerStatus)
+	assert.Nil(t, got.IdleSuspendClaimUntil)
+	assert.Empty(t, got.AutoSuspendClaimReason)
+}
+
 // IfPhase makes UpdateAgentStatus conditional on the stored phase
 // (ptone/scion#2014): a mismatch writes nothing and returns ErrPhaseMismatch,
 // which is a version conflict.
@@ -1891,30 +2448,35 @@ func TestUpdateAgentStatus_ClearTerminalRemnants(t *testing.T) {
 	ctx := context.Background()
 	s, projectID := newTestAgentStore(t)
 	a := makeAgent(projectID, "clear-remnants")
+	a.Phase = "error"
+	a.Activity = "crashed"
 	require.NoError(t, s.CreateAgent(ctx, a))
 	code := 137
 	require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{
 		Phase: "starting", Message: "Agent crashed with exit code 137", ExitCode: &code, ExitReason: "crashed",
 	}))
-	row, err := s.GetAgent(ctx, a.ID)
-	require.NoError(t, err)
-	row.StalledFromActivity = "working"
-	require.NoError(t, s.UpdateAgent(ctx, row))
+	require.NoError(t, s.client.Agent.UpdateOneID(uuid.MustParse(a.ID)).SetStalledFromActivity("working").Exec(ctx))
 
-	// Without the flag, starting -> running keeps the message; the exit
-	// fields are cleared by the pre-running to running rule.
+	// Starting -> running is the new run's first running write, so it clears
+	// stale remnants (message, stalled marker, exit fields) even without the flag.
 	require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{Phase: "running"}))
 	got, err := s.GetAgent(ctx, a.ID)
 	require.NoError(t, err)
-	assert.NotEmpty(t, got.Message)
+	assert.Empty(t, got.Message)
+	assert.Empty(t, got.StalledFromActivity)
 	assert.Nil(t, got.ExitCode)
 	assert.Empty(t, got.ExitReason)
 
-	// Seed the exit fields again on the running row, so the flag's own
-	// clear is what the next step checks.
-	require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{ExitCode: &code, ExitReason: "crashed"}))
+	// Seed remnants on the running row, so the flag's own clear on a
+	// running -> running restart is what the next step checks.
+	require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{
+		Message: "Agent crashed with exit code 137", ExitCode: &code, ExitReason: "crashed",
+	}))
+	require.NoError(t, s.client.Agent.UpdateOneID(uuid.MustParse(a.ID)).SetStalledFromActivity("working").Exec(ctx))
 	got, err = s.GetAgent(ctx, a.ID)
 	require.NoError(t, err)
+	require.NotEmpty(t, got.Message)
+	require.NotEmpty(t, got.StalledFromActivity)
 	require.NotNil(t, got.ExitCode)
 	require.Equal(t, "crashed", got.ExitReason)
 
@@ -1931,6 +2493,96 @@ func TestUpdateAgentStatus_ClearTerminalRemnants(t *testing.T) {
 	got, err = s.GetAgent(ctx, a.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "fresh", got.Message)
+}
+
+// TestUpdateAgentStatus_PreRunningToRunningClearsStaleMessage verifies that
+// moving an agent from a pre-running phase (e.g. starting after a prior failed
+// launch) or suspended to running clears any stale Message and
+// StalledFromActivity when the running update does not supply a new Message,
+// while preserving explicit messages and error rollbacks (ptone/scion#9889).
+func TestUpdateAgentStatus_PreRunningToRunningClearsStaleMessage(t *testing.T) {
+	ctx := context.Background()
+	const staleErr = "agent start refused: the configured metadata protection could not be set up in this container (metadata_protection_unavailable)."
+
+	t.Run("starting to running clears stale error message", func(t *testing.T) {
+		s, projectID := newTestAgentStore(t)
+		a := makeAgent(projectID, "starting-clear-msg")
+		a.Phase = "error"
+		a.Activity = ""
+		a.Message = staleErr
+		a.StalledFromActivity = "working"
+		require.NoError(t, s.CreateAgent(ctx, a))
+
+		// Provisional starting write keeps the error message in case start rolls back.
+		require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{Phase: "starting", IfPhase: "error"}))
+		mid, err := s.GetAgent(ctx, a.ID)
+		require.NoError(t, err)
+		require.Equal(t, staleErr, mid.Message)
+
+		// First running write without an explicit message clears stale error and stalled marker.
+		require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{Phase: "running"}))
+		got, err := s.GetAgent(ctx, a.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "running", got.Phase)
+		assert.Empty(t, got.Message, "stale launch error must be cleared on starting -> running")
+		assert.Empty(t, got.StalledFromActivity, "stale stalled marker must be cleared on starting -> running")
+	})
+
+	t.Run("starting to running keeps explicit message", func(t *testing.T) {
+		s, projectID := newTestAgentStore(t)
+		a := makeAgent(projectID, "starting-explicit-msg")
+		a.Phase = "starting"
+		a.Message = staleErr
+		require.NoError(t, s.CreateAgent(ctx, a))
+
+		require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{Phase: "running", Message: "Agent started"}))
+		got, err := s.GetAgent(ctx, a.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "Agent started", got.Message)
+	})
+
+	t.Run("suspended to running clears stale message", func(t *testing.T) {
+		s, projectID := newTestAgentStore(t)
+		a := makeAgent(projectID, "suspended-clear-msg")
+		a.Phase = "suspended"
+		a.Message = staleErr
+		require.NoError(t, s.CreateAgent(ctx, a))
+
+		require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{Phase: "running"}))
+		got, err := s.GetAgent(ctx, a.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "running", got.Phase)
+		assert.Empty(t, got.Message, "stale message must be cleared on suspended -> running")
+	})
+
+	t.Run("starting with live activity to running preserves new generation message", func(t *testing.T) {
+		s, projectID := newTestAgentStore(t)
+		a := makeAgent(projectID, "starting-live-activity-msg")
+		a.Phase = "starting"
+		a.Activity = "working"
+		a.Message = "Agent started"
+		require.NoError(t, s.CreateAgent(ctx, a))
+
+		require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{Phase: "running", StartWrite: true}))
+		got, err := s.GetAgent(ctx, a.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "running", got.Phase)
+		assert.Equal(t, "Agent started", got.Message, "new generation message posted with live activity during wake readiness must survive starting -> running")
+	})
+
+	t.Run("suspended restore to running preserves message", func(t *testing.T) {
+		s, projectID := newTestAgentStore(t)
+		a := makeAgent(projectID, "suspended-restore-msg")
+		a.Phase = "suspended"
+		a.Message = "prior status"
+		require.NoError(t, s.CreateAgent(ctx, a))
+
+		require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{Phase: "running", Restore: true}))
+		got, err := s.GetAgent(ctx, a.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "running", got.Phase)
+		assert.Equal(t, "prior status", got.Message, "Restore write must not clear message")
+	})
 }
 
 // seedExitedAgent creates an agent in phase stopped carrying a previous
@@ -1994,6 +2646,53 @@ func TestUpdateAgentStatus_RunningToRunningKeepsDisruptionReason(t *testing.T) {
 	assert.Equal(t, "preempted", got.ExitReason)
 }
 
+func TestUpdateAgentStatus_StartWriteRunningClearsStaleCreatedContainerStatus(t *testing.T) {
+	ctx := context.Background()
+	s, projectID := newTestAgentStore(t)
+
+	// StartWrite + PhaseRunning + empty ContainerStatus clears stale DB "created".
+	a := makeAgent(projectID, "stale-created-clear")
+	a.Phase = string(state.PhaseCreated)
+	a.ContainerStatus = "created"
+	require.NoError(t, s.CreateAgent(ctx, a))
+
+	require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{
+		Phase:      string(state.PhaseRunning),
+		StartWrite: true,
+	}))
+	got, err := s.GetAgent(ctx, a.ID)
+	require.NoError(t, err)
+	assert.Equal(t, string(state.PhaseRunning), got.Phase)
+	assert.Empty(t, got.ContainerStatus, "StartWrite running with empty ContainerStatus must clear stale 'created'")
+
+	// Non-StartWrite keeps existing ContainerStatus "created".
+	b := makeAgent(projectID, "stale-created-non-startwrite")
+	b.Phase = string(state.PhaseCreated)
+	b.ContainerStatus = "created"
+	require.NoError(t, s.CreateAgent(ctx, b))
+
+	require.NoError(t, s.UpdateAgentStatus(ctx, b.ID, store.AgentStatusUpdate{
+		Phase: string(state.PhaseRunning),
+	}))
+	got, err = s.GetAgent(ctx, b.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "created", got.ContainerStatus, "non-StartWrite must not clear ContainerStatus")
+
+	// StartWrite + PhaseRunning does not clear a non-"created" ContainerStatus.
+	c := makeAgent(projectID, "stale-running-preserved")
+	c.Phase = string(state.PhaseRunning)
+	c.ContainerStatus = "Up 5 minutes"
+	require.NoError(t, s.CreateAgent(ctx, c))
+
+	require.NoError(t, s.UpdateAgentStatus(ctx, c.ID, store.AgentStatusUpdate{
+		Phase:      string(state.PhaseRunning),
+		StartWrite: true,
+	}))
+	got, err = s.GetAgent(ctx, c.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "Up 5 minutes", got.ContainerStatus, "non-'created' ContainerStatus must be preserved")
+}
+
 // A start rolled back after its provisional starting write restores the
 // prior phase with the previous run's exit fields intact.
 func TestUpdateAgentStatus_RollbackAfterProvisionalStartingKeepsExit(t *testing.T) {
@@ -2033,7 +2732,7 @@ func TestUpdateAgentStatus_ExitFieldsKeptOutsidePreRunningToRunning(t *testing.T
 		wantReason string
 	}{
 		{"stopping to running", exited("stopping"), heartbeat("running", "", nil), "running", intp(137), "crashed"},
-		{"suspended to running", exited("suspended"), heartbeat("running", "", nil), "running", intp(137), "crashed"},
+		{"suspended to running", exited("suspended"), store.AgentStatusUpdate{Phase: "running"}, "running", intp(137), "crashed"},
 		{"explicit code and reason", exited("starting"), heartbeat("running", "limits_exceeded", intp(2)), "running", intp(2), "limits_exceeded"},
 		// The two partial rows also check the rule: the field not given is
 		// cleared.
@@ -2066,8 +2765,7 @@ func TestAgentStore_SetAgentWorkspacePlacementSkipsSoftDeleted(t *testing.T) {
 	require.NoError(t, s.CreateAgent(ctx, a))
 	require.NoError(t, s.SetAgentWorkspacePlacement(ctx, a.ID, "export"))
 
-	a.DeletedAt = time.Now()
-	require.NoError(t, s.UpdateAgent(ctx, a))
+	softDeleteAgentAt(t, ctx, s, a.ID, time.Now())
 
 	err := s.SetAgentWorkspacePlacement(ctx, a.ID, "local")
 	assert.ErrorIs(t, err, store.ErrNotFound)
@@ -2105,8 +2803,248 @@ func TestAgentStore_SetAgentAnnotation(t *testing.T) {
 	// Removing an absent key is a no-op.
 	require.NoError(t, s.SetAgentAnnotation(ctx, a.ID, "absent", ""))
 
-	got.DeletedAt = time.Now()
-	require.NoError(t, s.UpdateAgent(ctx, got))
+	softDeleteAgentAt(t, ctx, s, got.ID, time.Now())
 	assert.ErrorIs(t, s.SetAgentAnnotation(ctx, a.ID, "scion.dev/test", "x"), store.ErrNotFound)
 	assert.ErrorIs(t, s.SetAgentAnnotation(ctx, uuid.NewString(), "k", "v"), store.ErrNotFound)
+}
+
+func TestAgentStore_ListAgents_ActivityFilter(t *testing.T) {
+	ctx := context.Background()
+	s, projectID := newTestAgentStore(t)
+
+	ownerA := uuid.NewString()
+	ownerB := uuid.NewString()
+
+	seed := func(name, ownerID, phase, activity string, deleted bool) *store.Agent {
+		a := makeAgent(projectID, name)
+		a.OwnerID = ownerID
+		a.Phase = phase
+		a.Activity = activity
+		require.NoError(t, s.CreateAgent(ctx, a))
+		if deleted {
+			softDeleteAgentAt(t, ctx, s, a.ID, time.Now().UTC())
+		}
+		return a
+	}
+
+	waitingA := seed("waiting-a", ownerA, "running", "waiting_for_input", false)
+	_ = seed("thinking-a", ownerA, "running", "thinking", false)
+	_ = seed("stopped-a", ownerA, "stopped", "", false)
+	_ = seed("deleted-waiting-a", ownerA, "running", "waiting_for_input", true)
+	waitingB := seed("waiting-b", ownerB, "running", "waiting_for_input", false)
+
+	// Activity alone matches all non-deleted waiting agents across owners.
+	res, err := s.ListAgents(ctx, store.AgentFilter{Activity: "waiting_for_input"}, store.ListOptions{})
+	require.NoError(t, err)
+	gotIDs := make([]string, len(res.Items))
+	for i, item := range res.Items {
+		gotIDs[i] = item.ID
+	}
+	assert.ElementsMatch(t, []string{waitingA.ID, waitingB.ID}, gotIDs)
+	assert.Equal(t, 2, res.TotalCount)
+
+	// Combined with OwnerID and Phase, narrows to ownerA's live running waiting agent.
+	filterA := store.AgentFilter{
+		OwnerID:  ownerA,
+		Phase:    "running",
+		Activity: "waiting_for_input",
+	}
+	resA, err := s.ListAgents(ctx, filterA, store.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, resA.Items, 1)
+	assert.Equal(t, waitingA.ID, resA.Items[0].ID)
+
+	countA, err := s.CountAgents(ctx, filterA)
+	require.NoError(t, err)
+	assert.Equal(t, 1, countA)
+
+	// Unset Activity omits the JSON key so existing list cursor bindings stay stable.
+	emptyJSON, err := json.Marshal(store.AgentFilter{OwnerID: ownerA, Phase: "running"})
+	require.NoError(t, err)
+	assert.NotContains(t, string(emptyJSON), "Activity")
+	withActivityJSON, err := json.Marshal(filterA)
+	require.NoError(t, err)
+	assert.Contains(t, string(withActivityJSON), `"Activity":"waiting_for_input"`)
+}
+
+// TestAgentStore_FailSoftDeletedAgentReincarnation_MoveRestore covers D4
+// (ptone/scion#10732): FailSoftDeletedAgentReincarnation with a non-nil
+// MoveRestore atomically restores source broker, runtime, workspace placement,
+// and applied config on a soft-deleted agent without touching deleted_at or
+// phase.
+func TestAgentStore_FailSoftDeletedAgentReincarnation_MoveRestore(t *testing.T) {
+	ctx := context.Background()
+	s, projectID := newTestAgentStore(t)
+
+	a := makeAgent(projectID, "sd-move-restore")
+	a.Phase = "provisioning"
+	a.RuntimeBrokerID = "broker-target"
+	a.Runtime = ""
+	a.ReincarnationState = store.ReincarnationStateProvisioning
+	a.AppliedConfig = &store.AgentAppliedConfig{Image: "target-image:v2", HarnessConfig: "claude"}
+	require.NoError(t, s.CreateAgent(ctx, a))
+	_, err := s.SetAgentRunID(ctx, a.ID, "run-target", nil)
+	require.NoError(t, err)
+	require.NoError(t, s.SetAgentWorkspacePlacement(ctx, a.ID, "local"))
+
+	deletedAt := time.Now().UTC().Truncate(time.Microsecond)
+	softDeleteAgentAt(t, ctx, s, a.ID, deletedAt)
+
+	cur, err := s.GetAgent(ctx, a.ID)
+	require.NoError(t, err)
+	require.False(t, cur.DeletedAt.IsZero())
+
+	srcRuntime := "kubernetes"
+	restoredCfg := &store.AgentAppliedConfig{Image: "source-image:v1", HarnessConfig: "claude"}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	newVer, err := s.FailSoftDeletedAgentReincarnation(ctx, cur.ID, cur.StateVersion, restoredCfg, now, &store.MoveRestore{
+		RuntimeBrokerID:    "broker-source",
+		Runtime:            &srcRuntime,
+		WorkspacePlacement: "export",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, cur.StateVersion+1, newVer)
+
+	got, err := s.GetAgent(ctx, a.ID)
+	require.NoError(t, err)
+	assert.False(t, got.DeletedAt.IsZero(), "deleted_at must remain set")
+	assert.Equal(t, "provisioning", got.Phase, "phase must remain untouched")
+	assert.Equal(t, store.ReincarnationStateFailed, got.ReincarnationState)
+	assert.Equal(t, "broker-source", got.RuntimeBrokerID)
+	assert.Equal(t, "kubernetes", got.Runtime)
+	assert.Equal(t, "export", got.WorkspacePlacement)
+	require.NotNil(t, got.AppliedConfig)
+	assert.Equal(t, "source-image:v1", got.AppliedConfig.Image)
+}
+
+func TestAgentStore_RoutineHeartbeatDoesNotOverwriteMessage(t *testing.T) {
+	ctx := context.Background()
+	s, projectID := newTestAgentStore(t)
+	a := makeAgent(projectID, "hb-stale-msg")
+	a.Phase = string(state.PhaseRunning)
+	a.Activity = string(state.ActivityIdle)
+	a.Message = "Harness ready"
+	require.NoError(t, s.CreateAgent(ctx, a))
+
+	// Routine running/idle heartbeat carrying a stale detail.message must not
+	// overwrite the Hub's current message.
+	require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{
+		Phase:        string(state.PhaseRunning),
+		Heartbeat:    true,
+		ReportSource: store.StatusReportSourceRuntime,
+		Message:      "agent start refused: two weeks ago",
+	}))
+	got, err := s.GetAgent(ctx, a.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "Harness ready", got.Message)
+
+	// Even when the Hub cleared Message to "", a routine heartbeat must not
+	// re-inject the old refusal text.
+	require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{
+		Phase:                 string(state.PhaseRunning),
+		ClearTerminalRemnants: true,
+	}))
+	got, err = s.GetAgent(ctx, a.ID)
+	require.NoError(t, err)
+	require.Empty(t, got.Message)
+
+	require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{
+		Phase:        string(state.PhaseRunning),
+		Activity:     string(state.ActivityIdle),
+		Heartbeat:    true,
+		ReportSource: store.StatusReportSourceRuntime,
+		Message:      "agent start refused: two weeks ago",
+	}))
+	got, err = s.GetAgent(ctx, a.ID)
+	require.NoError(t, err)
+	assert.Empty(t, got.Message)
+
+	// AUTH_LOST notices from a routine heartbeat are still accepted.
+	require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{
+		Phase:        string(state.PhaseRunning),
+		Heartbeat:    true,
+		ReportSource: store.StatusReportSourceRuntime,
+		Message:      "AUTH_LOST: Hub token expired",
+	}))
+	got, err = s.GetAgent(ctx, a.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "AUTH_LOST: Hub token expired", got.Message)
+
+	// A heartbeat that transitions activity (e.g. to harness_error) still
+	// persists its message.
+	require.NoError(t, s.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{
+		Phase:        string(state.PhaseRunning),
+		Activity:     string(state.ActivityHarnessError),
+		Heartbeat:    true,
+		ReportSource: store.StatusReportSourceRuntime,
+		Message:      "model API error 500",
+	}))
+	got, err = s.GetAgent(ctx, a.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "model API error 500", got.Message)
+}
+
+func TestUpdateAgentStatus_PreserveLastSeen(t *testing.T) {
+	ctx := context.Background()
+	client := enttest.NewClient(t)
+	s := NewAgentStore(client)
+	ps := NewProjectStore(client)
+
+	proj := &store.Project{ID: uuid.NewString(), Name: "Preserve LastSeen", Slug: "preserve-lastseen"}
+	require.NoError(t, ps.CreateProject(ctx, proj))
+
+	ag := &store.Agent{
+		ID:              uuid.NewString(),
+		Slug:            "legacy-zero-lastseen",
+		Name:            "legacy-zero-lastseen",
+		ProjectID:       proj.ID,
+		Phase:           string(state.PhaseRunning),
+		ContainerStatus: "created",
+	}
+	require.NoError(t, s.CreateAgent(ctx, ag))
+	got, err := s.GetAgent(ctx, ag.ID)
+	require.NoError(t, err)
+	require.True(t, got.LastSeen.IsZero(), "precondition: fresh legacy row has zero LastSeen")
+
+	// PreserveLastSeen: true keeps zero LastSeen across PhaseStarting and Restore.
+	require.NoError(t, s.UpdateAgentStatus(ctx, ag.ID, store.AgentStatusUpdate{
+		Phase:            string(state.PhaseStarting),
+		IfPhase:          string(state.PhaseRunning),
+		PreserveLastSeen: true,
+	}))
+	got, err = s.GetAgent(ctx, ag.ID)
+	require.NoError(t, err)
+	assert.Equal(t, string(state.PhaseStarting), got.Phase)
+	assert.True(t, got.LastSeen.IsZero(), "PreserveLastSeen must keep zero LastSeen on PhaseStarting")
+
+	require.NoError(t, s.UpdateAgentStatus(ctx, ag.ID, store.AgentStatusUpdate{
+		Phase:            string(state.PhaseRunning),
+		IfPhase:          string(state.PhaseStarting),
+		Restore:          true,
+		PreserveLastSeen: true,
+	}))
+	got, err = s.GetAgent(ctx, ag.ID)
+	require.NoError(t, err)
+	assert.Equal(t, string(state.PhaseRunning), got.Phase)
+	assert.True(t, got.LastSeen.IsZero(), "PreserveLastSeen must keep zero LastSeen on Restore")
+
+	// Default (PreserveLastSeen: false) stamps LastSeen.
+	require.NoError(t, s.UpdateAgentStatus(ctx, ag.ID, store.AgentStatusUpdate{
+		Phase: string(state.PhaseRunning),
+	}))
+	got, err = s.GetAgent(ctx, ag.ID)
+	require.NoError(t, err)
+	require.False(t, got.LastSeen.IsZero(), "default UpdateAgentStatus must stamp LastSeen")
+	stamped := got.LastSeen
+
+	// PreserveLastSeen: true also preserves a non-zero LastSeen unchanged.
+	time.Sleep(5 * time.Millisecond)
+	require.NoError(t, s.UpdateAgentStatus(ctx, ag.ID, store.AgentStatusUpdate{
+		Message:          "bookkeeping note",
+		PreserveLastSeen: true,
+	}))
+	got, err = s.GetAgent(ctx, ag.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "bookkeeping note", got.Message)
+	assert.True(t, got.LastSeen.Equal(stamped), "PreserveLastSeen must not advance non-zero LastSeen")
 }

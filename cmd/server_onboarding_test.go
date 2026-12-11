@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,11 +31,13 @@ import (
 // quickstartProbeRecorder records what printWorkstationQuickstart asked of
 // its stubbed seams.
 type quickstartProbeRecorder struct {
-	statusCalls int
-	statusToken string
-	statusURL   string
-	opened      []string
-	signInCalls int
+	statusCalls    int
+	statusSleeps   []time.Duration
+	statusTimeouts []time.Duration
+	statusToken    string
+	statusURL      string
+	opened         []string
+	signInCalls    int
 }
 
 // stubQuickstartProbes replaces the readiness wait, the onboarding status
@@ -49,10 +52,18 @@ func stubQuickstartProbes(t *testing.T, ready bool, status onboardingStatusResul
 	rec := &quickstartProbeRecorder{}
 	origWait, origTimeout, origStatus := quickstartWaitReady, quickstartReadyTimeout, quickstartOnboardingStatus
 	origAllowed, origOpen, origSignIn, origTTY := quickstartBrowserAllowed, quickstartOpenBrowser, quickstartDevSignIn, quickstartStdoutIsTerminal
+	origNow, origSleep := quickstartStatusNow, quickstartStatusSleep
 	t.Cleanup(func() {
 		quickstartWaitReady, quickstartReadyTimeout, quickstartOnboardingStatus = origWait, origTimeout, origStatus
 		quickstartBrowserAllowed, quickstartOpenBrowser, quickstartDevSignIn, quickstartStdoutIsTerminal = origAllowed, origOpen, origSignIn, origTTY
+		quickstartStatusNow, quickstartStatusSleep = origNow, origSleep
 	})
+	now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	quickstartStatusNow = func() time.Time { return now }
+	quickstartStatusSleep = func(d time.Duration) {
+		rec.statusSleeps = append(rec.statusSleeps, d)
+		now = now.Add(d)
+	}
 	// stdout counts as a terminal unless a test says otherwise.
 	quickstartStdoutIsTerminal = func() bool { return true }
 	quickstartReadyTimeout = time.Millisecond
@@ -62,8 +73,9 @@ func stubQuickstartProbes(t *testing.T, ready bool, status onboardingStatusResul
 		}
 		return false, healthProbeResponse{}
 	}
-	quickstartOnboardingStatus = func(baseURL, token string) (onboardingStatusResult, error) {
+	quickstartOnboardingStatus = func(baseURL, token string, timeout time.Duration) (onboardingStatusResult, error) {
 		rec.statusCalls++
+		rec.statusTimeouts = append(rec.statusTimeouts, timeout)
 		rec.statusURL = baseURL
 		rec.statusToken = token
 		return status, statusErr
@@ -157,61 +169,30 @@ func TestQuickstartWebPath(t *testing.T) {
 	}
 }
 
-func TestBrokerSkippedForRegistry(t *testing.T) {
-	missing := func() error { return errors.New("image_registry is not configured") }
-	present := func() error { return nil }
-	statusErr := errors.New("boom")
-	tests := []struct {
-		name          string
-		brokerEnabled bool
-		status        onboardingStatusResult
-		err           error
-		check         func() error
-		want          bool
-	}{
-		{"broker disabled", false, onboardingStatusResult{}, nil, missing, false},
-		{"hub: no broker, registry check fails", true, onboardingStatusResult{}, nil, missing, true},
-		// e.g. the registry comes from project settings, which the hub's
-		// status does not report, and the
-		// broker had not registered by the readiness deadline.
-		{"hub: no broker yet, registry check passes", true, onboardingStatusResult{}, nil, present, false},
-		{"hub: broker running", true, onboardingStatusResult{EmbeddedBrokerID: "b1"}, nil, missing, false},
-		// A registry saved in the hub database, which the local check
-		// cannot read (ptone/scion#3916).
-		{"hub: registry resolved by the hub, local check fails", true, onboardingStatusResult{ImageRegistry: "db.example/r"}, nil, missing, false},
-		{"no hub answer: local check fails", true, onboardingStatusResult{}, statusErr, missing, true},
-		{"no hub answer: local check passes", true, onboardingStatusResult{}, statusErr, present, false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.want, brokerSkippedForRegistry(tt.brokerEnabled, tt.status, tt.err, tt.check))
-		})
-	}
-}
-
-func TestWorkstationBrokerRegistryDegrade(t *testing.T) {
+func TestWorkstationBrokerRegistryCheck(t *testing.T) {
 	regErr := errors.New("image_registry is not configured")
 	missing := func() error { return regErr }
 	present := func() error { return nil }
-	notCalled := func() error { t.Fatal("registry check must not run when the broker is disabled"); return nil }
+	notCalled := func() error {
+		t.Fatal("registry check must not run when broker is disabled or co-located with hub/web")
+		return nil
+	}
 	tests := []struct {
-		name        string
-		broker      bool
-		hubOrWeb    bool
-		check       func() error
-		wantDisable bool
-		wantErr     bool
+		name     string
+		broker   bool
+		hubOrWeb bool
+		check    func() error
+		wantErr  bool
 	}{
-		{"broker disabled", false, true, notCalled, false, false},
-		{"registry set", true, true, present, false, false},
-		{"registry missing: degrade", true, true, missing, true, false},
-		{"broker-only, registry missing: fail fast", true, false, missing, false, true},
-		{"broker-only, registry set", true, false, present, false, false},
+		{"broker disabled", false, true, notCalled, false},
+		{"co-located workstation, registry set", true, true, notCalled, false},
+		{"co-located workstation, registry missing: broker still starts", true, true, notCalled, false},
+		{"broker-only, registry missing: fail fast", true, false, missing, true},
+		{"broker-only, registry set", true, false, present, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			disable, err := workstationBrokerRegistryDegrade(tt.broker, tt.hubOrWeb, tt.check)
-			assert.Equal(t, tt.wantDisable, disable)
+			err := workstationBrokerRegistryCheck(tt.broker, tt.hubOrWeb, tt.check)
 			if tt.wantErr {
 				assert.ErrorIs(t, err, regErr)
 			} else {
@@ -246,8 +227,8 @@ func TestPrintWorkstationQuickstart_OnboardingStatus(t *testing.T) {
 	}{
 		{"complete: web root", true, onboardingStatusResult{Complete: true, EmbeddedBrokerID: "b1"}, nil, true, true, "Web UI:  http://127.0.0.1:8080\n", 1},
 		{"not complete: onboarding", true, onboardingStatusResult{EmbeddedBrokerID: "b1"}, nil, false, true, "Web UI:  http://127.0.0.1:8080/onboarding\n", 1},
-		{"status fails, settings existed: web root", true, onboardingStatusResult{}, statusErr, false, true, "Web UI:  http://127.0.0.1:8080\n", 1},
-		{"status fails, settings missing: onboarding", true, onboardingStatusResult{}, statusErr, true, true, "Web UI:  http://127.0.0.1:8080/onboarding\n", 1},
+		{"status fails, settings existed: web root", true, onboardingStatusResult{}, statusErr, false, true, "Web UI:  http://127.0.0.1:8080\n", quickstartStatusMaxAttempts},
+		{"status fails, settings missing: onboarding", true, onboardingStatusResult{}, statusErr, true, true, "Web UI:  http://127.0.0.1:8080/onboarding\n", quickstartStatusMaxAttempts},
 		{"not ready: status not asked, fallback", false, onboardingStatusResult{Complete: true}, nil, true, true, "Web UI:  http://127.0.0.1:8080/onboarding\n", 0},
 		{"hub disabled: status not asked, fallback", true, onboardingStatusResult{Complete: true}, nil, false, false, "Web UI:  http://127.0.0.1:8080\n", 0},
 	}
@@ -314,66 +295,264 @@ func unsetImageRegistry(t *testing.T) {
 	t.Chdir(tmpHome)
 }
 
-func TestPrintWorkstationQuickstart_BrokerSkippedNotice(t *testing.T) {
-	t.Run("no broker and no registry: notice printed", func(t *testing.T) {
-		unsetImageRegistry(t)
-		stubQuickstartProbes(t, true, onboardingStatusResult{}, nil)
-		out := captureStdout(t, func() {
-			printWorkstationQuickstart(false, t.TempDir(), nil, "127.0.0.1", 8080, true, false, true, true)
-		})
-		assert.Contains(t, out, "/onboarding")
-		assert.Contains(t, out, "Runtime broker not started: image_registry is not configured")
-		assert.Contains(t, out, "scion config set --global image_registry")
-		assert.Contains(t, out, "scion server restart")
+func TestPrintWorkstationQuickstart_NoBrokerSkippedNoticeWithoutRegistry(t *testing.T) {
+	unsetImageRegistry(t)
+	stubQuickstartProbes(t, true, onboardingStatusResult{EmbeddedBrokerID: "b1"}, nil)
+	out := captureStdout(t, func() {
+		printWorkstationQuickstart(false, t.TempDir(), nil, "127.0.0.1", 8080, true, false, true, true)
 	})
-
-	t.Run("no broker yet but a registry is configured: no notice", func(t *testing.T) {
-		t.Setenv("SCION_MAINTENANCE_IMAGE_REGISTRY", "")
-		t.Setenv("SCION_IMAGE_REGISTRY", "ghcr.io/node")
-		stubQuickstartProbes(t, true, onboardingStatusResult{}, nil)
-		out := captureStdout(t, func() {
-			printWorkstationQuickstart(false, t.TempDir(), nil, "127.0.0.1", 8080, true, false, true, true)
-		})
-		assert.NotContains(t, out, "Runtime broker not started")
-	})
-
-	t.Run("broker running: no notice", func(t *testing.T) {
-		unsetImageRegistry(t)
-		stubQuickstartProbes(t, true, onboardingStatusResult{EmbeddedBrokerID: "b1"}, nil)
-		out := captureStdout(t, func() {
-			printWorkstationQuickstart(false, t.TempDir(), nil, "127.0.0.1", 8080, true, false, true, true)
-		})
-		assert.NotContains(t, out, "Runtime broker not started")
-	})
-
-	t.Run("broker disabled by flag: no notice", func(t *testing.T) {
-		unsetImageRegistry(t)
-		stubQuickstartProbes(t, true, onboardingStatusResult{}, nil)
-		out := captureStdout(t, func() {
-			printWorkstationQuickstart(false, t.TempDir(), nil, "127.0.0.1", 8080, true, false, true, false)
-		})
-		assert.NotContains(t, out, "Runtime broker not started")
-	})
+	assert.Contains(t, out, "/onboarding")
+	assert.NotContains(t, out, "Runtime broker not started")
+	assert.NotContains(t, out, "scion server restart")
 }
 
-// TestPrintWorkstationQuickstart_ProjectOnlyRegistryStillNotices: the server
-// runs in the global directory, so an image_registry set only in the project
-// 'server start' was run from does not keep its broker on, and the notice
-// must still be printed.
-func TestPrintWorkstationQuickstart_ProjectOnlyRegistryStillNotices(t *testing.T) {
-	_, globalDir := brokerTestHome(t)
-	t.Setenv("SCION_IMAGE_REGISTRY", "")
-	t.Setenv("SCION_MAINTENANCE_IMAGE_REGISTRY", "")
-	project := t.TempDir()
-	require.NoError(t, os.MkdirAll(filepath.Join(project, ".scion"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(project, ".scion", "settings.yaml"),
-		[]byte("schema_version: \"1\"\nimage_registry: registry.example.com/project-only\n"), 0o644))
-	t.Chdir(project)
-	require.NoError(t, requireImageRegistryForBroker(), "the working-directory check sees the project registry")
+func TestPrintWorkstationQuickstart_OnboardingStatusRetry(t *testing.T) {
+	t.Setenv("SCION_IMAGE_REGISTRY", "ghcr.io/test")
+	transientErr := errors.New("context deadline exceeded")
 
-	stubQuickstartProbes(t, true, onboardingStatusResult{}, nil)
-	out := captureStdout(t, func() {
-		printWorkstationQuickstart(false, globalDir, nil, "127.0.0.1", 8080, true, false, true, true)
+	t.Run("first attempt succeeds immediately without sleeping", func(t *testing.T) {
+		rec := stubQuickstartProbes(t, true, onboardingStatusResult{Complete: false, EmbeddedBrokerID: "b1"}, nil)
+
+		out := captureStdout(t, func() {
+			printWorkstationQuickstart(false, t.TempDir(), nil, "127.0.0.1", 8080, true, false, true, true)
+		})
+
+		assert.Contains(t, out, "Web UI:  http://127.0.0.1:8080/onboarding\n")
+		assert.Equal(t, 1, rec.statusCalls)
+		assert.Empty(t, rec.statusSleeps)
 	})
-	assert.Contains(t, out, "Runtime broker not started: image_registry is not configured")
+
+	t.Run("succeeds on second attempt after transient failure", func(t *testing.T) {
+		rec := stubQuickstartProbes(t, true, onboardingStatusResult{}, nil)
+		attempts := 0
+		quickstartOnboardingStatus = func(baseURL, token string, _ time.Duration) (onboardingStatusResult, error) {
+			attempts++
+			if attempts == 1 {
+				return onboardingStatusResult{}, transientErr
+			}
+			return onboardingStatusResult{Complete: false, EmbeddedBrokerID: "b1"}, nil
+		}
+
+		// settingsMissingBeforeStart=false matches the workstation smoke job:
+		// if status is not retried, fallback prints the plain web root URL.
+		out := captureStdout(t, func() {
+			printWorkstationQuickstart(false, t.TempDir(), nil, "127.0.0.1", 8080, true, false, true, true)
+		})
+
+		assert.Contains(t, out, "Web UI:  http://127.0.0.1:8080/onboarding\n")
+		assert.Equal(t, 2, attempts)
+		assert.Equal(t, []time.Duration{quickstartStatusBackoffBase}, rec.statusSleeps)
+	})
+
+	t.Run("succeeds on third attempt with exponential backoff", func(t *testing.T) {
+		rec := stubQuickstartProbes(t, true, onboardingStatusResult{}, nil)
+		attempts := 0
+		quickstartOnboardingStatus = func(baseURL, token string, _ time.Duration) (onboardingStatusResult, error) {
+			attempts++
+			if attempts < 3 {
+				return onboardingStatusResult{}, transientErr
+			}
+			return onboardingStatusResult{Complete: false, EmbeddedBrokerID: "b1"}, nil
+		}
+
+		out := captureStdout(t, func() {
+			printWorkstationQuickstart(false, t.TempDir(), nil, "127.0.0.1", 8080, true, false, true, true)
+		})
+
+		assert.Contains(t, out, "Web UI:  http://127.0.0.1:8080/onboarding\n")
+		assert.Equal(t, 3, attempts)
+		assert.Equal(t, []time.Duration{
+			quickstartStatusBackoffBase,
+			quickstartStatusBackoffBase * 2,
+		}, rec.statusSleeps)
+	})
+
+	t.Run("all attempts fail within budget: falls back without trailing sleep", func(t *testing.T) {
+		rec := stubQuickstartProbes(t, true, onboardingStatusResult{}, transientErr)
+
+		out := captureStdout(t, func() {
+			printWorkstationQuickstart(false, t.TempDir(), nil, "127.0.0.1", 8080, true, false, true, true)
+		})
+
+		assert.Contains(t, out, "Web UI:  http://127.0.0.1:8080\n")
+		assert.Equal(t, quickstartStatusMaxAttempts, rec.statusCalls)
+		assert.Equal(t, []time.Duration{
+			quickstartStatusBackoffBase,
+			quickstartStatusBackoffBase * 2,
+		}, rec.statusSleeps)
+	})
+
+	t.Run("budget exhausted on first attempt: stops immediately without retrying", func(t *testing.T) {
+		stubQuickstartProbes(t, true, onboardingStatusResult{}, nil)
+		now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		var sleeps []time.Duration
+		quickstartStatusNow = func() time.Time { return now }
+		quickstartStatusSleep = func(d time.Duration) {
+			sleeps = append(sleeps, d)
+			now = now.Add(d)
+		}
+		attempts := 0
+		quickstartOnboardingStatus = func(baseURL, token string, _ time.Duration) (onboardingStatusResult, error) {
+			attempts++
+			now = now.Add(quickstartStatusBudget)
+			return onboardingStatusResult{}, transientErr
+		}
+
+		out := captureStdout(t, func() {
+			printWorkstationQuickstart(false, t.TempDir(), nil, "127.0.0.1", 8080, true, false, true, true)
+		})
+
+		assert.Contains(t, out, "Web UI:  http://127.0.0.1:8080\n")
+		assert.Equal(t, 1, attempts)
+		assert.Empty(t, sleeps)
+	})
+
+	t.Run("remaining budget smaller than backoff: stops without sleeping", func(t *testing.T) {
+		stubQuickstartProbes(t, true, onboardingStatusResult{}, nil)
+		now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		var sleeps []time.Duration
+		quickstartStatusNow = func() time.Time { return now }
+		quickstartStatusSleep = func(d time.Duration) {
+			sleeps = append(sleeps, d)
+			now = now.Add(d)
+		}
+		attempts := 0
+		quickstartOnboardingStatus = func(baseURL, token string, _ time.Duration) (onboardingStatusResult, error) {
+			attempts++
+			// Leave strictly less than quickstartStatusBackoffBase in the budget.
+			now = now.Add(quickstartStatusBudget - quickstartStatusBackoffBase/2)
+			return onboardingStatusResult{}, transientErr
+		}
+
+		out := captureStdout(t, func() {
+			printWorkstationQuickstart(false, t.TempDir(), nil, "127.0.0.1", 8080, true, false, true, true)
+		})
+
+		assert.Contains(t, out, "Web UI:  http://127.0.0.1:8080\n")
+		assert.Equal(t, 1, attempts)
+		assert.Empty(t, sleeps)
+	})
+
+	t.Run("budget exhausted after second attempt: stops before third attempt", func(t *testing.T) {
+		stubQuickstartProbes(t, true, onboardingStatusResult{}, nil)
+		now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		var sleeps []time.Duration
+		quickstartStatusNow = func() time.Time { return now }
+		quickstartStatusSleep = func(d time.Duration) {
+			sleeps = append(sleeps, d)
+			now = now.Add(d)
+		}
+		attempts := 0
+		quickstartOnboardingStatus = func(baseURL, token string, _ time.Duration) (onboardingStatusResult, error) {
+			attempts++
+			now = now.Add(quickstartStatusBudget / 2)
+			return onboardingStatusResult{}, transientErr
+		}
+
+		out := captureStdout(t, func() {
+			printWorkstationQuickstart(false, t.TempDir(), nil, "127.0.0.1", 8080, true, false, true, true)
+		})
+
+		assert.Contains(t, out, "Web UI:  http://127.0.0.1:8080\n")
+		assert.Equal(t, 2, attempts)
+		assert.Equal(t, []time.Duration{quickstartStatusBackoffBase}, sleeps)
+	})
+
+	t.Run("deterministic 4xx and auth errors fail fast without retrying", func(t *testing.T) {
+		for _, statusCode := range []int{http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound} {
+			t.Run(http.StatusText(statusCode), func(t *testing.T) {
+				rec := stubQuickstartProbes(t, true, onboardingStatusResult{}, nil)
+				var hits atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					hits.Add(1)
+					w.WriteHeader(statusCode)
+				}))
+				defer srv.Close()
+
+				quickstartOnboardingStatus = func(_, token string, timeout time.Duration) (onboardingStatusResult, error) {
+					c := srv.Client()
+					c.Timeout = timeout
+					return fetchOnboardingStatus(c, srv.URL, token)
+				}
+
+				out := captureStdout(t, func() {
+					printWorkstationQuickstart(false, t.TempDir(), nil, "127.0.0.1", 8080, true, false, true, true)
+				})
+
+				assert.Contains(t, out, "Web UI:  http://127.0.0.1:8080\n")
+				assert.Equal(t, int32(1), hits.Load())
+				assert.Empty(t, rec.statusSleeps)
+			})
+		}
+	})
+
+	t.Run("transient HTTP status codes are retried and recover", func(t *testing.T) {
+		for _, statusCode := range []int{http.StatusRequestTimeout, http.StatusTooManyRequests, http.StatusServiceUnavailable} {
+			t.Run(http.StatusText(statusCode), func(t *testing.T) {
+				rec := stubQuickstartProbes(t, true, onboardingStatusResult{}, nil)
+				var hits atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if hits.Add(1) == 1 {
+						w.WriteHeader(statusCode)
+						return
+					}
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(`{"complete":false,"embeddedBrokerID":"b1"}`))
+				}))
+				defer srv.Close()
+
+				quickstartOnboardingStatus = func(_, token string, timeout time.Duration) (onboardingStatusResult, error) {
+					c := srv.Client()
+					c.Timeout = timeout
+					return fetchOnboardingStatus(c, srv.URL, token)
+				}
+
+				out := captureStdout(t, func() {
+					printWorkstationQuickstart(false, t.TempDir(), nil, "127.0.0.1", 8080, true, false, true, true)
+				})
+
+				assert.Contains(t, out, "Web UI:  http://127.0.0.1:8080/onboarding\n")
+				assert.Equal(t, int32(2), hits.Load())
+				assert.Equal(t, []time.Duration{quickstartStatusBackoffBase}, rec.statusSleeps)
+			})
+		}
+	})
+
+	t.Run("clamps each attempt timeout to the remaining overall budget", func(t *testing.T) {
+		stubQuickstartProbes(t, true, onboardingStatusResult{}, nil)
+		start := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		now := start
+		var sleeps, timeouts []time.Duration
+		quickstartStatusNow = func() time.Time { return now }
+		quickstartStatusSleep = func(d time.Duration) {
+			sleeps = append(sleeps, d)
+			now = now.Add(d)
+		}
+		quickstartOnboardingStatus = func(baseURL, token string, timeout time.Duration) (onboardingStatusResult, error) {
+			timeouts = append(timeouts, timeout)
+			// Simulate a hung call that consumes its entire clamped timeout.
+			now = now.Add(timeout)
+			return onboardingStatusResult{}, transientErr
+		}
+
+		out := captureStdout(t, func() {
+			printWorkstationQuickstart(false, t.TempDir(), nil, "127.0.0.1", 8080, true, false, true, true)
+		})
+
+		wantThirdTimeout := quickstartStatusBudget -
+			2*quickstartStatusAttemptTimeout -
+			quickstartStatusBackoffBase -
+			quickstartStatusBackoffBase*2
+		assert.Contains(t, out, "Web UI:  http://127.0.0.1:8080\n")
+		assert.Equal(t, []time.Duration{
+			quickstartStatusAttemptTimeout,
+			quickstartStatusAttemptTimeout,
+			wantThirdTimeout,
+		}, timeouts)
+		assert.Equal(t, []time.Duration{
+			quickstartStatusBackoffBase,
+			quickstartStatusBackoffBase * 2,
+		}, sleeps)
+		assert.Equal(t, quickstartStatusBudget, now.Sub(start), "total elapsed time must not exceed the overall budget")
+	})
 }

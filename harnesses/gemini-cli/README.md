@@ -14,7 +14,7 @@ scion harness-config install harnesses/gemini-cli
 Or directly from GitHub:
 
 ```sh
-scion harness-config install github.com/GoogleCloudPlatform/scion/tree/main/harnesses/gemini-cli
+scion harness-config install https://github.com/GoogleCloudPlatform/scion/harnesses/gemini-cli
 ```
 
 ## Auth Modes
@@ -44,7 +44,7 @@ gemini-cli/
 
 ```sh
 # Local Docker build
-docker build --build-arg BASE_IMAGE=scion-base:latest -t scion-gemini:latest -f Dockerfile .
+docker build --build-arg BASE_IMAGE=scion-base:latest -t scion-gemini-cli:latest -f Dockerfile .
 
 # Cloud Build
 gcloud builds submit --config cloudbuild.yaml .

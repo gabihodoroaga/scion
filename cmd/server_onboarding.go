@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"time"
@@ -48,6 +49,34 @@ type onboardingStatusResult struct {
 	ImageRegistry string `json:"imageRegistry,omitempty"`
 }
 
+// onboardingStatusHTTPError records a non-200 HTTP response from
+// /api/v1/system/status so retries can fail fast on deterministic 4xx/auth
+// errors instead of sleeping and retrying.
+type onboardingStatusHTTPError struct {
+	statusCode int
+}
+
+func (e onboardingStatusHTTPError) Error() string {
+	return fmt.Sprintf("onboarding status: HTTP %d", e.statusCode)
+}
+
+// onboardingStatusRetryable reports whether an onboarding-status error should
+// be retried. Deterministic 4xx client/auth errors (such as 401, 403, 404)
+// fail fast to the fallback; 408 Request Timeout, 429 Too Many Requests, 5xx,
+// and transport/decode errors are retried.
+func onboardingStatusRetryable(err error) bool {
+	var httpErr onboardingStatusHTTPError
+	if errors.As(err, &httpErr) {
+		if httpErr.statusCode >= http.StatusBadRequest &&
+			httpErr.statusCode < http.StatusInternalServerError &&
+			httpErr.statusCode != http.StatusRequestTimeout &&
+			httpErr.statusCode != http.StatusTooManyRequests {
+			return false
+		}
+	}
+	return true
+}
+
 // fetchOnboardingStatus asks the hub at baseURL (no trailing slash) for its
 // onboarding status. The endpoint is workstation-only and loopback-only, and
 // authenticates with the workstation dev token, sent as a bearer token when
@@ -72,7 +101,7 @@ func fetchOnboardingStatus(client *http.Client, baseURL, token string) (onboardi
 		return result, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return result, fmt.Errorf("onboarding status: HTTP %d", resp.StatusCode)
+		return result, onboardingStatusHTTPError{statusCode: resp.StatusCode}
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
 		return result, fmt.Errorf("onboarding status: %w", err)
@@ -101,63 +130,21 @@ func quickstartWebPath(status onboardingStatusResult, statusErr error, settingsM
 	return ""
 }
 
-// brokerSkippedForRegistry reports whether a workstation server that was
-// asked to run its co-located broker started without it because no
-// image_registry is configured (see workstationBrokerRegistryDegrade). It
-// uses the server's own registry predicate (localCheck: the check as the
-// daemon child runs it, daemonRegistryCheck), which covers every source the
-// server checks. When the hub answered and reports an embedded broker, the
-// broker is running and there is nothing to report.
-func brokerSkippedForRegistry(brokerEnabled bool, status onboardingStatusResult, statusErr error, localCheck func() error) bool {
-	if !brokerEnabled {
-		return false
+// workstationBrokerRegistryCheck decides whether a workstation server may
+// start without an image_registry configured. The caller runs it in
+// workstation mode only; hosted mode keeps its fail-fast at broker start.
+//   - broker disabled: no-op.
+//   - hub or web enabled (co-located workstation server): allow startup even
+//     without image_registry so the onboarding wizard can save it via
+//     PUT /api/v1/system/registry and live-update the running broker through the
+//     co-located settings overlay without requiring a server restart.
+//   - broker-only (nothing else is running and no wizard is reachable):
+//     require image_registry and fail fast.
+func workstationBrokerRegistryCheck(brokerEnabled, hubOrWebEnabled bool, registryCheck func() error) error {
+	if !brokerEnabled || hubOrWebEnabled {
+		return nil
 	}
-	if statusErr == nil && status.EmbeddedBrokerID != "" {
-		return false
-	}
-	// The hub resolves a registry (for example one saved through the
-	// wizard, which the local check cannot read): the broker was not
-	// skipped for lack of one.
-	if statusErr == nil && status.ImageRegistry != "" {
-		return false
-	}
-	return localCheck() != nil
-}
-
-// brokerSkippedNotice is what `scion server start` prints next to the web URL
-// when the workstation broker was not started for lack of an image registry.
-// The broker cannot be started in place once the registry is set (the
-// runtime reload hook only swaps the engine of a broker that is already
-// running), so the fix ends with a restart.
-const brokerSkippedNotice = "Runtime broker not started: image_registry is not configured.\n" +
-	"  Set it in the setup wizard, or run one of:\n" +
-	"    scion config set --global image_registry <your-registry>\n" +
-	"    export SCION_IMAGE_REGISTRY=<your-registry>\n" +
-	"  then run 'scion server restart' to start the broker."
-
-// workstationBrokerRegistryDegrade decides what a workstation server does
-// when its co-located broker is enabled but registryCheck
-// (requireImageRegistryForBroker) fails. The caller runs it in workstation
-// mode only; hosted mode keeps its fail-fast at broker start.
-//   - hub or web enabled: return disableBroker=true and no error; the hub and
-//     web still start so the onboarding wizard can set the registry, and the
-//     broker is not started.
-//   - broker-only (nothing else would be left running): return the error;
-//     the server fails fast as before.
-//
-// It is a no-op when the broker is not enabled or the check passes.
-func workstationBrokerRegistryDegrade(brokerEnabled, hubOrWebEnabled bool, registryCheck func() error) (disableBroker bool, err error) {
-	if !brokerEnabled {
-		return false, nil
-	}
-	checkErr := registryCheck()
-	if checkErr == nil {
-		return false, nil
-	}
-	if !hubOrWebEnabled {
-		return false, checkErr
-	}
-	return true, nil
+	return registryCheck()
 }
 
 // browserAutoOpenAllowed is the rule for opening the browser from
@@ -180,6 +167,18 @@ func quickstartStatusAllowed(baseURL string) bool {
 	return hubsync.CheckUserHubTransport(baseURL) == nil
 }
 
+// Retry parameters for the workstation quickstart onboarding-status probe
+// (ptone/scion#7062): right after readiness, a slow first status request can
+// hit the 5 s per-attempt timeout under load. Retrying up to 3 attempts within
+// a 15 s total budget avoids falling back to the settings-file signal on a
+// transient startup hiccup, while a healthy hub returns on the first attempt.
+const (
+	quickstartStatusMaxAttempts    = 3
+	quickstartStatusAttemptTimeout = 5 * time.Second
+	quickstartStatusBudget         = 15 * time.Second
+	quickstartStatusBackoffBase    = 250 * time.Millisecond
+)
+
 // Test seams for printWorkstationQuickstart, so unit tests never wait on or
 // talk to a real server.
 var (
@@ -188,7 +187,55 @@ var (
 	quickstartBrowserAllowed   = browserAutoOpenAllowed
 	quickstartOpenBrowser      = util.OpenBrowser
 	quickstartStdoutIsTerminal = stdoutIsTerminal
+	quickstartStatusNow        = time.Now
+	quickstartStatusSleep      = time.Sleep
 )
+
+// retryQuickstartOnboardingStatus calls probe up to quickstartStatusMaxAttempts
+// times with exponential backoff, clamping each attempt's timeout to the
+// remaining quickstartStatusBudget. It stops early on success, on deterministic
+// 4xx/auth errors, or when quickstartStatusBudget has been exhausted.
+func retryQuickstartOnboardingStatus(probe func(timeout time.Duration) (onboardingStatusResult, error)) (onboardingStatusResult, error) {
+	start := quickstartStatusNow()
+	deadline := start.Add(quickstartStatusBudget)
+	remaining := quickstartStatusBudget
+	var (
+		status onboardingStatusResult
+		err    error
+	)
+	for attempt := 0; attempt < quickstartStatusMaxAttempts; attempt++ {
+		if attempt > 0 {
+			remaining = deadline.Sub(quickstartStatusNow())
+			if remaining <= 0 {
+				break
+			}
+		}
+		attemptTimeout := min(quickstartStatusAttemptTimeout, remaining)
+		status, err = probe(attemptTimeout)
+		if err == nil {
+			return status, nil
+		}
+		if !onboardingStatusRetryable(err) {
+			break
+		}
+		if attempt+1 >= quickstartStatusMaxAttempts {
+			break
+		}
+		backoff := quickstartStatusBackoffBase << attempt
+		remaining = deadline.Sub(quickstartStatusNow())
+		if remaining <= backoff {
+			break
+		}
+		slog.Debug("Onboarding status request failed; retrying",
+			"attempt", attempt+1,
+			"max_attempts", quickstartStatusMaxAttempts,
+			"backoff", backoff,
+			"error", err,
+		)
+		quickstartStatusSleep(backoff)
+	}
+	return status, err
+}
 
 // quickstartDevSignIn sends the server's dev token to baseURL. It does not
 // apply the transport rule itself; its caller checks quickstartStatusAllowed
@@ -202,6 +249,6 @@ var quickstartDevSignIn = func(baseURL, token, next string) (devSignInLink, erro
 // apply the transport rule itself; its caller checks quickstartStatusAllowed
 // first (the hub constructor source scan in hub_transport_policy_test.go keeps
 // it so).
-var quickstartOnboardingStatus = func(baseURL, token string) (onboardingStatusResult, error) {
-	return fetchOnboardingStatus(&http.Client{Timeout: 5 * time.Second}, baseURL, token)
+var quickstartOnboardingStatus = func(baseURL, token string, timeout time.Duration) (onboardingStatusResult, error) {
+	return fetchOnboardingStatus(&http.Client{Timeout: timeout}, baseURL, token)
 }

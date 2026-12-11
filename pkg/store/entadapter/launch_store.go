@@ -30,6 +30,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/entc"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/limitdefinition"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/usagereservation"
+	"github.com/GoogleCloudPlatform/scion/pkg/observability/txdiag"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -89,13 +90,13 @@ func (d txOnlyDriver) Tx(context.Context) (dialect.Tx, error) {
 // newTxClient builds the *ent.Client every launch writer uses: ent builders
 // issued through it run on tx's connection and participate in tx, including
 // through UpdateOneID/DeleteOneID's internal nested-Tx call (see txOnlyDriver).
-// It registers entc.ClearLaunchResumePhaseHook, so the launch writers' phase
-// writes follow the same resume-memory rule as every other agent write
-// (ptone/scion#4669).
+// It registers entc.ClearLaunchResumePhaseHook and entc.ClearSuspendReasonHook,
+// so the launch writers' phase writes follow the same resume-memory and
+// suspend-reason rules as every other agent write (ptone/scion#4669).
 func newTxClient(dialectName string, tx *sql.Tx) *ent.Client {
 	drv := entsql.NewDriver(dialectName, entsql.Conn{ExecQuerier: tx})
 	client := ent.NewClient(ent.Driver(txOnlyDriver{drv}))
-	client.Use(entc.ClearLaunchResumePhaseHook)
+	client.Use(entc.ClearLaunchResumePhaseHook, entc.ClearSuspendReasonHook)
 	return client
 }
 
@@ -109,7 +110,7 @@ func (s *AgentStore) beginLaunchTx(ctx context.Context) (*launchTx, error) {
 	if db == nil {
 		return nil, fmt.Errorf("launch store: not backed by a *sql.DB")
 	}
-	conn, err := db.Conn(ctx)
+	conn, err := txdiag.Conn(ctx, db)
 	if err != nil {
 		return nil, fmt.Errorf("launch store: acquiring connection: %w", err)
 	}
@@ -259,6 +260,19 @@ func (s *AgentStore) beginLaunch(ctx context.Context, agentID, kind string, time
 		SetLaunchPriorPhase(opts.PriorPhase).
 		SetLaunchRevokeOnFail(opts.RevokeOnFail).
 		SetLaunchRunID(boundLaunchRunID(current.RunID, opts.RunID))
+	if kind != store.LaunchKindCreate {
+		// A start or restart launch begins a new run: clear any retained or
+		// non-terminal prior-run activity so neither a pre-harness heartbeat
+		// nor failedAfterRunningObservedApplies reads it as live activity,
+		// while preserving terminal activities (crashed, limits_exceeded) if a
+		// start from stopped fails and rolls back to stopped.
+		if !isTerminalActivity(current.Activity) {
+			upd.SetActivity("")
+		}
+		upd.SetStalledFromActivity("").
+			SetToolName("").
+			ClearActivitySince()
+	}
 	if kind == store.LaunchKindRestart && current.Phase != string(state.PhaseStarting) {
 		// A restart's start leg moves the row to starting, as a phase
 		// change, so it bumps state_version (v11 §3.13).
@@ -270,6 +284,11 @@ func (s *AgentStore) beginLaunch(ctx context.Context, agentID, kind string, time
 	updated, err := linkLaunchClaim(upd, current, kind, newID, now).Save(ctx)
 	if err != nil {
 		return "", mapError(err)
+	}
+	if s.runAttribution.load() != nil && updated.LaunchRunID != "" {
+		if err := fillRunAttributionLaunchIDTx(ctx, ltx.client, updated.LaunchRunID, newID); err != nil {
+			return "", err
+		}
 	}
 	// Observed for the fingerprint only: beginning a launch is not a
 	// transition (design 2.1).
@@ -334,7 +353,11 @@ func (s *AgentStore) MarkLaunchAccepted(ctx context.Context, agentID, launchID, 
 		upd.SetLaunchOwner(owner)
 	}
 	if state.Phase(current.Phase) == state.PhaseCreated {
-		upd.SetPhase(string(state.PhaseProvisioning))
+		// Moving phase created -> provisioning must bump state_version so a
+		// concurrent stale UpdateAgent gets ErrVersionConflict instead of
+		// rewinding Phase back to created (ptone/scion#10606 D4).
+		upd.SetPhase(string(state.PhaseProvisioning)).
+			SetStateVersion(current.StateVersion + 1)
 	}
 	updated, err := upd.Save(ctx)
 	if err != nil {

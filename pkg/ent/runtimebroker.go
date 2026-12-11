@@ -27,6 +27,8 @@ type RuntimeBroker struct {
 	Mode string `json:"mode,omitempty"`
 	// Version holds the value of the "version" field.
 	Version string `json:"version,omitempty"`
+	// HostOs holds the value of the "host_os" field.
+	HostOs string `json:"host_os,omitempty"`
 	// LockVersion holds the value of the "lock_version" field.
 	LockVersion int64 `json:"lock_version,omitempty"`
 	// Status holds the value of the "status" field.
@@ -49,6 +51,8 @@ type RuntimeBroker struct {
 	WorkspaceStorage string `json:"workspace_storage,omitempty"`
 	// Health holds the value of the "health" field.
 	Health string `json:"health,omitempty"`
+	// WorkloadIdentityTargets holds the value of the "workload_identity_targets" field.
+	WorkloadIdentityTargets string `json:"workload_identity_targets,omitempty"`
 	// Labels holds the value of the "labels" field.
 	Labels map[string]string `json:"labels,omitempty"`
 	// Annotations holds the value of the "annotations" field.
@@ -59,6 +63,8 @@ type RuntimeBroker struct {
 	CreatedBy string `json:"created_by,omitempty"`
 	// AutoProvide holds the value of the "auto_provide" field.
 	AutoProvide bool `json:"auto_provide,omitempty"`
+	// AdminManaged holds the value of the "admin_managed" field.
+	AdminManaged bool `json:"admin_managed,omitempty"`
 	// GcpHostServiceAccountEmail holds the value of the "gcp_host_service_account_email" field.
 	GcpHostServiceAccountEmail *string `json:"gcp_host_service_account_email,omitempty"`
 	// GcpHostProjectID holds the value of the "gcp_host_project_id" field.
@@ -115,11 +121,11 @@ func (*RuntimeBroker) scanValues(columns []string) ([]any, error) {
 		switch columns[i] {
 		case runtimebroker.FieldLabels, runtimebroker.FieldAnnotations:
 			values[i] = new([]byte)
-		case runtimebroker.FieldAutoProvide:
+		case runtimebroker.FieldAutoProvide, runtimebroker.FieldAdminManaged:
 			values[i] = new(sql.NullBool)
 		case runtimebroker.FieldLockVersion, runtimebroker.FieldPresentationEpoch, runtimebroker.FieldPresentationSeq:
 			values[i] = new(sql.NullInt64)
-		case runtimebroker.FieldName, runtimebroker.FieldSlug, runtimebroker.FieldMode, runtimebroker.FieldVersion, runtimebroker.FieldStatus, runtimebroker.FieldConnectionState, runtimebroker.FieldCapabilities, runtimebroker.FieldSupportedHarnesses, runtimebroker.FieldResources, runtimebroker.FieldRuntimes, runtimebroker.FieldDefaultProfile, runtimebroker.FieldWorkspaceStorage, runtimebroker.FieldHealth, runtimebroker.FieldEndpoint, runtimebroker.FieldCreatedBy, runtimebroker.FieldGcpHostServiceAccountEmail, runtimebroker.FieldGcpHostProjectID, runtimebroker.FieldGcpHostSource, runtimebroker.FieldHostIdentityObservedEmail, runtimebroker.FieldHostIdentityObservation, runtimebroker.FieldConnectedHubID, runtimebroker.FieldConnectedSessionID, runtimebroker.FieldRuntimeTargetID, runtimebroker.FieldRuntimeTargetType, runtimebroker.FieldRuntimeTargetDisplayName, runtimebroker.FieldRuntimeTargetPresentation, runtimebroker.FieldRuntimeTargetPresentationHash, runtimebroker.FieldConversionPlanPresentation, runtimebroker.FieldConversionPlanPresentationHash:
+		case runtimebroker.FieldName, runtimebroker.FieldSlug, runtimebroker.FieldMode, runtimebroker.FieldVersion, runtimebroker.FieldHostOs, runtimebroker.FieldStatus, runtimebroker.FieldConnectionState, runtimebroker.FieldCapabilities, runtimebroker.FieldSupportedHarnesses, runtimebroker.FieldResources, runtimebroker.FieldRuntimes, runtimebroker.FieldDefaultProfile, runtimebroker.FieldWorkspaceStorage, runtimebroker.FieldHealth, runtimebroker.FieldWorkloadIdentityTargets, runtimebroker.FieldEndpoint, runtimebroker.FieldCreatedBy, runtimebroker.FieldGcpHostServiceAccountEmail, runtimebroker.FieldGcpHostProjectID, runtimebroker.FieldGcpHostSource, runtimebroker.FieldHostIdentityObservedEmail, runtimebroker.FieldHostIdentityObservation, runtimebroker.FieldConnectedHubID, runtimebroker.FieldConnectedSessionID, runtimebroker.FieldRuntimeTargetID, runtimebroker.FieldRuntimeTargetType, runtimebroker.FieldRuntimeTargetDisplayName, runtimebroker.FieldRuntimeTargetPresentation, runtimebroker.FieldRuntimeTargetPresentationHash, runtimebroker.FieldConversionPlanPresentation, runtimebroker.FieldConversionPlanPresentationHash:
 			values[i] = new(sql.NullString)
 		case runtimebroker.FieldLastHeartbeat, runtimebroker.FieldHostIdentityObservedAt, runtimebroker.FieldConnectedAt, runtimebroker.FieldPresentationFencedAt, runtimebroker.FieldPresentationObservedAt, runtimebroker.FieldConversionPlanObservedAt, runtimebroker.FieldCreated, runtimebroker.FieldUpdated:
 			values[i] = new(sql.NullTime)
@@ -169,6 +175,12 @@ func (_m *RuntimeBroker) assignValues(columns []string, values []any) error {
 				return fmt.Errorf("unexpected type %T for field version", values[i])
 			} else if value.Valid {
 				_m.Version = value.String
+			}
+		case runtimebroker.FieldHostOs:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field host_os", values[i])
+			} else if value.Valid {
+				_m.HostOs = value.String
 			}
 		case runtimebroker.FieldLockVersion:
 			if value, ok := values[i].(*sql.NullInt64); !ok {
@@ -237,6 +249,12 @@ func (_m *RuntimeBroker) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.Health = value.String
 			}
+		case runtimebroker.FieldWorkloadIdentityTargets:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field workload_identity_targets", values[i])
+			} else if value.Valid {
+				_m.WorkloadIdentityTargets = value.String
+			}
 		case runtimebroker.FieldLabels:
 			if value, ok := values[i].(*[]byte); !ok {
 				return fmt.Errorf("unexpected type %T for field labels", values[i])
@@ -270,6 +288,12 @@ func (_m *RuntimeBroker) assignValues(columns []string, values []any) error {
 				return fmt.Errorf("unexpected type %T for field auto_provide", values[i])
 			} else if value.Valid {
 				_m.AutoProvide = value.Bool
+			}
+		case runtimebroker.FieldAdminManaged:
+			if value, ok := values[i].(*sql.NullBool); !ok {
+				return fmt.Errorf("unexpected type %T for field admin_managed", values[i])
+			} else if value.Valid {
+				_m.AdminManaged = value.Bool
 			}
 		case runtimebroker.FieldGcpHostServiceAccountEmail:
 			if value, ok := values[i].(*sql.NullString); !ok {
@@ -471,6 +495,9 @@ func (_m *RuntimeBroker) String() string {
 	builder.WriteString("version=")
 	builder.WriteString(_m.Version)
 	builder.WriteString(", ")
+	builder.WriteString("host_os=")
+	builder.WriteString(_m.HostOs)
+	builder.WriteString(", ")
 	builder.WriteString("lock_version=")
 	builder.WriteString(fmt.Sprintf("%v", _m.LockVersion))
 	builder.WriteString(", ")
@@ -506,6 +533,9 @@ func (_m *RuntimeBroker) String() string {
 	builder.WriteString("health=")
 	builder.WriteString(_m.Health)
 	builder.WriteString(", ")
+	builder.WriteString("workload_identity_targets=")
+	builder.WriteString(_m.WorkloadIdentityTargets)
+	builder.WriteString(", ")
 	builder.WriteString("labels=")
 	builder.WriteString(fmt.Sprintf("%v", _m.Labels))
 	builder.WriteString(", ")
@@ -520,6 +550,9 @@ func (_m *RuntimeBroker) String() string {
 	builder.WriteString(", ")
 	builder.WriteString("auto_provide=")
 	builder.WriteString(fmt.Sprintf("%v", _m.AutoProvide))
+	builder.WriteString(", ")
+	builder.WriteString("admin_managed=")
+	builder.WriteString(fmt.Sprintf("%v", _m.AdminManaged))
 	builder.WriteString(", ")
 	if v := _m.GcpHostServiceAccountEmail; v != nil {
 		builder.WriteString("gcp_host_service_account_email=")

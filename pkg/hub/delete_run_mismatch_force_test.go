@@ -59,7 +59,7 @@ func answerOK(string) error { return nil }
 func requireKept(t *testing.T, s store.Store, agentID string, r deleteResult, status int, code string, wantPhase state.Phase) {
 	t.Helper()
 	require.Equal(t, status, r.rec.Code, r.rec.Body.String())
-	_, details := errorBody(t, r.rec)
+	details := decodeAPIError(t, r.rec.Body.Bytes()).Error.Details
 	assert.Equal(t, code, details["deletionCode"])
 	got := mustGetAgent(t, s, agentID)
 	assert.True(t, got.DeletedAt.IsZero(), "the row is not soft-deleted")
@@ -164,7 +164,7 @@ func TestForceDelete_RunMismatch_RetryStaleAbandons(t *testing.T) {
 	f.client.answer = answerHeld(t, "run-b", func(string) error { return staleDispatchErr() })
 	r := f.del(t, "?force=true")
 	require.NotEqual(t, http.StatusNoContent, r.rec.Code, r.rec.Body.String())
-	_, details := errorBody(t, r.rec)
+	details := decodeAPIError(t, r.rec.Body.Bytes()).Error.Details
 	assert.Equal(t, store.DeletionCodeAbandoned, details["deletionCode"])
 	got := mustGetAgent(t, f.store, f.agent.ID)
 	assert.True(t, got.DeletedAt.IsZero(), "the row is not soft-deleted")
@@ -418,14 +418,14 @@ func TestRetryPreviousRunIDs(t *testing.T) {
 }
 
 // A placement refusal of the retried delete keeps the agent with the
-// stored deletion code conflict and answers 409 with the refusal's own
-// code and message, not a classified runtime error.
+// stored deletion code placement_conflict and answers 409 with the refusal's
+// own code and message, not a classified runtime error.
 func TestForceDelete_RunMismatch_RetryPlacementRefusal(t *testing.T) {
 	f := newRunMismatchFixture(t, "rmf-placement", state.PhaseRunning)
 	refusal := &RuntimeTargetRefusal{Code: ErrCodeRuntimeTargetMismatch, Status: http.StatusConflict, Message: "placement refusal for the test"}
 	f.client.answer = answerHeld(t, "run-b", func(string) error { return refusal })
 	r := f.del(t, "?force=true")
-	requireKept(t, f.store, f.agent.ID, r, http.StatusConflict, store.DeletionCodeConflict, state.PhaseRunning)
+	requireKept(t, f.store, f.agent.ID, r, http.StatusConflict, store.DeletionCodePlacementConflict, state.PhaseRunning)
 	assert.Contains(t, r.rec.Body.String(), "placement refusal for the test")
 	assert.Equal(t, []string{"run-a", "run-b"}, f.client.deleted())
 }

@@ -292,14 +292,14 @@ func TestAgentCreate_ScheduledCreatorRequiresLiveDelegator(t *testing.T) {
 
 	t.Run("live delegator", func(t *testing.T) {
 		f, a, _ := setup(t)
-		_, err := f.srv.authorizeScheduledAgentCreate(context.Background(), evt(t, f, a.ID))
+		_, err := authorizeDispatchAgentForTest(context.Background(), f.srv, evt(t, f, a.ID))
 		require.NoError(t, err)
 	})
 	t.Run("deleted delegator", func(t *testing.T) {
 		f, a, u := setup(t)
 		e := evt(t, f, a.ID)
 		require.NoError(t, f.store.DeleteUser(context.Background(), u.ID))
-		_, err := f.srv.authorizeScheduledAgentCreate(context.Background(), e)
+		_, err := authorizeDispatchAgentForTest(context.Background(), f.srv, e)
 		require.Error(t, err)
 	})
 	t.Run("delegator without agent.create", func(t *testing.T) {
@@ -308,14 +308,14 @@ func TestAgentCreate_ScheduledCreatorRequiresLiveDelegator(t *testing.T) {
 		u := hubMemberUser(t, f.store, "sched-no-create")
 		a := createFixtureAgent(t, f, "sched-no-create-agent", []string{u.ID}, AgentRoleFull)
 		addProjectEdge(t, f.store, store.DelegationPrincipalUser, u.ID, a.ID, f.proj.ID)
-		_, err := f.srv.authorizeScheduledAgentCreate(context.Background(), evt(t, f, a.ID))
+		_, err := authorizeDispatchAgentForTest(context.Background(), f.srv, evt(t, f, a.ID))
 		require.Error(t, err)
 	})
 	t.Run("soft-deleted creator agent", func(t *testing.T) {
 		f, a, _ := setup(t)
 		e := evt(t, f, a.ID)
 		softDeleteStoredAgent(t, f.store, a.ID)
-		_, err := f.srv.authorizeScheduledAgentCreate(context.Background(), e)
+		_, err := authorizeDispatchAgentForTest(context.Background(), f.srv, e)
 		require.Error(t, err)
 	})
 }
@@ -384,7 +384,7 @@ func TestAgentCreate_ServiceAccountParentAuthority(t *testing.T) {
 			Scope: store.ScopeHub, ScopeID: "hub", CreatedAt: time.Now(),
 		})
 
-		ok, reason, err := f.authz.evaluateUserDelegatorAuthority(context.Background(), f.userID,
+		ok, reason, err := f.authz.EvaluateUserDelegatorAuthority(context.Background(), f.userID,
 			sa, ActionAssign, "gcp_service_account.assign", store.RoleScopeProject, f.projectID)
 		require.NoError(t, err)
 		assert.True(t, ok, "hub-member delegator: reason %q", reason)
@@ -393,7 +393,7 @@ func TestAgentCreate_ServiceAccountParentAuthority(t *testing.T) {
 		// A custom project role without assign: every built-in project role
 		// carries gcp_service_account.assign (GoogleCloudPlatform/scion#2062).
 		scaCreateDelegatorWithoutAssign(t, f.store, nonMember, "hubsa-nonmember@pc.test", f.projectID)
-		ok, reason, err = f.authz.evaluateUserDelegatorAuthority(context.Background(), nonMember,
+		ok, reason, err = f.authz.EvaluateUserDelegatorAuthority(context.Background(), nonMember,
 			sa, ActionAssign, "gcp_service_account.assign", store.RoleScopeProject, f.projectID)
 		require.NoError(t, err)
 		assert.False(t, ok, "delegator outside the hub: reason %q", reason)
@@ -467,7 +467,7 @@ func TestAgentCreate_AgentCreatorDefaultServiceAccountScope(t *testing.T) {
 			ctx := context.Background()
 			f.srv.seedProjectCreatorMembership(ctx, f.proj)
 			require.NoError(t, f.srv.createProjectOwnerRoleBinding(ctx, f.proj.ID, f.owner.ID))
-			err := f.srv.dispatchAgentEventHandler()(ctx, withAgentRevision(t, f.srv, store.ScheduledEvent{
+			err := fireScheduledActionForTest(ctx, f.srv, "dispatch_agent", withAgentRevision(t, f.srv, store.ScheduledEvent{
 				ID: "evt-dsa", ProjectID: f.proj.ID, EventType: "dispatch_agent",
 				Payload: `{"agentName":"dsa-sched","task":"t"}`, CreatedBy: f.caller.ID,
 			}, f.caller.ID))

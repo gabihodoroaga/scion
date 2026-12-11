@@ -29,6 +29,7 @@ package txdiag
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"log/slog"
 	"sync"
@@ -42,6 +43,12 @@ const (
 	queueSize           = 64
 	drainDeadline       = time.Second
 	closeMargin         = 100 * time.Millisecond
+	// connHoldMinDuration is the floor below which connection-kind hold
+	// histogram records are skipped. Sub-millisecond SQLite checkouts fall
+	// into the lowest histogram bucket (<= 1 ms) and are the highest-volume
+	// record on the single-connection serialized path (IsValid). Transaction
+	// holds (KindTx) and WARN lines are always recorded exactly.
+	connHoldMinDuration = time.Millisecond
 )
 
 // Kinds of hold.
@@ -124,13 +131,17 @@ type limState struct {
 
 // record is one queued WARN (or a Flush sentinel when ack is non-nil).
 type record struct {
-	msg   string
-	kind  string
-	op    string
-	pcs   [stackDepth]uintptr
-	npcs  int
-	attrs []slog.Attr
-	ack   chan struct{}
+	msg      string
+	kind     string
+	op       string
+	pcs      [stackDepth]uintptr
+	npcs     int
+	topPCS   [stackDepth]uintptr
+	ntopPCS  int
+	openPCS  [stackDepth]uintptr
+	nopenPCS int
+	attrs    []slog.Attr
+	ack      chan struct{}
 }
 
 // Monitor holds the configuration, rate limiter and emitter of one wrapped
@@ -147,9 +158,10 @@ type Monitor struct {
 
 	sites *callsites
 
-	mu      sync.Mutex // guards limiter and dropped
+	mu      sync.Mutex // guards limiter, dropped, and dbs
 	limiter map[limKey]*limState
-	dropped int64 // records dropped since the last emitted line
+	dropped int64     // records dropped since the last emitted line
+	dbs     []*sql.DB // DBs registered via OpenDB; removed on Close
 
 	queue     chan record // never closed
 	done      chan struct{}
@@ -222,6 +234,7 @@ func (m *Monitor) recorder() Recorder {
 func (m *Monitor) Close() {
 	m.closeOnce.Do(func() {
 		m.closed.Store(true)
+		m.unregisterDBs()
 		close(m.done)
 		t := time.NewTimer(drainDeadline + closeMargin)
 		defer t.Stop()
@@ -281,15 +294,26 @@ func (m *Monitor) emit() {
 	}
 }
 
+func (m *Monitor) siteAttrs(r record) []slog.Attr {
+	attrs := r.attrs
+	if r.npcs > 0 {
+		attrs = append(attrs, slog.String("site", m.sites.site(r.pcs[:r.npcs])))
+	}
+	if r.ntopPCS > 0 {
+		attrs = append(attrs, slog.String("top_holder_site", m.sites.site(r.topPCS[:r.ntopPCS])))
+	}
+	if r.nopenPCS > 0 {
+		attrs = append(attrs, slog.String("holder_open_site", m.sites.site(r.openPCS[:r.nopenPCS])))
+	}
+	return attrs
+}
+
 func (m *Monitor) write(r record) {
 	if r.ack != nil {
 		close(r.ack)
 		return
 	}
-	attrs := r.attrs
-	if r.npcs > 0 {
-		attrs = append(attrs, slog.String("site", m.sites.site(r.pcs[:r.npcs])))
-	}
+	attrs := m.siteAttrs(r)
 	level := slog.LevelWarn
 	if r.msg == msgOpCap {
 		level = slog.LevelInfo
@@ -402,11 +426,12 @@ func (m *Monitor) hold(kind, outcome string, pcs []uintptr, start time.Time, beg
 	d := m.now().Sub(start)
 	over := m.cfg.HoldWarnThreshold > 0 && d >= m.cfg.HoldWarnThreshold
 	rec := m.recorder()
-	if rec == nil && !over {
+	recordMetric := rec != nil && (kind != KindConn || d >= connHoldMinDuration)
+	if !recordMetric && !over {
 		return false // nothing to record: skip resolving the op
 	}
 	op := m.op(pcs)
-	if rec != nil {
+	if recordMetric {
 		rec.RecordTxHold(context.Background(), ms(d), op, kind, outcome)
 		if st.committed {
 			rec.RecordTxCommit(context.Background(), ms(st.commitTime), op, outcome)
@@ -515,11 +540,13 @@ func overlap(s, e, from, to time.Time) time.Duration {
 	return e.Sub(s)
 }
 
-// attrs describes who held the connection during a wait over [from, to]:
+// fill records on r who held the connection during a wait over [from, to]:
 // holders (how many checkouts overlapped it; holderRingSize or more means
 // the ring was exhausted), the one with the most time in the window, and,
-// when the waiter gave up, the checkout still open at that moment.
-func (h *holderRing) attrs(m *Monitor, from, to time.Time, gaveUp bool) []slog.Attr {
+// when the waiter gave up, the checkout still open at that moment. Holder
+// stacks are copied onto r so their caller sites are formatted in write only
+// after rate limiting.
+func (h *holderRing) fill(m *Monitor, r *record, from, to time.Time, gaveUp bool) {
 	h.mu.Lock()
 	var (
 		n       int
@@ -544,16 +571,17 @@ func (h *holderRing) attrs(m *Monitor, from, to time.Time, gaveUp bool) []slog.A
 	}
 	h.mu.Unlock()
 
-	attrs := []slog.Attr{slog.Int("holders", n)}
+	r.attrs = append(r.attrs, slog.Int("holders", n))
 	if n > 0 {
-		attrs = append(attrs,
+		r.attrs = append(r.attrs,
 			slog.String("top_holder_op", m.op(top.pcs[:top.npcs])),
 			slog.Int64("top_holder_ms", topTime.Milliseconds()))
+		r.ntopPCS = copy(r.topPCS[:], top.pcs[:top.npcs])
 	}
 	if gaveUp && hasOpen && open.start.Before(to) {
-		attrs = append(attrs,
+		r.attrs = append(r.attrs,
 			slog.String("holder_open_op", m.op(open.pcs[:open.npcs])),
 			slog.Int64("holder_open_ms", to.Sub(open.start).Milliseconds()))
+		r.nopenPCS = copy(r.openPCS[:], open.pcs[:open.npcs])
 	}
-	return attrs
 }

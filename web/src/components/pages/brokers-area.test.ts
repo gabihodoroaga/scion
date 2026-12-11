@@ -82,7 +82,8 @@ describe('scion-page-brokers-area', () => {
       }
       if (url.startsWith('/api/v1/admin/health/summary')) {
         if (summaryStatus !== 200) {
-          return jsonResponse({ error: { code: 'forbidden', message: 'no' } }, summaryStatus);
+          const code = summaryStatus === 401 ? 'unauthorized' : 'forbidden';
+          return jsonResponse({ error: { code, message: 'no' } }, summaryStatus);
         }
         const summary = healthSummary([
           { id: FLAT_K8S.id },
@@ -169,13 +170,53 @@ describe('scion-page-brokers-area', () => {
     expect(row(root, LEGACY.id)?.querySelector('.health-ok')).toBeNull();
   });
 
-  it('a 403 from the summary hides the Health column', async () => {
+  it('an offline broker whose last reported health was healthy never renders ok (ptone/scion#7820)', async () => {
     vi.mocked(loadAdminStatus).mockResolvedValue(adminStatus(true));
-    summaryStatus = 403;
+    fetchMock.mockImplementation((url: string) => {
+      if (url.startsWith('/api/v1/runtime-brokers')) {
+        return jsonResponse({
+          brokers: [
+            {
+              ...FLAT_K8S,
+              status: 'offline',
+              connectionState: 'disconnected',
+              hostedByThisServer: false,
+            },
+          ],
+        });
+      }
+      if (url.startsWith('/api/v1/admin/health/summary')) {
+        return jsonResponse(healthSummary([{ id: FLAT_K8S.id }]));
+      }
+      return jsonResponse({}, 404);
+    });
     const root = await mount();
-    expect(requested('/api/v1/admin/health/summary')).toBe(true);
-    expect(root.querySelector('th.health-col')).toBeNull();
+    expect(row(root, FLAT_K8S.id)?.querySelector('.health-ok')).toBeNull();
+    expect(row(root, FLAT_K8S.id)?.textContent).not.toContain('ok');
   });
+
+  it.each([401, 403])(
+    'a %i from the summary hides the Health column, with no global auth events',
+    async (status) => {
+      const globalAuthEvents: string[] = [];
+      const record = (e: Event): void => {
+        globalAuthEvents.push(e.type);
+      };
+      window.addEventListener('scion:access-denied', record);
+      window.addEventListener('scion:account-teardown', record);
+      try {
+        vi.mocked(loadAdminStatus).mockResolvedValue(adminStatus(true));
+        summaryStatus = status;
+        const root = await mount();
+        expect(requested('/api/v1/admin/health/summary')).toBe(true);
+        expect(root.querySelector('th.health-col')).toBeNull();
+        expect(globalAuthEvents).toEqual([]);
+      } finally {
+        window.removeEventListener('scion:access-denied', record);
+        window.removeEventListener('scion:account-teardown', record);
+      }
+    }
+  );
 
   describe('version against the hub (ptone/scion#5972)', () => {
     beforeEach(() => {
@@ -212,13 +253,35 @@ describe('scion-page-brokers-area', () => {
       ).toBe('exclamation-triangle');
     });
 
-    it('the Needs attention chip includes an online mismatched broker, not an unknown one', async () => {
+    it('the Needs attention chip includes online mismatched and unknown-version brokers when the hub has a single known version (ptone/scion#7430)', async () => {
       const root = await mount();
       const group = root.querySelector('sl-radio-group') as HTMLElement & { value: string };
       group.value = 'attention';
       group.dispatchEvent(new Event('sl-change'));
       await (mounted[0] as Page).updateComplete;
       expect(row(root, FLAT_DOCKER.id)).not.toBeNull();
+      expect(row(root, LEGACY.id)).not.toBeNull();
+      expect(row(root, FLAT_K8S.id)).toBeNull();
+    });
+
+    it('the Needs attention chip excludes unknown-version brokers when the hub version is mixed (ptone/scion#7430)', async () => {
+      fetchMock.mockImplementation((url: string) => {
+        if (url.startsWith('/api/v1/runtime-brokers')) {
+          return jsonResponse({
+            brokers: [
+              { ...FLAT_K8S, version: 'v1.3.0', versionStatus: 'unknown' },
+              { ...LEGACY, status: 'online', version: '', versionStatus: 'unknown' },
+            ],
+            hubVersion: 'mixed',
+          });
+        }
+        return jsonResponse({}, 404);
+      });
+      const root = await mount();
+      const group = root.querySelector('sl-radio-group') as HTMLElement & { value: string };
+      group.value = 'attention';
+      group.dispatchEvent(new Event('sl-change'));
+      await (mounted[0] as Page).updateComplete;
       expect(row(root, LEGACY.id)).toBeNull();
       expect(row(root, FLAT_K8S.id)).toBeNull();
     });

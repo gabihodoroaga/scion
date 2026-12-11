@@ -24,6 +24,7 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/authzop"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -102,6 +103,10 @@ func (s *Server) handleGroups(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) listGroups(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	if GetAgentIdentityFromContext(ctx) != nil {
+		Forbidden(w)
+		return
+	}
 	query := r.URL.Query()
 
 	filter := store.GroupFilter{
@@ -137,16 +142,27 @@ func (s *Server) listGroups(w http.ResponseWriter, r *http.Request) {
 	var totalCount int
 	var totalApprox bool
 	// Check if user has admin-level list visibility via permission.
+	// Direct unfiltered store listing is only safe when the caller also has
+	// unrestricted hub-wide project read access; otherwise project members
+	// groups must be filtered by project read access.
 	hasAdminView := false
 	if identity != nil {
 		if user, ok := identity.(UserIdentity); ok {
-			hasAdminView = s.authzService.Decide(ctx, AuthzRequest{
+			hasGroupList := s.authzService.Decide(ctx, AuthzRequest{
 				Principal:  principalContextForIdentity(user),
 				Credential: credentialContextForIdentity(user),
 				Resource:   Resource{Type: "group", ID: "hub"},
 				Action:     Action("list"),
 				Permission: "group.list",
 			}).Allowed
+			if hasGroupList {
+				projectScopes, err := s.authzService.ResolveListScopes(ctx, identity, "project.read")
+				if err != nil {
+					writeErrorFromErr(w, err, "")
+					return
+				}
+				hasAdminView = projectScopes.Scopes.IsAll() && len(projectScopes.ExcludedProjectIDs) == 0
+			}
 		}
 	}
 	if hasAdminView {
@@ -158,14 +174,49 @@ func (s *Server) listGroups(w http.ResponseWriter, r *http.Request) {
 		}
 		groupItems, nextCursor, totalCount = result.Items, result.NextCursor, result.TotalCount
 	} else if identity != nil {
-		// Authenticated non-admin: use authorizedList for policy-enforced filtering.
-		result, err := authorizedList(ctx, identity, cursor, limit, func(ctx context.Context, cursor string, limit int) (authorizedCandidatePage[store.Group], error) {
+		// Authenticated non-admin: use authorizedList for policy-enforced filtering
+		// and filter project members groups by project read access.
+		membersGroupsByID := make(map[string]*store.Group)
+		projectReadCache := make(map[string]bool)
+		readCtx := withAuthzInputMemo(ctx)
+		groupReadBatch := func(ctx context.Context, ident Identity, resources []Resource) ([]bool, error) {
+			allowed, err := s.authzService.AuthorizeReadBatch(ctx, ident, resources)
+			if err != nil {
+				return nil, err
+			}
+			for i, res := range resources {
+				if !allowed[i] {
+					continue
+				}
+				g, isMembersGroup := membersGroupsByID[res.ID]
+				if !isMembersGroup {
+					continue
+				}
+				canRead, cached := projectReadCache[g.ProjectID]
+				if !cached {
+					canRead, err = s.isGroupVisibleToCaller(ctx, ident, g)
+					if err != nil {
+						return nil, err
+					}
+					projectReadCache[g.ProjectID] = canRead
+				}
+				allowed[i] = canRead
+			}
+			return allowed, nil
+		}
+		result, err := authorizedList(readCtx, identity, cursor, limit, func(ctx context.Context, cursor string, limit int) (authorizedCandidatePage[store.Group], error) {
 			page, err := s.store.ListGroups(ctx, filter, store.ListOptions{Limit: limit, Cursor: cursor, SkipTotalCount: true, CursorBinding: cursorBinding})
 			if err != nil {
 				return authorizedCandidatePage[store.Group]{}, err
 			}
+			for i := range page.Items {
+				if store.IsProjectMembersGroup(&page.Items[i]) {
+					g := page.Items[i]
+					membersGroupsByID[g.ID] = &g
+				}
+			}
 			return authorizedCandidatePage[store.Group]{Items: page.Items, NextCursor: page.NextCursor}, nil
-		}, groupResource, func(g *store.Group) string { return authorizedListCursor(g.Created, g.ID, cursorBinding) }, s.authzService.AuthorizeReadBatch)
+		}, authz.GroupResource, func(g *store.Group) string { return authorizedListCursor(g.Created, g.ID, cursorBinding) }, groupReadBatch)
 		if err != nil {
 			writeErrorFromErr(w, err, "")
 			return
@@ -183,10 +234,14 @@ func (s *Server) listGroups(w http.ResponseWriter, r *http.Request) {
 		}
 		nextCursor = sealed
 	}
+	scimEnabled := s.isSCIMProvisioningEnabled()
 	groups := make([]GroupWithCapabilities, 0, len(groupItems))
 	if identity == nil {
 		for i := range groupItems {
-			groups = append(groups, GroupWithCapabilities{Group: groupItems[i]})
+			groups = append(groups, GroupWithCapabilities{
+				Group:       groupItems[i],
+				SCIMManaged: scimEnabled && groupItems[i].SCIMManaged,
+			})
 		}
 	} else {
 		resources := make([]Resource, len(groupItems))
@@ -194,7 +249,11 @@ func (s *Server) listGroups(w http.ResponseWriter, r *http.Request) {
 			resources[i] = groupResource(&groupItems[i])
 		}
 		for i, cap := range s.authzService.ComputeCapabilitiesBatch(ctx, identity, resources, "group") {
-			groups = append(groups, GroupWithCapabilities{Group: groupItems[i], Cap: cap})
+			groups = append(groups, GroupWithCapabilities{
+				Group:       groupItems[i],
+				SCIMManaged: scimEnabled && groupItems[i].SCIMManaged,
+				Cap:         cap,
+			})
 		}
 	}
 
@@ -214,6 +273,12 @@ func (s *Server) listGroups(w http.ResponseWriter, r *http.Request) {
 func (s *Server) createGroup(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 
+	// Group create is a hub-level collection request: the target is the
+	// hub's group collection, declared by this handler, never by the body.
+	if !s.authorizeWithEvidence(w, r, Resource{Type: "group"}, ActionCreate, hubCollectionEvidence("group.create")) {
+		return
+	}
+
 	var req CreateGroupRequest
 	if err := readJSON(r, &req); err != nil {
 		BadRequest(w, "Invalid request body: "+err.Error())
@@ -222,12 +287,6 @@ func (s *Server) createGroup(w http.ResponseWriter, r *http.Request) {
 
 	if req.Name == "" {
 		ValidationError(w, "name is required", nil)
-		return
-	}
-
-	// Group create is a hub-level collection request: the target is the
-	// hub's group collection, declared by this handler, never by the body.
-	if !s.authorizeWithEvidence(w, r, Resource{Type: "group"}, ActionCreate, hubCollectionEvidence("group.create")) {
 		return
 	}
 
@@ -267,6 +326,10 @@ func (s *Server) createGroup(w http.ResponseWriter, r *http.Request) {
 		ValidationError(w, "project members group marker annotations are system-written and cannot be added", nil)
 		return
 	}
+	if setsProjectAgentsGroupMarkerKey(nil, req.Annotations) {
+		ValidationError(w, "project agents group marker annotation is system-written and cannot be added", nil)
+		return
+	}
 
 	groupID := api.NewUUID()
 
@@ -277,8 +340,9 @@ func (s *Server) createGroup(w http.ResponseWriter, r *http.Request) {
 	// checks run before anything is created.
 	var parentEdge *store.GroupMember
 	var parentGrant groupMemberGrant
+	var parentReserved bool
 	if req.ParentID != "" {
-		parent, err := s.store.GetGroup(ctx, req.ParentID)
+		parent, err := s.resolveVisibleGroupByID(ctx, GetIdentityFromContext(ctx), req.ParentID)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				ValidationError(w, "parent group not found: "+req.ParentID, nil)
@@ -298,7 +362,8 @@ func (s *Server) createGroup(w http.ResponseWriter, r *http.Request) {
 			MemberID:   groupID,
 			Role:       store.GroupMemberRoleMember,
 		}
-		if !s.reserveGroupMemberSlot(w, ctx, parentEdge) {
+		parentReserved, ok = s.reserveGroupMemberSlot(w, ctx, parentEdge)
+		if !ok {
 			return
 		}
 	}
@@ -328,7 +393,7 @@ func (s *Server) createGroup(w http.ResponseWriter, r *http.Request) {
 	// The creation-time provenance stamp comes from the request's
 	// principal, never from the request body.
 	if err := stampGroup(ctx, s.store, group, fixturePrincipalFromContext(ctx)); err != nil {
-		if parentEdge != nil {
+		if parentReserved {
 			s.releaseGroupMemberSlot(ctx, parentEdge.GroupID, parentEdge.MemberType, parentEdge.MemberID)
 		}
 		if !writeFixtureRootError(w, err) {
@@ -340,6 +405,11 @@ func (s *Server) createGroup(w http.ResponseWriter, r *http.Request) {
 	// The group, its parent membership, the creator's owner membership, and
 	// the audit record of each membership commit or roll back together.
 	if err := s.store.WithTx(ctx, func(tx store.Store) error {
+		if parentEdge != nil && createdBy != "" {
+			if err := rejectInvitedGroupHubRoleGrantTx(ctx, tx, parentEdge.GroupID, store.GroupMemberTypeUser, createdBy); err != nil {
+				return err
+			}
+		}
 		if err := tx.CreateGroup(ctx, group); err != nil {
 			return err
 		}
@@ -368,8 +438,12 @@ func (s *Server) createGroup(w http.ResponseWriter, r *http.Request) {
 		// the record carries no CanDelegate result.
 		return s.auditGroupMemberAddTx(ctx, tx, owner, "", "")
 	}); err != nil {
-		if parentEdge != nil {
+		if parentReserved {
 			s.releaseGroupMemberSlot(ctx, parentEdge.GroupID, parentEdge.MemberType, parentEdge.MemberID)
+		}
+		if errors.Is(err, errHubRoleOnInvitedUser) {
+			Conflict(w, errHubRoleOnInvitedUser.Error())
+			return
 		}
 		if errors.Is(err, store.ErrAlreadyExists) {
 			Conflict(w, "Group with this slug already exists")
@@ -383,6 +457,11 @@ func (s *Server) createGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if parentEdge != nil {
+		s.InvalidatePooledGroupCacheAll()
+	} else {
+		s.InvalidatePooledGroupCacheForUser(createdBy)
+	}
 	s.groupsLogger().Info("group created",
 		"group_id", group.ID,
 		"slug", group.Slug,
@@ -421,6 +500,12 @@ func (s *Server) handleGroupRoutes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Check for nested /usage/budgets path (Tokenomics P3.3)
+	if subPath == "usage/budgets" {
+		s.handleGroupUsageBudgets(w, r, groupID)
+		return
+	}
+
 	// Otherwise handle as group resource
 	if subPath != "" {
 		NotFound(w, "Group resource")
@@ -439,25 +524,157 @@ func (s *Server) handleGroupRoutes(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) getGroup(w http.ResponseWriter, r *http.Request, id string) {
-	ctx := r.Context()
+// isGroupVisibleToCaller is the central visibility decision for groups.
+// Project members groups are visible only to callers with project read access
+// on the owning project; all other groups are visible. Any non-ErrNotFound
+// store error is returned so callers fail closed.
+func (s *Server) isGroupVisibleToCaller(ctx context.Context, identity Identity, group *store.Group) (bool, error) {
+	if group == nil {
+		return false, nil
+	}
+	if !store.IsProjectMembersGroup(group) {
+		return true, nil
+	}
+	return s.canReadProjectStrict(ctx, identity, group.ProjectID)
+}
 
-	group, err := s.store.GetGroup(ctx, id)
-	if err != nil {
-		if err == store.ErrNotFound {
-			// Try by slug
-			group, err = s.store.GetGroupBySlug(ctx, id)
-			if err != nil {
-				writeErrorFromErr(w, err, "")
-				return
-			}
-		} else {
-			writeErrorFromErr(w, err, "")
-			return
+// canReadProjectStrict reports whether identity may read projectID, returning
+// any non-ErrNotFound store error so callers can fail closed.
+func (s *Server) canReadProjectStrict(ctx context.Context, identity Identity, projectID string) (bool, error) {
+	if identity == nil || projectID == "" {
+		return false, nil
+	}
+	if agentIdent, ok := identity.(AgentIdentity); ok {
+		if agentIdent.ProjectID() != projectID {
+			return false, nil
 		}
 	}
+	project, err := s.store.GetProject(ctx, projectID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	decision := s.authzService.CheckAccess(ctx, identity, projectResource(project), ActionRead)
+	return decision.Allowed, nil
+}
 
-	resp := GroupWithCapabilities{Group: *group}
+// resolveVisibleGroupByID resolves a group by ID and applies
+// isGroupVisibleToCaller. A group that is not visible to identity returns
+// store.ErrNotFound, matching a nonexistent group.
+func (s *Server) resolveVisibleGroupByID(ctx context.Context, identity Identity, id string) (*store.Group, error) {
+	group, err := s.store.GetGroup(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	visible, err := s.isGroupVisibleToCaller(ctx, identity, group)
+	if err != nil {
+		return nil, err
+	}
+	if !visible {
+		return nil, store.ErrNotFound
+	}
+	return group, nil
+}
+
+// resolveVisibleGroupByIDOrSlug resolves a group by ID or slug and applies
+// isGroupVisibleToCaller. A group that is not visible to identity returns
+// store.ErrNotFound, matching a nonexistent group.
+func (s *Server) resolveVisibleGroupByIDOrSlug(ctx context.Context, identity Identity, idOrSlug string) (*store.Group, error) {
+	group, err := s.store.GetGroup(ctx, idOrSlug)
+	if err != nil {
+		if !errors.Is(err, store.ErrNotFound) {
+			return nil, err
+		}
+		group, err = s.store.GetGroupBySlug(ctx, idOrSlug)
+		if err != nil {
+			return nil, err
+		}
+	}
+	visible, err := s.isGroupVisibleToCaller(ctx, identity, group)
+	if err != nil {
+		return nil, err
+	}
+	if !visible {
+		return nil, store.ErrNotFound
+	}
+	return group, nil
+}
+
+// filterVisibleGroups filters groups through isGroupVisibleToCaller, caching
+// per-project read checks within the call. Always returns a non-nil slice.
+func (s *Server) filterVisibleGroups(ctx context.Context, identity Identity, groups []store.Group) ([]store.Group, error) {
+	readCtx := withAuthzInputMemo(ctx)
+	projectReadCache := make(map[string]bool)
+	filtered := make([]store.Group, 0, len(groups))
+	for i := range groups {
+		g := &groups[i]
+		if !store.IsProjectMembersGroup(g) {
+			filtered = append(filtered, *g)
+			continue
+		}
+		visible, cached := projectReadCache[g.ProjectID]
+		if !cached {
+			var err error
+			visible, err = s.isGroupVisibleToCaller(readCtx, identity, g)
+			if err != nil {
+				return nil, err
+			}
+			projectReadCache[g.ProjectID] = visible
+		}
+		if visible {
+			filtered = append(filtered, *g)
+		}
+	}
+	return filtered, nil
+}
+
+// filterVisibleGroupIDs resolves groupIDs in batch and retains only IDs of
+// groups visible to identity via isGroupVisibleToCaller, preserving order.
+// Always returns a non-nil slice.
+func (s *Server) filterVisibleGroupIDs(ctx context.Context, identity Identity, groupIDs []string) ([]string, error) {
+	if len(groupIDs) == 0 {
+		return []string{}, nil
+	}
+	groups, err := s.store.GetGroupsByIDs(ctx, groupIDs)
+	if err != nil {
+		return nil, err
+	}
+	visibleGroups, err := s.filterVisibleGroups(ctx, identity, groups)
+	if err != nil {
+		return nil, err
+	}
+	visibleSet := make(map[string]struct{}, len(visibleGroups))
+	for i := range visibleGroups {
+		visibleSet[visibleGroups[i].ID] = struct{}{}
+	}
+	out := make([]string, 0, len(visibleGroups))
+	for _, id := range groupIDs {
+		if _, ok := visibleSet[id]; ok {
+			out = append(out, id)
+		}
+	}
+	return out, nil
+}
+
+func (s *Server) getGroup(w http.ResponseWriter, r *http.Request, id string) {
+	ctx := r.Context()
+	if GetAgentIdentityFromContext(ctx) != nil {
+		Forbidden(w)
+		return
+	}
+
+	group, err := s.resolveVisibleGroupByIDOrSlug(ctx, GetIdentityFromContext(ctx), id)
+	if err != nil {
+		writeErrorFromErr(w, err, "")
+		return
+	}
+
+	resp := GroupWithCapabilities{
+		Group:       *group,
+		SCIMManaged: s.isSCIMProvisioningEnabled() && group.SCIMManaged,
+	}
 	if identity := GetIdentityFromContext(ctx); identity != nil {
 		resp.Cap = s.authzService.ComputeCapabilities(ctx, identity, groupResource(group))
 	}
@@ -477,22 +694,14 @@ func (s *Server) updateGroup(w http.ResponseWriter, r *http.Request, id string) 
 	identity := GetIdentityFromContext(ctx)
 	tokenSetsOwner := bodyErr == nil && req.OwnerID != "" && IsScopedUserIdentity(identity)
 
-	group, err := s.store.GetGroup(ctx, id)
+	group, err := s.resolveVisibleGroupByIDOrSlug(ctx, identity, id)
 	if err != nil {
-		if err == store.ErrNotFound {
-			group, err = s.store.GetGroupBySlug(ctx, id)
-			if err != nil {
-				if tokenSetsOwner && errors.Is(err, store.ErrNotFound) {
-					writeForbidden(w, groupOwnerTokenRefusal)
-					return
-				}
-				writeErrorFromErr(w, err, "")
-				return
-			}
-		} else {
-			writeErrorFromErr(w, err, "")
+		if tokenSetsOwner && errors.Is(err, store.ErrNotFound) {
+			writeForbidden(w, groupOwnerTokenRefusal)
 			return
 		}
+		writeErrorFromErr(w, err, "")
+		return
 	}
 
 	if tokenSetsOwner {
@@ -511,6 +720,18 @@ func (s *Server) updateGroup(w http.ResponseWriter, r *http.Request, id string) 
 	if bodyErr != nil {
 		BadRequest(w, "Invalid request body: "+bodyErr.Error())
 		return
+	}
+
+	if s.isSCIMProvisioningEnabled() && group.SCIMManaged {
+		nameChanged := req.Name != "" && req.Name != group.Name
+		descChanged := req.Description != "" && req.Description != group.Description
+		ownerChanged := req.OwnerID != "" && req.OwnerID != group.OwnerID
+		if nameChanged || descChanged || ownerChanged {
+			writeError(w, http.StatusConflict, ErrCodeConflict,
+				"group is managed by SCIM and cannot be modified locally; update it in your identity provider",
+				map[string]interface{}{"reason": "scim_managed"})
+			return
+		}
 	}
 
 	// A project members group carries no owner (ptone/scion#2599): the
@@ -551,6 +772,22 @@ func (s *Server) updateGroup(w http.ResponseWriter, r *http.Request, id string) 
 		}
 		if setsProjectMembersGroupMarkerKey(group.Annotations, req.Annotations) {
 			ValidationError(w, "project members group marker annotations are system-written and cannot be added", nil)
+			return
+		}
+	}
+
+	// Protect the project agents group marker the same way (ptone/scion#3075):
+	// createProjectGroup and the store backfill set it directly through the
+	// store, never through the group API. Without this guard, a PATCH replacing
+	// annotations on a project agents group strips the marker and causes
+	// createProjectGroup to refuse adoption on subsequent project reads.
+	if req.Annotations != nil && changesProjectAgentsGroupMarker(group.Annotations, req.Annotations) {
+		if hasProjectAgentsGroupMarker(group) {
+			ValidationError(w, "project agents group marker annotation cannot be removed or changed", nil)
+			return
+		}
+		if setsProjectAgentsGroupMarkerKey(group.Annotations, req.Annotations) {
+			ValidationError(w, "project agents group marker annotation is system-written and cannot be added", nil)
 			return
 		}
 	}
@@ -613,25 +850,20 @@ func (s *Server) updateGroup(w http.ResponseWriter, r *http.Request, id string) 
 		"group_id", group.ID,
 		"slug", group.Slug)
 
-	writeJSON(w, http.StatusOK, group)
+	writeJSON(w, http.StatusOK, GroupWithCapabilities{
+		Group:       *group,
+		SCIMManaged: s.isSCIMProvisioningEnabled() && group.SCIMManaged,
+	})
 }
 
 func (s *Server) deleteGroup(w http.ResponseWriter, r *http.Request, id string) {
 	ctx := r.Context()
 
-	// Try to get the group first (by ID or slug)
-	group, err := s.store.GetGroup(ctx, id)
+	// Resolve the group (by ID or slug) with visibility filtering.
+	group, err := s.resolveVisibleGroupByIDOrSlug(ctx, GetIdentityFromContext(ctx), id)
 	if err != nil {
-		if err == store.ErrNotFound {
-			group, err = s.store.GetGroupBySlug(ctx, id)
-			if err != nil {
-				writeErrorFromErr(w, err, "")
-				return
-			}
-		} else {
-			writeErrorFromErr(w, err, "")
-			return
-		}
+		writeErrorFromErr(w, err, "")
+		return
 	}
 
 	// Enforce authorization: only group owner or admins can delete
@@ -648,6 +880,12 @@ func (s *Server) deleteGroup(w http.ResponseWriter, r *http.Request, id string) 
 
 	if group.GroupType == store.GroupTypeProjectAgents {
 		BadRequest(w, "project_agents groups are system-managed and cannot be deleted via API")
+		return
+	}
+	if s.isSCIMProvisioningEnabled() && group.SCIMManaged {
+		writeError(w, http.StatusConflict, ErrCodeConflict,
+			"group is managed by SCIM and cannot be deleted locally; delete it in your identity provider",
+			map[string]interface{}{"reason": "scim_managed"})
 		return
 	}
 
@@ -674,6 +912,7 @@ func (s *Server) deleteGroup(w http.ResponseWriter, r *http.Request, id string) 
 	s.enqueueGroupChangeLoss(ctx, lossUsers)
 
 	s.publishConduitAuthzChanged(conduitAuthzMatch{})
+	s.InvalidatePooledGroupCacheAll()
 	s.groupsLogger().Info("group deleted",
 		"group_id", group.ID,
 		"slug", group.Slug)
@@ -704,24 +943,16 @@ func (s *Server) auditGroupDeleteTx(ctx context.Context, tx store.Store, group *
 func (s *Server) handleGroupMembers(w http.ResponseWriter, r *http.Request, groupID string) {
 	ctx := r.Context()
 
-	// Verify group exists (by ID or slug)
-	group, err := s.store.GetGroup(ctx, groupID)
+	// Resolve group (by ID or slug) with visibility filtering.
+	group, err := s.resolveVisibleGroupByIDOrSlug(ctx, GetIdentityFromContext(ctx), groupID)
 	if err != nil {
-		if err == store.ErrNotFound {
-			group, err = s.store.GetGroupBySlug(ctx, groupID)
-			if err != nil {
-				writeErrorFromErr(w, err, "")
-				return
-			}
-		} else {
-			writeErrorFromErr(w, err, "")
-			return
-		}
+		writeErrorFromErr(w, err, "")
+		return
 	}
 
 	switch r.Method {
 	case http.MethodGet:
-		s.listGroupMembers(w, r, group.ID)
+		s.listGroupMembers(w, r, group)
 	case http.MethodPost:
 		s.addGroupMember(w, r, group)
 	default:
@@ -729,10 +960,10 @@ func (s *Server) handleGroupMembers(w http.ResponseWriter, r *http.Request, grou
 	}
 }
 
-func (s *Server) listGroupMembers(w http.ResponseWriter, r *http.Request, groupID string) {
+func (s *Server) listGroupMembers(w http.ResponseWriter, r *http.Request, group *store.Group) {
 	ctx := r.Context()
 
-	members, err := s.store.GetGroupMembers(ctx, groupID)
+	members, err := s.store.GetGroupMembers(ctx, group.ID)
 	if err != nil {
 		writeErrorFromErr(w, err, "")
 		return
@@ -782,6 +1013,13 @@ func (s *Server) addGroupMember(w http.ResponseWriter, r *http.Request, group *s
 	ctx := r.Context()
 	groupID := group.ID
 
+	// Check URL-scoped addMember permission before reading the request body.
+	// Role-hierarchy and CanDelegate checks run in authorizeGroupMemberGrant
+	// after decode because they depend on the requested role and member.
+	if !s.authorize(w, r, groupResource(group), ActionAddMember) {
+		return
+	}
+
 	var req AddGroupMemberRequest
 	if err := readJSON(r, &req); err != nil {
 		BadRequest(w, "Invalid request body: "+err.Error())
@@ -808,10 +1046,17 @@ func (s *Server) addGroupMember(w http.ResponseWriter, r *http.Request, group *s
 		return
 	}
 
-	// Authorization on the group: addMember, the role hierarchy, and the
-	// delegation check (see authorizeGroupMemberGrant).
-	grant, ok := s.authorizeGroupMemberGrant(w, r, group, req.Role, req.MemberType, req.MemberID)
+	// Authorization on the group: role hierarchy and delegation check
+	// (ActionAddMember was already checked before reading the body).
+	grant, ok := s.authorizeGroupMemberGrant(w, r, group, req.Role, req.MemberType, req.MemberID, true)
 	if !ok {
+		return
+	}
+
+	if s.isSCIMProvisioningEnabled() && group.SCIMManaged && req.MemberType == store.GroupMemberTypeUser {
+		writeError(w, http.StatusConflict, ErrCodeConflict,
+			"human user memberships on a SCIM-managed group are controlled by your identity provider",
+			map[string]interface{}{"reason": "scim_managed"})
 		return
 	}
 
@@ -845,26 +1090,17 @@ func (s *Server) addGroupMember(w http.ResponseWriter, r *http.Request, group *s
 			}
 		}
 	case store.GroupMemberTypeGroup:
-		// Try as ID first, then as slug
-		memberGroup, err := s.store.GetGroup(ctx, req.MemberID)
+		// Resolve by ID or slug with visibility filtering.
+		memberGroup, err := s.resolveVisibleGroupByIDOrSlug(ctx, GetIdentityFromContext(ctx), req.MemberID)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
-				var slugErr error
-				memberGroup, slugErr = s.store.GetGroupBySlug(ctx, req.MemberID)
-				if slugErr != nil {
-					if errors.Is(slugErr, store.ErrNotFound) {
-						ValidationError(w, "group not found: "+req.MemberID, nil)
-						return
-					}
-					writeErrorFromErr(w, slugErr, "")
-					return
-				}
-				resolvedID = memberGroup.ID
-			} else {
-				writeErrorFromErr(w, err, "")
+				ValidationError(w, "group not found: "+req.MemberID, nil)
 				return
 			}
+			writeErrorFromErr(w, err, "")
+			return
 		}
+		resolvedID = memberGroup.ID
 		// Project members groups are system-managed and cannot be nested
 		// as a child of another group.
 		if store.IsProjectMembersGroup(memberGroup) {
@@ -908,13 +1144,28 @@ func (s *Server) addGroupMember(w http.ResponseWriter, r *http.Request, group *s
 		member.AddedBy = identity.ID()
 	}
 
+	// Refuse adding an invited user (directly or via nested groups) to
+	// hub-members or any group carrying a built-in system hub role.
+	if err := rejectInvitedGroupHubRoleGrant(ctx, s.store, groupID, member.MemberType, member.MemberID); err != nil {
+		if errors.Is(err, errHubRoleOnInvitedUser) {
+			Conflict(w, errHubRoleOnInvitedUser.Error())
+			return
+		}
+		writeErrorFromErr(w, err, "")
+		return
+	}
+
 	// Quota enforcement: check members-per-group limit before addition.
-	if !s.reserveGroupMemberSlot(w, ctx, member) {
+	reserved, ok := s.reserveGroupMemberSlot(w, ctx, member)
+	if !ok {
 		return
 	}
 
 	// The membership and its audit record commit or roll back together.
 	if err := s.store.WithTx(ctx, func(tx store.Store) error {
+		if err := rejectInvitedGroupHubRoleGrantTx(ctx, tx, groupID, member.MemberType, member.MemberID); err != nil {
+			return err
+		}
 		if err := tx.AddGroupMember(ctx, member); err != nil {
 			return err
 		}
@@ -923,7 +1174,13 @@ func (s *Server) addGroupMember(w http.ResponseWriter, r *http.Request, group *s
 		}
 		return s.auditGroupMemberAddTx(ctx, tx, member, grant.canDelegateResult, grant.canDelegateReason)
 	}); err != nil {
-		s.releaseGroupMemberSlot(ctx, member.GroupID, member.MemberType, member.MemberID)
+		if reserved {
+			s.releaseGroupMemberSlot(ctx, member.GroupID, member.MemberType, member.MemberID)
+		}
+		if errors.Is(err, errHubRoleOnInvitedUser) {
+			Conflict(w, errHubRoleOnInvitedUser.Error())
+			return
+		}
 		if errors.Is(err, store.ErrAlreadyExists) {
 			Conflict(w, "Member already exists in this group")
 			return
@@ -936,6 +1193,11 @@ func (s *Server) addGroupMember(w http.ResponseWriter, r *http.Request, group *s
 		return
 	}
 
+	if member.MemberType == store.GroupMemberTypeUser {
+		s.InvalidatePooledGroupCacheForUser(member.MemberID)
+	} else {
+		s.InvalidatePooledGroupCacheAll()
+	}
 	s.groupsLogger().Info("group member added",
 		"group_id", groupID,
 		"member_type", member.MemberType,
@@ -957,30 +1219,32 @@ func groupMembershipQuotaID(groupID, memberType, memberID string) string {
 }
 
 // reserveGroupMemberSlot reserves a max_members_per_group slot on
-// member.GroupID for member, writing the refusal response and returning false
-// when the group is at its limit or the check fails. Callers release the slot
-// with releaseGroupMemberSlot if the membership is then not created.
-func (s *Server) reserveGroupMemberSlot(w http.ResponseWriter, ctx context.Context, member *store.GroupMember) bool {
+// member.GroupID for member, writing the refusal response and returning
+// ok=false when the group is at its limit or the check fails. created is true
+// only when this call created a new reservation (as opposed to reusing an
+// existing active one); callers must release the slot with
+// releaseGroupMemberSlot on failure only when created is true.
+func (s *Server) reserveGroupMemberSlot(w http.ResponseWriter, ctx context.Context, member *store.GroupMember) (created bool, ok bool) {
 	if s.quotaService == nil {
-		return true
+		return false, true
 	}
 	membershipID := groupMembershipQuotaID(member.GroupID, member.MemberType, member.MemberID)
-	err := s.quotaService.CheckAndReserve(ctx, store.LimitMaxMembersPerGroup, member.GroupID, "group", member.GroupID, membershipID)
+	created, err := s.quotaService.Reserve(ctx, store.LimitMaxMembersPerGroup, member.GroupID, store.QuotaScopeGroup, member.GroupID, membershipID)
 	if err == nil {
-		return true
+		return created, true
 	}
 	if errors.Is(err, store.ErrQuotaExceeded) {
 		writeError(w, http.StatusTooManyRequests, ErrCodeQuotaExceeded,
 			"quota exceeded: max_members_per_group", nil)
-		return false
+		return false, false
 	}
 	if errors.Is(err, ErrQuotaLockContention) {
 		writeError(w, http.StatusTooManyRequests, ErrCodeQuotaExceeded,
 			"quota check temporarily unavailable, please retry", nil)
-		return false
+		return false, false
 	}
 	writeError(w, http.StatusInternalServerError, ErrCodeRuntimeError, "quota check failed", nil)
-	return false
+	return false, false
 }
 
 // releaseGroupMemberSlot releases the max_members_per_group reservation for
@@ -1046,13 +1310,15 @@ func (s *Server) auditGroupMemberRemoveTx(ctx context.Context, tx store.Store, g
 // record and, for a user access token, the group closure authority read
 // before CanDelegate ran, which the membership transaction re-reads
 // (recheckGroupClosureTx).
-func (s *Server) authorizeGroupMemberGrant(w http.ResponseWriter, r *http.Request, group *store.Group, role, memberType, memberID string) (grant groupMemberGrant, ok bool) {
+func (s *Server) authorizeGroupMemberGrant(w http.ResponseWriter, r *http.Request, group *store.Group, role, memberType, memberID string, addMemberChecked bool) (grant groupMemberGrant, ok bool) {
 	ctx := r.Context()
 
 	// Only group owners, group admins or callers granted group.addMember
 	// may add members.
-	if !s.authorize(w, r, groupResource(group), ActionAddMember) {
-		return groupMemberGrant{}, false
+	if !addMemberChecked {
+		if !s.authorize(w, r, groupResource(group), ActionAddMember) {
+			return groupMemberGrant{}, false
+		}
 	}
 
 	// Enforce role-hierarchy: only owners can add owners/admins; admins can only add members.
@@ -1163,7 +1429,7 @@ func (s *Server) authorizeGroupMemberGrant(w http.ResponseWriter, r *http.Reques
 // including the delegation check on parent's closure. It writes the refusal
 // response and returns ok=false when the caller may not.
 func (s *Server) authorizeChildGroupGrant(w http.ResponseWriter, r *http.Request, parent *store.Group) (groupMemberGrant, bool) {
-	return s.authorizeGroupMemberGrant(w, r, parent, store.GroupMemberRoleMember, store.GroupMemberTypeGroup, "")
+	return s.authorizeGroupMemberGrant(w, r, parent, store.GroupMemberRoleMember, store.GroupMemberTypeGroup, "", false)
 }
 
 // groupOwnerTokenRefusal is the one refusal a user access token gets when
@@ -1222,24 +1488,16 @@ func (s *Server) handleGroupMemberByID(w http.ResponseWriter, r *http.Request, g
 		return
 	}
 
-	// Verify group exists (by ID or slug)
-	group, err := s.store.GetGroup(ctx, groupID)
+	// Resolve group (by ID or slug) with visibility filtering.
+	group, err := s.resolveVisibleGroupByIDOrSlug(ctx, GetIdentityFromContext(ctx), groupID)
 	if err != nil {
-		if err == store.ErrNotFound {
-			group, err = s.store.GetGroupBySlug(ctx, groupID)
-			if err != nil {
-				writeErrorFromErr(w, err, "")
-				return
-			}
-		} else {
-			writeErrorFromErr(w, err, "")
-			return
-		}
+		writeErrorFromErr(w, err, "")
+		return
 	}
 
 	switch r.Method {
 	case http.MethodGet:
-		s.getGroupMember(w, r, group.ID, memberType, memberID)
+		s.getGroupMember(w, r, group, memberType, memberID)
 	case http.MethodDelete:
 		s.removeGroupMember(w, r, group, memberType, memberID)
 	default:
@@ -1247,10 +1505,10 @@ func (s *Server) handleGroupMemberByID(w http.ResponseWriter, r *http.Request, g
 	}
 }
 
-func (s *Server) getGroupMember(w http.ResponseWriter, r *http.Request, groupID, memberType, memberID string) {
+func (s *Server) getGroupMember(w http.ResponseWriter, r *http.Request, group *store.Group, memberType, memberID string) {
 	ctx := r.Context()
 
-	member, err := s.store.GetGroupMembership(ctx, groupID, memberType, memberID)
+	member, err := s.store.GetGroupMembership(ctx, group.ID, memberType, memberID)
 	if err != nil {
 		writeErrorFromErr(w, err, "")
 		return
@@ -1271,6 +1529,13 @@ func (s *Server) removeGroupMember(w http.ResponseWriter, r *http.Request, group
 	// AccessConstraint, removing a member silently relaxes that constraint.
 	// Session only, and requires access_constraint.admin permission.
 	if !s.requireConstraintAdminForGroup(w, r, group.ID) {
+		return
+	}
+
+	if s.isSCIMProvisioningEnabled() && group.SCIMManaged && memberType == store.GroupMemberTypeUser {
+		writeError(w, http.StatusConflict, ErrCodeConflict,
+			"human user memberships on a SCIM-managed group are controlled by your identity provider",
+			map[string]interface{}{"reason": "scim_managed"})
 		return
 	}
 
@@ -1327,8 +1592,10 @@ func (s *Server) removeGroupMember(w http.ResponseWriter, r *http.Request, group
 
 	if memberType == store.GroupMemberTypeUser {
 		s.publishConduitAuthzChanged(conduitAuthzMatch{UserID: memberID})
+		s.InvalidatePooledGroupCacheForUser(memberID)
 	} else {
 		s.publishConduitAuthzChanged(conduitAuthzMatch{})
+		s.InvalidatePooledGroupCacheAll()
 	}
 	s.groupsLogger().Info("group member removed",
 		"group_id", group.ID,

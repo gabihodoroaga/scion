@@ -263,6 +263,10 @@ type Config struct {
 	// local sessions of a broker closed with 4409 superseded_incarnation
 	// because a newer incarnation of the broker was admitted here.
 	OnBrokerSessionsSuperseded func(brokerID string, closed int)
+	// OnAgentSessionAdmitted, when set, is called after an agent session is
+	// registered locally and passes Revalidate, with the agent ID and a copy
+	// of the session's advertised RPC routes (ptone/scion#7881).
+	OnAgentSessionAdmitted func(agentID string, rpcRoutes []string)
 	// Logger defaults to slog.Default().
 	Logger *slog.Logger
 }
@@ -325,6 +329,15 @@ type Relay struct {
 	// handlers) so tests can prove none leak.
 	bridges       sync.WaitGroup
 	activeBridges atomic.Int64
+
+	// hops tracks owner-side internal-hop stream splices (from OpenStream
+	// through splice, excluding the trailing <-hop.linkClosed() wait) so
+	// ShutdownWith/closeLate can wait for 4503 StreamClose frames on
+	// internal hops to flush before returning. Added only under mu while
+	// state == stateServing; waited on only after state left stateServing
+	// (including from a concurrent ShutdownWith hitting closeLate while
+	// state == stateDraining, which is safe by the same invariant).
+	hops sync.WaitGroup
 
 	// agentAdmitsLaunchID and agentAdmitsGeneration count the agent
 	// sessions admitted by this relay, by incarnation source
@@ -846,8 +859,10 @@ func (r *Relay) Serve(ctx context.Context, conn transport.Conn, p Principal) err
 		r.stopLifetime(e)
 		r.goAway(e, r.drainOptions(e))
 	default:
-		r.revalidate(ctx, e)
-		r.admittedBroker(e)
+		if r.revalidate(ctx, e) {
+			r.admittedAgent(e)
+			r.admittedBroker(e)
+		}
 	}
 
 	<-ls.Done()
@@ -869,10 +884,11 @@ func (r *Relay) Serve(ctx context.Context, conn transport.Conn, p Principal) err
 }
 
 // revalidate runs Config.Revalidate for a newly registered session and
-// closes it with CloseUnauthenticated when the check fails.
-func (r *Relay) revalidate(ctx context.Context, e *entry) {
+// closes it with CloseUnauthenticated when the check fails. Returns true
+// when the session passed revalidation and remains admitted.
+func (r *Relay) revalidate(ctx context.Context, e *entry) bool {
 	if r.cfg.Revalidate == nil {
-		return
+		return true
 	}
 	rctx, cancel := context.WithTimeout(ctx, r.cfg.RPCTimeout)
 	defer cancel()
@@ -880,7 +896,28 @@ func (r *Relay) revalidate(ctx context.Context, e *entry) {
 		r.log.Info("conduit relay: session closed after admission: principal no longer valid",
 			"session_id", e.rec.SessionID, "principal_kind", e.principal.Kind, "principal_id", e.principal.ID, "error", err)
 		_ = e.sess.CloseWithCode(conduit.CloseUnauthenticated, ReasonUnauthenticated)
+		return false
 	}
+	return true
+}
+
+// admittedAgent notifies Config.OnAgentSessionAdmitted once an agent session
+// is registered locally and still open after revalidation (ptone/scion#7881).
+func (r *Relay) admittedAgent(e *entry) {
+	cb := r.cfg.OnAgentSessionAdmitted
+	if cb == nil {
+		return
+	}
+	rec := e.rec
+	if rec.PrincipalKind != registry.PrincipalAgent || rec.PrincipalID == "" {
+		return
+	}
+	select {
+	case <-e.sess.Done():
+		return
+	default:
+	}
+	cb(rec.PrincipalID, slices.Clone(rec.Capabilities.RPC))
 }
 
 // trackServe registers a Serve call with serves unless the relay has
@@ -1302,10 +1339,11 @@ func (r *Relay) ShutdownWith(ctx context.Context, opts ShutdownOptions) error {
 	case <-ctx.Done():
 		return r.closeLate(ctx)
 	}
-	// No Serve or touch is registered once stopped, so waiting is safe.
+	// No Serve, hop, or touch is registered once stopped, so waiting is safe.
 	done := make(chan struct{})
 	go func() {
 		r.serves.Wait()
+		r.hops.Wait()
 		r.wg.Wait()
 		close(done)
 	}()
@@ -1393,7 +1431,32 @@ func (r *Relay) boundCappedDrainWrites(sessions int, cancel context.CancelFunc) 
 	return func() { t.Stop() }
 }
 
-// closeLate closes the sessions still live at Shutdown's deadline.
+// closeLateFlushTimeout bounds how long closeLate waits for the sessions it
+// just closed to flush their 4503 GoAway/close frames (and for active
+// internal-hop splices to flush their 4503 StreamClose frames to peer hubs)
+// before ShutdownWith returns. 500ms fits inside the process shutdown unwind
+// window (teardownFlushGrace = 1s) for normal graces while leaving room for
+// remaining teardown and preventing a stalled peer socket from hanging exit.
+// For very small shutdown_grace values (< ~2s), the hub's exitWaitEnd unwind
+// window is shorter than 500ms and becomes the binding bound.
+const closeLateFlushTimeout = 500 * time.Millisecond
+
+// trackHop registers an active owner-side internal-hop splice while the relay
+// is serving. Returning false means the relay has already started draining or
+// stopped, so no new Add can race closeLate's or ShutdownWith's Wait.
+func (r *Relay) trackHop() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.state != stateServing {
+		return false
+	}
+	r.hops.Add(1)
+	return true
+}
+
+// closeLate closes the sessions still live at Shutdown's deadline and waits
+// (bounded by closeLateFlushTimeout on r.clk) for their 4503 frames and any
+// active internal-hop splices to flush before returning.
 func (r *Relay) closeLate(ctx context.Context) error {
 	r.mu.Lock()
 	late := r.snapshotLocked()
@@ -1401,10 +1464,34 @@ func (r *Relay) closeLate(ctx context.Context) error {
 	for _, e := range late {
 		_ = e.sess.CloseWithCode(conduit.CloseRelayRestart, reason(ReasonRelayRestart, "drain deadline"))
 	}
+	r.waitLateFlush(late)
 	if len(late) > 0 {
 		r.log.Warn("Conduit relay: drain deadline reached; closed the remaining sessions", "sessions", len(late))
 	}
 	return ctx.Err()
+}
+
+// waitLateFlush waits (bounded by closeLateFlushTimeout on r.clk) for late
+// sessions and active owner-side internal-hop splices to flush their 4503
+// frames. Waiting on e.sess.Done() is sufficient for the session half:
+// session.closeAfterFlush closes Done from the GoAway{4503} frame's sent
+// callback—after the GoAway frame carrying 4503 has been written to the wire
+// (even though before conn.Close sends the WebSocket close control frame).
+func (r *Relay) waitLateFlush(late []*entry) {
+	flushed := make(chan struct{})
+	go func() {
+		for _, e := range late {
+			<-e.sess.Done()
+		}
+		r.hops.Wait()
+		close(flushed)
+	}()
+	fire, stop := clock.After(r.clk, closeLateFlushTimeout)
+	defer stop()
+	select {
+	case <-flushed:
+	case <-fire:
+	}
 }
 
 // Kill simulates a crash (test seam for 1v and fault tests): the heartbeat

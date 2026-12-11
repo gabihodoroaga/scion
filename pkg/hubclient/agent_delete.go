@@ -30,7 +30,12 @@ import (
 const (
 	DeletionStateDeleting = "deleting" // includes the hub's finalizing step
 	DeletionStateFailed   = "failed"
+	DeletionStateHeld     = "held" // awaiting trajectory capture harvest (P6.2)
 )
+
+// DeletionCodeCapturePending is the DeletionInfo.Code value for a held delete
+// awaiting trajectory capture harvest (Tokenomics P6.2, ptone/scion#9254).
+const DeletionCodeCapturePending = "capture_pending"
 
 // DeletionStageFinalizing is the DeletionInfo.Stage value for a row whose
 // teardown has run and that is finalizing. It mirrors
@@ -62,6 +67,11 @@ type DeletionInfo struct {
 	// when the hub could not compute it. Absent means unknown, not false.
 	// Mirrors store.DeletionInfo.BlocksStart.
 	BlocksStart *bool `json:"blocksStart,omitempty"`
+	// CanForceDelete is true when State is "held" and the HTTP caller holds
+	// project.trajectory.force_delete on the agent's project. Set only on
+	// caller-scoped HTTP responses (omitted on SSE events and non-held rows).
+	// Mirrors store.DeletionInfo.CanForceDelete.
+	CanForceDelete bool `json:"canForceDelete,omitempty"`
 }
 
 // DeleteResult is the outcome of a DELETE that the hub answered with 2xx.
@@ -144,8 +154,9 @@ func DeleteWithResult(ctx context.Context, svc AgentService, agentID string, opt
 type DeletionWaitOutcome int
 
 const (
-	// DeletionConfirmed: the agent is gone (404) or soft-deleted (deletedAt
-	// set). Local cleanup may proceed.
+	// DeletionConfirmed: the agent is gone (404 after at least one successful
+	// read in this wait) or soft-deleted (deletedAt set). Local cleanup may
+	// proceed.
 	DeletionConfirmed DeletionWaitOutcome = iota
 	// DeletionFailed: the hub reports deletion.state == failed. Result.Deletion
 	// carries the code and message.
@@ -153,16 +164,22 @@ const (
 	// DeletionNotTaken: after the 202 the agent is live with no deletion
 	// marker, so no delete is running. The delete did not take effect.
 	DeletionNotTaken
-	// DeletionUnobservable: the caller may not read the agent (401/403), or
-	// the hub rejected the read with another non-retryable 4xx (anything but
-	// 404, 408 and 429), so completion cannot be observed. Err says which.
-	// The delete was still accepted.
+	// DeletionUnobservable: the caller may not read the agent (401/403, or 404
+	// before any read succeeded in this wait — the project-scoped GET returns
+	// 404 on read denial), or the hub rejected the read with another
+	// non-retryable 4xx (anything but 404, 408 and 429), so completion cannot
+	// be observed. Err says which. The delete was still accepted.
 	DeletionUnobservable
 	// DeletionTimedOut: the wait ended before an outcome was seen: the delete
 	// was still running, or every poll since the last good read failed (Err
 	// is then the last poll error), or ctx was canceled (Err carries
 	// ctx.Err()).
 	DeletionTimedOut
+	// DeletionHeld: the hub placed the delete in deletion_state=held awaiting
+	// trajectory capture harvest (Tokenomics P6.2). The hub retries
+	// automatically in the background; polling stops immediately instead of
+	// hanging for DefaultDeletionPollTimeout.
+	DeletionHeld
 )
 
 // String returns a short, stable name for the outcome.
@@ -178,6 +195,8 @@ func (o DeletionWaitOutcome) String() string {
 		return "unobservable"
 	case DeletionTimedOut:
 		return "timed_out"
+	case DeletionHeld:
+		return "held"
 	}
 	return fmt.Sprintf("outcome(%d)", int(o))
 }
@@ -243,6 +262,7 @@ func WaitForAgentDeletion(ctx context.Context, svc AgentService, agentID string,
 	start := opts.Now()
 	var res DeletionWaitResult
 	liveWithoutMarker := 0
+	seenAgent := false
 	for {
 		res.Polls++
 		// Cap this GET at the remaining budget, measured on opts.Now (so a
@@ -270,8 +290,18 @@ func WaitForAgentDeletion(ctx context.Context, svc AgentService, agentID string,
 			var apiErr *apiclient.APIError
 			switch {
 			case errors.As(err, &apiErr) && apiErr.IsNotFound():
-				res.Outcome = DeletionConfirmed
-				res.Err = nil
+				// The project-scoped GET returns 404 both for a missing agent
+				// and for a denied read. Confirm deletion only if this wait
+				// has already read the agent; otherwise fail closed so local
+				// cleanup does not run while the hub delete may still be
+				// active.
+				if seenAgent {
+					res.Outcome = DeletionConfirmed
+					res.Err = nil
+					return res
+				}
+				res.Outcome = DeletionUnobservable
+				res.Err = err
 				return res
 			case errors.As(err, &apiErr) && (apiErr.IsForbidden() || apiErr.IsUnauthorized() || nonRetryable4xx(apiErr.StatusCode)):
 				res.Outcome = DeletionUnobservable
@@ -287,6 +317,7 @@ func WaitForAgentDeletion(ctx context.Context, svc AgentService, agentID string,
 			res.Err = nil
 			return res
 		case ag.Deletion == nil:
+			seenAgent = true
 			res.Err = nil
 			res.Deletion = nil
 			liveWithoutMarker++
@@ -299,7 +330,13 @@ func WaitForAgentDeletion(ctx context.Context, svc AgentService, agentID string,
 			res.Deletion = ag.Deletion
 			res.Err = nil
 			return res
+		case ag.Deletion.State == DeletionStateHeld:
+			res.Outcome = DeletionHeld
+			res.Deletion = ag.Deletion
+			res.Err = nil
+			return res
 		default: // deleting (or a state this client does not know): keep polling
+			seenAgent = true
 			res.Err = nil
 			res.Deletion = ag.Deletion
 			liveWithoutMarker = 0
@@ -322,7 +359,8 @@ func WaitForAgentDeletion(ctx context.Context, svc AgentService, agentID string,
 }
 
 // nonRetryable4xx reports whether a poll status means retrying cannot help.
-// 404 is handled as "gone" before this is asked; 408 and 429 are retried.
+// 404 is handled before this is asked (confirmed after a read, unobservable
+// before); 408 and 429 are retried.
 func nonRetryable4xx(status int) bool {
 	return status >= 400 && status < 500 &&
 		status != http.StatusNotFound &&

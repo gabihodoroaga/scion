@@ -78,8 +78,8 @@ func (e *PermissionError) Unwrap() error {
 // Secret type constants define how a secret is projected into the agent container.
 const (
 	TypeEnvironment = "environment" // Injected as environment variable (default)
-	TypeVariable    = "variable"    // Written to ~/.scion/secrets.json for programmatic access
 	TypeFile        = "file"        // Written to a file at the specified Target path
+	TypeOnDemand    = "on_demand"   // Never injected at start; read explicitly by agents via CLI/runtime API
 )
 
 // Scope constants define the visibility of a secret.
@@ -87,6 +87,7 @@ const (
 	ScopeUser          = "user"
 	ScopeProject       = "project"
 	ScopeRuntimeBroker = "runtime_broker"
+	ScopeAgent         = "agent"
 )
 
 // Filter specifies criteria for listing secrets.
@@ -99,21 +100,22 @@ type Filter struct {
 
 // SecretMeta holds secret metadata without the secret value.
 type SecretMeta struct {
-	ID            string    `json:"id"`
-	Name          string    `json:"name"`    // Secret key name (e.g., "API_KEY")
-	SecretType    string    `json:"type"`    // environment, variable, file
-	Target        string    `json:"target"`  // Projection target
-	Scope         string    `json:"scope"`   // user, project, runtime_broker
-	ScopeID       string    `json:"scopeId"` // ID of the scoped entity
-	Description   string    `json:"description,omitempty"`
-	InjectionMode string    `json:"injectionMode,omitempty"` // "always" or "as_needed"
-	SecretRef     string    `json:"secretRef,omitempty"`     // External reference (e.g., GCP SM resource path)
-	AllowProgeny  bool      `json:"allowProgeny,omitempty"`  // Allow creator's progeny agents to access (user scope only)
-	Version       int       `json:"version"`
-	Created       time.Time `json:"created"`
-	Updated       time.Time `json:"updated"`
-	CreatedBy     string    `json:"createdBy,omitempty"`
-	UpdatedBy     string    `json:"updatedBy,omitempty"`
+	ID             string    `json:"id"`
+	Name           string    `json:"name"`    // Secret key name (e.g., "API_KEY")
+	SecretType     string    `json:"type"`    // environment, variable, file
+	Target         string    `json:"target"`  // Projection target
+	Scope          string    `json:"scope"`   // user, project, runtime_broker
+	ScopeID        string    `json:"scopeId"` // ID of the scoped entity
+	Description    string    `json:"description,omitempty"`
+	InjectionMode  string    `json:"injectionMode,omitempty"` // "always" or "as_needed"
+	SecretRef      string    `json:"secretRef,omitempty"`     // External reference (e.g., GCP SM resource path)
+	AllowProgeny   bool      `json:"allowProgeny,omitempty"`  // Allow creator's progeny agents to access (user scope only)
+	Version        int       `json:"version"`
+	BackendVersion string    `json:"-"` // Backend-specific version resource created by Set (e.g. GCP SM version path)
+	Created        time.Time `json:"created"`
+	Updated        time.Time `json:"updated"`
+	CreatedBy      string    `json:"createdBy,omitempty"`
+	UpdatedBy      string    `json:"updatedBy,omitempty"`
 }
 
 // SecretWithValue embeds SecretMeta and adds the plaintext secret value.
@@ -142,7 +144,7 @@ type SetSecretInput struct {
 	Value         string // Plaintext secret value
 	SecretType    string // environment, variable, file
 	Target        string // Projection target
-	Scope         string // user, project, runtime_broker
+	Scope         string // user, project, runtime_broker, agent
 	ScopeID       string // ID of the scoped entity
 	Description   string // Optional description
 	InjectionMode string // "always" or "as_needed"
@@ -150,10 +152,16 @@ type SetSecretInput struct {
 	CreatedBy     string // User ID of creator (for new secrets)
 	UpdatedBy     string // User ID of updater
 	UserEmail     string // Email of the user (for labeling user-scoped secrets)
+	ProjectID     string // Project ID (for labeling agent-scoped secrets)
 }
 
 // ResolveOpts provides additional context for secret resolution.
 type ResolveOpts struct {
+	// AgentID, when non-empty, includes agent-scoped secrets for this agent
+	// at the highest scope precedence (above user). When empty, agent-scoped
+	// secrets are not queried and resolution behavior is unchanged.
+	AgentID string
+
 	// AgentAncestry is the ordered ancestor chain from the agent's token.
 	// When present, secrets marked allowProgeny whose creator appears
 	// in this chain are included in the result.
@@ -169,12 +177,22 @@ type ResolveOpts struct {
 	// value is read. A secret it rejects is skipped, so a lower-scope secret
 	// with the same key stays in effect. If nil, no such check is made.
 	UserScopeCheck func(secret SecretMeta) bool
+
+	// DropReservedFileTargets, when true (hosted mode), skips non-hub-scope
+	// file secrets whose target resolves to a hub-only reserved file path
+	// (IsReservedFileTarget) before value lookup, merging, and target
+	// deduplication, so a pre-existing non-hub row can neither be delivered
+	// nor shadow/displace the hub-scope scion-telemetry-gcp-credentials secret.
+	// If OnReservedFileTargetSkipped is non-nil, it is called for each skipped
+	// secret metadata record.
+	DropReservedFileTargets     bool
+	OnReservedFileTargetSkipped func(secret SecretMeta)
 }
 
-// ErrValueAccess matches (errors.Is) a FetchResult.Err for a value the
-// backend's external secret store (GCP Secret Manager) could not return,
-// other than not found. GCPBackend.Resolve skips such a secret; a caller
-// that selects through FetchValues may do the same.
+// ErrValueAccess matches (errors.Is) an error for a value the backend's
+// external secret store (GCP Secret Manager) could not return, other than not
+// found. GCPBackend.Resolve fails closed with an error matching ErrValueAccess;
+// a caller that selects through FetchValues sees it per item in FetchResult.Err.
 var ErrValueAccess = errors.New("secret value could not be read from the external secret store")
 
 // FetchResult holds the outcome of fetching one secret's value by its
@@ -267,6 +285,12 @@ type SecretBackend interface {
 	// The opts parameter is optional; pass nil for the current behavior.
 	// When opts.AgentAncestry is present, user-scoped secrets marked allowProgeny
 	// whose creator appears in the ancestry chain are included in the result.
+	//
+	// Resolve fails closed on value read/decrypt errors (returning
+	// *ResolveDecryptError on local decrypt failures and an error matching
+	// ErrValueAccess on external secret store access failures). Only a secret
+	// not found after listing (store.ErrNotFound on local, gRPC codes.NotFound
+	// on GCP Secret Manager) is skipped.
 	Resolve(ctx context.Context, userID, projectID, brokerID string, opts *ResolveOpts) ([]SecretWithValue, error)
 
 	// HubID returns the hub instance ID used for hub-scoped secret namespacing.
@@ -298,6 +322,8 @@ func scopePrecedence(scope string) int {
 		return 3
 	case ScopeUser:
 		return 4
+	case ScopeAgent:
+		return 5
 	default:
 		return 0
 	}
@@ -358,6 +384,21 @@ func DeduplicateByTarget(secrets []SecretWithValue) []SecretWithValue {
 		}
 	}
 	return result
+}
+
+// PriorVersionDisabler is an optional interface implemented by secret backends
+// that retain historical versions of a secret across writes (such as GCP Secret
+// Manager). Callers that rotate high-sensitivity secrets (e.g. project Git SSH
+// keys) can invoke DisablePriorVersions best-effort after committing the
+// rotation so superseded versions are no longer readable via versioned access.
+// Backends that overwrite values in place (such as LocalBackend) do not
+// implement this interface.
+type PriorVersionDisabler interface {
+	// DisablePriorVersions disables versions strictly older than keepVersion
+	// (the backend version returned by Set in SecretMeta.BackendVersion). When
+	// keepVersion is empty, implementations do nothing and return (0, nil) so
+	// a concurrent rotation can never disable a committed version by guessing.
+	DisablePriorVersions(ctx context.Context, name, scope, scopeID, keepVersion string) (disabled int, err error)
 }
 
 // PendingHolder holds the values of pending secrets: user-scope secrets

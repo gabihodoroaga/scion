@@ -47,6 +47,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/conduit/relay"
 	"github.com/GoogleCloudPlatform/scion/pkg/conduit/router"
 	"github.com/GoogleCloudPlatform/scion/pkg/conduit/transport/ws"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/hubstorefakes"
 	sconduit "github.com/GoogleCloudPlatform/scion/pkg/sciontool/conduit"
 	sciontoollog "github.com/GoogleCloudPlatform/scion/pkg/sciontool/log"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
@@ -87,12 +88,43 @@ func newListenGapPublisher() *listenGapPublisher {
 
 // conduitFaultStore makes selected reads fail.
 type conduitFaultStore struct {
-	store.Store
+	hook             *hubstorefakes.HookStore
+	Store            store.Store
 	failGetAgent     atomic.Bool
 	getAgentOKCalls  atomic.Int32 // GetAgent calls that still succeed when failGetAgent is set
 	failGetUser      atomic.Bool
 	failBindingsList atomic.Bool
 }
+
+func newConduitFaultStore(inner store.Store) *conduitFaultStore {
+	s := &conduitFaultStore{Store: inner}
+	s.hook = &hubstorefakes.HookStore{
+		Store: inner,
+		OnGetAgent: func(ctx context.Context, id string) (*store.Agent, error) {
+			if s.failGetAgent.Load() {
+				if s.getAgentOKCalls.Add(-1) < 0 {
+					return nil, errInjectedStoreFault
+				}
+			}
+			return inner.GetAgent(ctx, id)
+		},
+		OnGetUser: func(ctx context.Context, id string) (*store.User, error) {
+			if s.failGetUser.Load() {
+				return nil, errInjectedStoreFault
+			}
+			return inner.GetUser(ctx, id)
+		},
+		OnListRoleBindingsForPrincipals: func(ctx context.Context, principals []store.PrincipalRef, scopeTypes, scopeIDs []string) ([]*store.RoleBinding, error) {
+			if s.failBindingsList.Load() {
+				return nil, errInjectedStoreFault
+			}
+			return inner.ListRoleBindingsForPrincipals(ctx, principals, scopeTypes, scopeIDs)
+		},
+	}
+	return s
+}
+
+func (s *conduitFaultStore) asStore() store.Store { return s.hook }
 
 // fakeBroker is a broker connected to srv's control channel through the
 // real upgrade path, so the hub runs its normal message loop for it.
@@ -116,6 +148,9 @@ func connectFakeBroker(t *testing.T, srv *Server, brokerID string) *fakeBroker {
 	require.NoError(t, ws.ReadJSON(&connected))
 	require.Equal(t, wsprotocol.TypeConnected, connected.Type)
 	require.NotEmpty(t, connected.SessionID)
+	require.Eventually(t, func() bool {
+		return srv.controlChannel.IsConnected(brokerID)
+	}, 5*time.Second, 10*time.Millisecond, "control channel did not register broker %s", brokerID)
 	return &fakeBroker{ws: ws, sessionID: connected.SessionID}
 }
 
@@ -394,7 +429,14 @@ func newConduitProxyFixture(t *testing.T, app http.Handler) *conduitProxyFixture
 // to the server before it starts serving (newRelayFixtureServer).
 func newConduitProxyFixtureServer(t *testing.T, app http.Handler, srvMod func(*Server)) *conduitProxyFixture {
 	t.Helper()
-	f := &conduitProxyFixture{relayFixture: newRelayFixtureServer(t, srvMod, nil), app: newProxyApp(t, app)}
+	return newConduitProxyFixtureRelay(t, app, srvMod, nil)
+}
+
+// newConduitProxyFixtureRelay is newConduitProxyFixtureServer with relayMod
+// applied to the in-process relay options before the relay starts.
+func newConduitProxyFixtureRelay(t *testing.T, app http.Handler, srvMod func(*Server), relayMod func(*ConduitRelayOptions)) *conduitProxyFixture {
+	t.Helper()
+	f := &conduitProxyFixture{relayFixture: newRelayFixtureServer(t, srvMod, relayMod), app: newProxyApp(t, app)}
 	f.base = f.public.URL
 	setConduitExperiment(t, f.srv, true)
 	require.True(t, f.srv.conduitServing())
@@ -419,9 +461,11 @@ type fixtureClock struct {
 }
 
 // guardSciontoolLog trips sciontool/log's lazy Init (which replaces the
-// process-wide slog default, ptone/scion#2337) and restores the globals.
+// process-wide slog default, ptone/scion#2337), silences stderr output, and
+// restores the globals.
 func guardSciontoolLog() {
 	prevDefault, prevWriter, prevFlags := slog.Default(), log.Writer(), log.Flags()
+	sciontoollog.SetQuiet(true)
 	sciontoollog.Init()
 	slog.SetDefault(prevDefault)
 	log.SetOutput(prevWriter)
@@ -458,6 +502,24 @@ func waitAgentGrantKeys(t *testing.T, srv *Server, keys grant.KeySet) {
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { _, ok := keys.Lookup(signer.KeyID); return ok },
 		10*time.Second, 10*time.Millisecond, "the agent's first grant-key fetch")
+}
+
+// waitRelaySession waits, when srv's in-process relay admitted w, until
+// Serve has moved the session from pending into its registered table
+// (ptone/scion#6505, ptone/scion#5338). Welcome arrives while the session is
+// still pending, and NotifyGrantKeysChanged and CloseSessionsOf iterate
+// registered sessions only. The relay clock in fixtures is fake, so ctx
+// bounds the wait.
+func waitRelaySession(t *testing.T, srv *Server, w *conduitv1.Welcome) {
+	t.Helper()
+	rt := srv.conduit.Load()
+	if rt == nil || rt.relay == nil || rt.relay.InstanceID() != w.GetRelayInstanceId() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, _, ok := rt.relay.Local(ctx, w.GetSessionId())
+	require.True(t, ok, "conduit session did not register on the relay")
 }
 
 func newRelayFixture(t *testing.T, mod func(*ConduitRelayOptions)) *relayFixture {
@@ -593,29 +655,6 @@ func (m *metricWaiter) list() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]string(nil), m.seen...)
-}
-
-func (s *conduitFaultStore) GetAgent(ctx context.Context, id string) (*store.Agent, error) {
-	if s.failGetAgent.Load() {
-		if s.getAgentOKCalls.Add(-1) < 0 {
-			return nil, errInjectedStoreFault
-		}
-	}
-	return s.Store.GetAgent(ctx, id)
-}
-
-func (s *conduitFaultStore) GetUser(ctx context.Context, id string) (*store.User, error) {
-	if s.failGetUser.Load() {
-		return nil, errInjectedStoreFault
-	}
-	return s.Store.GetUser(ctx, id)
-}
-
-func (s *conduitFaultStore) ListRoleBindingsForPrincipals(ctx context.Context, principals []store.PrincipalRef, scopeTypes []string, scopeIDs []string) ([]*store.RoleBinding, error) {
-	if s.failBindingsList.Load() {
-		return nil, errInjectedStoreFault
-	}
-	return s.Store.ListRoleBindingsForPrincipals(ctx, principals, scopeTypes, scopeIDs)
 }
 
 // signedHeader returns the broker upgrade headers for path, signed with
@@ -754,19 +793,22 @@ func (f *conduitProxyFixture) withWriteTimeout(t *testing.T, d time.Duration) {
 }
 
 // startAgent runs a sciontool conduit agent for the launched agent and
-// returns once its session is admitted and, unless f.noAgentKeyWait, its
-// first grant-key fetch has installed the hub's current key
-// (waitAgentGrantKeys). stop ends it and waits for Run.
+// returns once its session is admitted, registered on the hub's relay (when
+// held in-process) and, unless f.noAgentKeyWait, its first grant-key fetch
+// has installed the hub's current key (waitAgentGrantKeys). stop ends it and
+// waits for Run.
 func (f *conduitProxyFixture) startAgent(t *testing.T) (stop func()) {
 	t.Helper()
 	admitted := make(chan *conduitv1.Welcome, 4)
 	stop, _ = f.runAgent(t, f.launched.RunID, admitted)
+	var w *conduitv1.Welcome
 	select {
-	case w := <-admitted:
+	case w = <-admitted:
 		require.Equal(t, f.launched.RunID, w.GetEndpointIncarnation())
 	case <-time.After(10 * time.Second):
 		t.Fatal("conduit session not admitted")
 	}
+	waitRelaySession(t, f.srv, w)
 	if !f.noAgentKeyWait {
 		waitAgentGrantKeys(t, f.srv, f.sciontool.Keys())
 	}
@@ -990,6 +1032,9 @@ type controlAgent struct {
 	kicks atomic.Int32
 	// paths receives the path of every RpcRequest (buffered).
 	paths chan string
+	// stop ends the agent's session and waits for it to exit (the agent
+	// stopped). Safe to call more than once.
+	stop func()
 }
 
 // listenGapPublisher is an in-process publisher whose "LISTEN connection"

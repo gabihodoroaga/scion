@@ -90,17 +90,6 @@ const reviewSessionsSegment = "review-sessions"
 // bits or more, base64url.
 var sessionIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{22,64}$`)
 
-// FeatureGate is an optional extension of Host. The service asks it
-// whether a server-side experiment is on, so code in this package can be
-// gated without knowing how the host stores experiments. A host without it
-// has every gated feature off (fail closed).
-type FeatureGate interface {
-	// FeatureEnabled reports whether the experiment name is on now. It
-	// answers false for a name the host does not know. Callers pass only
-	// the Feature constants of this package, never a name from a request.
-	FeatureEnabled(ctx context.Context, name string) bool
-}
-
 // PrincipalNamer is an optional extension of Host. The open-review check
 // asks it for the display names of reviewers. A host without it names
 // every reviewer "a reviewer".
@@ -110,13 +99,6 @@ type PrincipalNamer interface {
 	// A ref it cannot resolve is left out of the answer. It must never
 	// answer an id, an email address or a credential.
 	PrincipalDisplayNames(ctx context.Context, refs []string) map[string]string
-}
-
-// featureEnabled asks the host whether name is on, and answers false when
-// the host has no FeatureGate.
-func (s *Service) featureEnabled(ctx context.Context, name string) bool {
-	g, ok := s.host.(FeatureGate)
-	return ok && g.FeatureEnabled(ctx, name)
 }
 
 // ReviewBeatRequest is the body of PUT
@@ -149,6 +131,7 @@ type ReviewOpenEntry struct {
 
 // openReview is one principal's open review: its sessions collapsed.
 type openReview struct {
+	kind, id     string // principal kind and id, never sent to a client
 	ref          string // PrincipalRef, never sent to a client
 	lastActivity time.Time
 	dirty        bool
@@ -181,7 +164,7 @@ func openReviews(sessions []ReviewSession, currentSeq int, publisherKind, publis
 		ref := PrincipalRef(rs.PrincipalKind, rs.PrincipalRef)
 		o := byRef[ref]
 		if o == nil {
-			o = &openReview{ref: ref}
+			o = &openReview{kind: rs.PrincipalKind, id: rs.PrincipalRef, ref: ref}
 			byRef[ref] = o
 		}
 		if activity.After(o.lastActivity) {
@@ -200,6 +183,58 @@ func openReviews(sessions []ReviewSession, currentSeq int, publisherKind, publis
 		return out[i].ref < out[j].ref
 	})
 	return out
+}
+
+// readableOpenReviews drops any open review whose principal can no longer
+// read artifact a, evaluated through the one read rule (canReadWith) via
+// RecipientAuthority (ptone/scion#7650). A host without RecipientAuthority,
+// or a lookup failure for a reviewer, drops the unverified review so a
+// principal without verified current read access is neither counted nor
+// named, and a failed presence lookup never holds publishes.
+func (s *Service) readableOpenReviews(ctx context.Context, b backend, a *Artifact, reviews []openReview) []openReview {
+	if len(reviews) == 0 {
+		return nil
+	}
+	auth, ok := s.host.(RecipientAuthority)
+	if !ok {
+		return nil
+	}
+	var (
+		grantsLoaded bool
+		grants       []Grant
+		grantsErr    error
+	)
+	loadGrants := func() ([]Grant, error) {
+		if !grantsLoaded {
+			grants, grantsErr = b.store.ListGrants(ctx, a.ID)
+			grantsLoaded = true
+		}
+		return grants, grantsErr
+	}
+	kept := make([]openReview, 0, len(reviews))
+	for _, o := range reviews {
+		if o.kind == "" || o.id == "" {
+			continue
+		}
+		subject, err := auth.ResolveRecipient(ctx, o.kind, o.id)
+		if err != nil {
+			slog.WarnContext(ctx, "artifacts: resolving open reviewer failed", "error", err)
+			continue
+		}
+		if subject == nil {
+			continue
+		}
+		can, err := principalCanRead(ctx, subject, a, o.kind, o.id, time.Now(), loadGrants)
+		if err != nil {
+			slog.WarnContext(ctx, "artifacts: checking open reviewer access failed", "error", err)
+			continue
+		}
+		if !can {
+			continue
+		}
+		kept = append(kept, o)
+	}
+	return kept
 }
 
 // reviewOpenEntries names the first maxReviewOpenListed reviews, and
@@ -264,6 +299,7 @@ func (s *Service) checkOpenReviews(w http.ResponseWriter, r *http.Request, b bac
 		return nil, true
 	}
 	reviews := openReviews(sessions, a.CurrentSeq, kind, ref, now)
+	reviews = s.readableOpenReviews(ctx, b, a, reviews)
 	if len(reviews) == 0 {
 		return nil, true
 	}
@@ -373,6 +409,9 @@ func (s *Service) handleReviewSession(w http.ResponseWriter, r *http.Request, id
 		ArtifactID: a.ID, PrincipalKind: kind, PrincipalRef: ref, SessionID: sid, BaseSeq: req.Base, Dirty: req.Dirty,
 	}, req.Edited, time.Now().UTC(), MaxReviewSessionsPerPrincipal)
 	switch {
+	case errors.Is(err, ErrNotFound):
+		writeNotFound(w)
+		return
 	case errors.Is(err, ErrTooManyReviewSessions):
 		writeError(w, http.StatusTooManyRequests, CodeTooManyReviewSessions,
 			fmt.Sprintf("you have at least %d live review sessions on this artifact; close some", MaxReviewSessionsPerPrincipal))

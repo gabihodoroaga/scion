@@ -51,6 +51,7 @@ import { chatDMsLoad, chatSpacesLoad } from '../../client/chat-list-cache.js';
 import { chatUnread } from '../../client/chat-unread.js';
 import { chatNotifications } from '../../client/chat-notifications.js';
 import { FakeEventSource } from '../../client/__fixtures__/agent-store-harness.js';
+import { stateManager as realStateManager } from '../../client/state.js';
 import { RESUME_REFRESH_AFTER_MS } from '../../client/resume-refresh.js';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -355,14 +356,33 @@ describe('chat page — @mention click opens a DM', () => {
     expect(el.v2Conversation).toMatchObject({ peerId: 'agent-2', peerKind: 'agent' });
   });
 
-  it('resolves a human by display name or email prefix', () => {
+  it('resolves a human by display name, email prefix, or full email', () => {
     const byName = createPage();
     clickMention(byName, 'ada-lovelace');
     expect(byName.v2Conversation).toMatchObject({ peerId: 'user-1', peerKind: 'user' });
 
-    const byEmail = createPage();
-    clickMention(byEmail, 'ada');
-    expect(byEmail.v2Conversation).toMatchObject({ peerId: 'user-1', peerKind: 'user' });
+    const byEmailPrefix = createPage();
+    clickMention(byEmailPrefix, 'ada');
+    expect(byEmailPrefix.v2Conversation).toMatchObject({ peerId: 'user-1', peerKind: 'user' });
+
+    const byFullEmail = createPage();
+    clickMention(byFullEmail, 'Ada@Example.com');
+    expect(byFullEmail.v2Conversation).toMatchObject({
+      peerId: 'user-1',
+      peerKind: 'user',
+      peerName: 'Ada Lovelace',
+    });
+
+    const noDisplayName = createPage();
+    noDisplayName.v2HumanMembers = [
+      { id: 'user-2', kind: 'user', displayName: '', email: 'grace@example.com' },
+    ];
+    clickMention(noDisplayName, 'grace@example.com');
+    expect(noDisplayName.v2Conversation).toMatchObject({
+      peerId: 'user-2',
+      peerKind: 'user',
+      peerName: 'grace@example.com',
+    });
   });
 
   it('leaves the view alone for an unknown mention', () => {
@@ -2200,6 +2220,130 @@ describe('chat page — late route lookups', () => {
     expect(el.mobilePanel).toBe('center');
   });
 
+  it('falling through to /chat clears route-open state on both connect and layout-change paths', () => {
+    // Connect path (mobile with restored panel): /chat clears the pending state
+    // so a later route open falls back to 'center' instead of the stale panel.
+    const mobile = mountedPage();
+    mobile.isMobileLayout = true;
+    mobile._restoredPanel = 'right';
+    mobile.mobilePanel = 'right';
+    window.history.replaceState(
+      { scionInPage: { panel: 'right', below: ['left', 'center'], run: 1 } },
+      '',
+      '/chat'
+    );
+    mobile.parseV2Route();
+    expect(mobile._restoredPanel).toBeNull();
+    expect(mobile._routeOpenPending).toBe(false);
+
+    mobile._slugToProjectId.set('alpha', 'p1');
+    window.history.replaceState({}, '', '/chat/alpha/topic-1');
+    mobile.parseV2Route();
+    expect(mobile.mobilePanel).toBe('center');
+
+    // Layout-change path (created wide on /chat, then narrowed): nothing stays armed.
+    const wide = mountedPage();
+    window.history.replaceState(
+      { scionInPage: { panel: 'right', below: ['left', 'center'], run: 1 } },
+      '',
+      '/chat'
+    );
+    wide.parseV2Route();
+    expect(wide._routeOpenPending).toBe(false);
+    narrowed(wide);
+    expect(wide._restoredPanel).toBeNull();
+  });
+
+  it('a failed thread slug lookup clears route-open state on connect and layout-change paths', async () => {
+    vi.mocked(apiFetch).mockImplementation((path: string) => {
+      if (path.startsWith('/api/v1/projects?slug=')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ projects: [], totalCount: 0 }), { status: 200 })
+        );
+      }
+      return Promise.resolve(new Response('{}', { status: 200 }));
+    });
+
+    // Connect path: restored panel is cleared when the routed thread cannot be found.
+    const mobile = mountedPage();
+    mobile.isMobileLayout = true;
+    mobile._restoredPanel = 'right';
+    mobile.mobilePanel = 'right';
+    const mobileLookups = trackAsyncCalls(mobile, 'resolveSlugAndOpenThread');
+    window.history.replaceState({}, '', '/chat/missing/topic-1');
+    mobile.parseV2Route();
+    await mobileLookups.settled();
+
+    expect(mobile.v2Conversation).toBeNull();
+    expect(mobile._restoredPanel).toBeNull();
+    expect(mobile._routeOpenPending).toBe(false);
+
+    // A later route open falls back to 'center', not the stale 'right'.
+    mobile._slugToProjectId.set('alpha', 'p1');
+    window.history.replaceState({}, '', '/chat/alpha/topic-1');
+    mobile.parseV2Route();
+    expect(mobile.mobilePanel).toBe('center');
+
+    // Layout-change path: narrowing while the failing lookup is in flight also clears on failure.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.mocked(apiFetch).mockImplementation(async (path: string) => {
+      if (path.startsWith('/api/v1/projects?slug=')) {
+        await held;
+        return new Response(JSON.stringify({ projects: [], totalCount: 0 }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    const wide = mountedPage();
+    const wideLookups = trackAsyncCalls(wide, 'resolveSlugAndOpenThread');
+    window.history.replaceState(
+      { scionInPage: { panel: 'left', below: [], run: 1 } },
+      '',
+      '/chat/missing/topic-1'
+    );
+    wide.parseV2Route();
+    narrowed(wide);
+    expect(wide._restoredPanel).toBe('left');
+
+    release();
+    await wideLookups.settled();
+
+    expect(wide._restoredPanel).toBeNull();
+    expect(wide._routeOpenPending).toBe(false);
+
+    wide._slugToProjectId.set('alpha', 'p1');
+    window.history.replaceState({}, '', '/chat/alpha/topic-1');
+    wide.parseV2Route();
+    expect(wide.mobilePanel).toBe('center');
+  });
+
+  it('a failed DM peer lookup from route clears route-open state', async () => {
+    vi.mocked(apiFetch).mockImplementation(() =>
+      Promise.resolve(new Response('{}', { status: 404 }))
+    );
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const el = mountedPage();
+      el.isMobileLayout = true;
+      el.pageData = { user: null };
+      el._restoredPanel = 'right';
+      el.mobilePanel = 'right';
+      const lookups = trackAsyncCalls(el, 'resolveDMByPeerId');
+      window.history.replaceState({}, '', '/chat/dm/peer-missing');
+      el.parseV2Route();
+      await lookups.settled();
+
+      expect(el.v2Conversation).toBeNull();
+      expect(el._restoredPanel).toBeNull();
+      expect(el._routeOpenPending).toBe(false);
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
   it('a late slug lookup on a page that is no longer mounted does nothing', async () => {
     const release = holdSlugLookup();
     const el = mountedPage();
@@ -2408,6 +2552,223 @@ describe('chat page — late space lookups', () => {
     releases.slug();
     await vi.waitFor(() => expect(navigateTo).toHaveBeenCalledWith('/chat/alpha/general-1'));
     expect(el.v2Conversation).toMatchObject({ conversationKey: 'general-1', projectSlug: 'alpha' });
+  });
+
+  it('on desktop, opening a space consumes the route-open marker', async () => {
+    const releases = holdSpaceLookups();
+    releases.threads();
+    const el = createSpacePage(false);
+    const lookups = trackAsyncCalls(el, 'selectSpaceBySlug');
+    el._slugToProjectId.set('alpha', 'p1');
+    el._projectIdToSlug.set('p1', 'alpha');
+    window.history.replaceState(
+      { scionInPage: { panel: 'left', below: [], run: 1 } },
+      '',
+      '/chat/alpha'
+    );
+
+    el.parseV2Route();
+    await lookups.settled();
+
+    expect(el.v2Conversation).toMatchObject({ conversationKey: 'general-1', projectSlug: 'alpha' });
+    expect(el.mobilePanel).toBe('center');
+    expect(el._routeOpenPending).toBe(false);
+    expect(el._restoredPanel).toBeNull();
+
+    // Narrowing afterwards does not arm a restored panel for a later route open.
+    el._handleMobileLayoutChange({ matches: true } as MediaQueryListEvent);
+    expect(el._restoredPanel).toBeNull();
+  });
+
+  it('on desktop, a space with no threads clears the route-open marker', async () => {
+    vi.mocked(apiFetch).mockImplementation((path: string) => {
+      if (path === '/api/v1/chat/spaces/p1/threads') {
+        return Promise.resolve(new Response(JSON.stringify({ threads: [] }), { status: 200 }));
+      }
+      return Promise.resolve(new Response('{}', { status: 200 }));
+    });
+    const el = createSpacePage(false);
+    const lookups = trackAsyncCalls(el, 'selectSpaceBySlug');
+    el._slugToProjectId.set('alpha', 'p1');
+    el._projectIdToSlug.set('p1', 'alpha');
+    window.history.replaceState({}, '', '/chat/alpha');
+
+    el.parseV2Route();
+    await lookups.settled();
+
+    expect(el.v2Conversation).toBeNull();
+    expect(el._routeOpenPending).toBe(false);
+    expect(el._restoredPanel).toBeNull();
+  });
+
+  it('a failed space slug lookup clears the route-open marker', async () => {
+    vi.mocked(apiFetch).mockImplementation((path: string) => {
+      if (path.startsWith('/api/v1/projects?slug=')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ projects: [], totalCount: 0 }), { status: 200 })
+        );
+      }
+      return Promise.resolve(new Response('{}', { status: 200 }));
+    });
+    const el = createSpacePage(true);
+    el._restoredPanel = 'right';
+    el.mobilePanel = 'right';
+    const lookups = trackAsyncCalls(el, 'resolveSlugAndOpenSpace');
+    window.history.replaceState({}, '', '/chat/missing-space');
+
+    el.parseV2Route();
+    await lookups.settled();
+
+    expect(el.v2Conversation).toBeNull();
+    expect(el._restoredPanel).toBeNull();
+    expect(el._routeOpenPending).toBe(false);
+  });
+
+  it('an unknown legacy space route clears the route-open marker once the rail has loaded', () => {
+    const el = createSpacePage(true);
+    el._restoredPanel = 'right';
+    el.mobilePanel = 'right';
+    window.history.replaceState({}, '', '/chat/space/missing-id');
+
+    // Before the rail populates the slug map, the route stays pending.
+    el.parseV2Route();
+    expect(el._restoredPanel).toBe('right');
+    expect(el._routeOpenPending).toBe(true);
+
+    // Once the rail has loaded with known spaces, an unknown legacy space ID clears the marker.
+    el._projectIdToSlug.set('p1', 'alpha');
+    el.parseV2Route();
+    expect(el._restoredPanel).toBeNull();
+    expect(el._routeOpenPending).toBe(false);
+  });
+
+  function renderedRailProjectId(el: any): string {
+    el.v2SpaceRailLoaded = true;
+    const host = document.createElement('div');
+    render(el.renderV2Rail(), host);
+    return host.querySelector('scion-chat-space-rail')?.getAttribute('selectedProjectId') ?? '';
+  }
+
+  it('on mobile, a cold load by space slug drives selectedProjectId on the rail even before the rail mounts', async () => {
+    vi.mocked(apiFetch).mockImplementation((path: string) => {
+      if (path.startsWith('/api/v1/projects?slug=beta')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ projects: [{ id: 'p-beta', slug: 'beta' }] }), {
+            status: 200,
+          })
+        );
+      }
+      return Promise.resolve(new Response('{}', { status: 200 }));
+    });
+
+    const el = createPage();
+    el.isMobileLayout = true;
+    Object.defineProperty(el, 'isConnected', { get: () => true, configurable: true });
+    // Before the rail mounts, shadowRoot has no scion-chat-space-rail yet.
+    Object.defineProperty(el, 'shadowRoot', {
+      get: () => ({ querySelector: () => null }),
+      configurable: true,
+    });
+    const lookups = trackAsyncCalls(el, 'resolveSlugAndOpenSpace', 'selectSpaceBySlug');
+    window.history.replaceState({}, '', '/chat/beta');
+
+    el.parseV2Route();
+    await lookups.settled();
+
+    expect(renderedRailProjectId(el)).toBe('p-beta');
+    expect(el.mobilePanel).toBe('left');
+  });
+
+  it('on mobile, switching to another space by slug updates selectedProjectId and clears a previous space thread', () => {
+    const el = createSpacePage(true);
+    el._slugToProjectId.set('alpha', 'p-alpha');
+    el._projectIdToSlug.set('p-alpha', 'alpha');
+    el._slugToProjectId.set('beta', 'p-beta');
+    el._projectIdToSlug.set('p-beta', 'beta');
+
+    // Start with a thread open in alpha so selectedProjectId is p-alpha.
+    el.v2Conversation = {
+      conversationKey: 'topic-alpha-1',
+      projectId: 'p-alpha',
+      projectSlug: 'alpha',
+      threadName: 'general',
+      defaultAgent: '',
+      isDM: false,
+      peerName: '',
+      peerId: '',
+      peerKind: 'user',
+    };
+    expect(renderedRailProjectId(el)).toBe('p-alpha');
+
+    // Navigate to space beta on mobile.
+    window.history.replaceState({}, '', '/chat/beta');
+    el.parseV2Route();
+
+    expect(renderedRailProjectId(el)).toBe('p-beta');
+    expect(el.v2Conversation).toBeNull();
+    expect(el.rail.expandSpace).toHaveBeenCalledWith('p-beta');
+    expect(el.mobilePanel).toBe('left');
+
+    // Switching back to alpha updates selectedProjectId to p-alpha.
+    window.history.replaceState({}, '', '/chat/alpha');
+    el.parseV2Route();
+
+    expect(renderedRailProjectId(el)).toBe('p-alpha');
+    expect(el.rail.expandSpace).toHaveBeenCalledWith('p-alpha');
+
+    // Resetting to /chat clears selectedProjectId.
+    window.history.replaceState({}, '', '/chat');
+    el.parseV2Route();
+    expect(renderedRailProjectId(el)).toBe('');
+  });
+
+  it('on mobile, opening a DM after a space route clears the space selection from selectedProjectId', () => {
+    const el = createSpacePage(true);
+    el._slugToProjectId.set('beta', 'p-beta');
+    el._projectIdToSlug.set('p-beta', 'beta');
+    window.history.replaceState({}, '', '/chat/beta');
+
+    el.parseV2Route();
+    expect(renderedRailProjectId(el)).toBe('p-beta');
+
+    // Opening a DM should not keep p-beta as the rail's selectedProjectId.
+    const prev = el.v2Conversation;
+    el.v2Conversation = {
+      conversationKey:
+        'dm:user:11111111-1111-1111-1111-111111111111:user:22222222-2222-2222-2222-222222222222',
+      projectId: 'p-beta',
+      projectSlug: '',
+      threadName: '',
+      defaultAgent: '',
+      isDM: true,
+      peerName: 'Bob',
+      peerId: '22222222-2222-2222-2222-222222222222',
+      peerKind: 'user',
+    };
+    el.willUpdate(new Map([['v2Conversation', prev]]));
+
+    expect(renderedRailProjectId(el)).toBe('');
+  });
+
+  it('on desktop, a cold load by space slug still opens #general without using mobile space-only expansion', async () => {
+    const releases = holdSpaceLookups();
+    releases.threads();
+    const el = createSpacePage(false);
+    const lookups = trackAsyncCalls(el, 'resolveSlugAndOpenSpace', 'selectSpaceBySlug');
+    window.history.replaceState({}, '', '/chat/alpha');
+
+    el.parseV2Route();
+    releases.slug();
+    await lookups.settled();
+
+    expect(el.rail.expandSpace).not.toHaveBeenCalled();
+    expect(navigateTo).toHaveBeenCalledWith('/chat/alpha/general-1');
+    expect(el.v2Conversation).toMatchObject({
+      conversationKey: 'general-1',
+      projectId: 'p1',
+      projectSlug: 'alpha',
+    });
+    expect(renderedRailProjectId(el)).toBe('p1');
   });
 });
 
@@ -3177,6 +3538,490 @@ describe('chat page — startup after the page is removed', () => {
     });
   });
 
+  describe('/chat/dms request deduplication', () => {
+    const SPACE_KEY = '6f1c2a54-0000-4000-8000-000000000001';
+    const DM_KEY = 'dm:user:user-me:user:user-1';
+    const OTHER_DM_KEY = 'dm:user:user-me:user:user-2';
+
+    function spacesListLoads(): number {
+      return vi.mocked(apiFetch).mock.calls.filter(([path]) => path === '/api/v1/chat/spaces')
+        .length;
+    }
+
+    /**
+     * Dispatch one SSE CustomEvent to both `chatUnread` (`client/state.js`)
+     * and the chat page (`client/main.js` stub), in `main.ts` listener order
+     * (`chatUnread` first, then `chat.ts`) with the same `timeStamp`.
+     */
+    function dispatchSSE(type: string, detail: unknown): void {
+      const ev = new CustomEvent(type, { detail });
+      realStateManager.dispatchEvent(ev);
+      stateManager.dispatchEvent(ev);
+    }
+
+    /**
+     * Start a connected chat page with the real `chatUnread` counter active
+     * (started before connecting the page, matching `main.ts` listener order)
+     * and a stub rail whose `reload`/`refresh` exercise the real shared loads
+     * and `rail-refresh` event.
+     */
+    async function connectedPageWithUnread(): Promise<{
+      el: any;
+      rail: { reload: MockInstance; refresh: MockInstance };
+      setDMs: (dms: Array<Record<string, unknown>>) => void;
+      setSpaces: (spaces: Array<Record<string, unknown>>) => void;
+    }> {
+      await loadLazyModules();
+      let currentDMs: Array<Record<string, unknown>> = [
+        {
+          conversationKey: DM_KEY,
+          peerId: 'user-1',
+          peerKind: 'user',
+          hasUnread: true,
+          lastMessageId: 'm1',
+        },
+      ];
+      let currentSpaces: Array<Record<string, unknown>> = [{ unreadCount: 1 }];
+      vi.mocked(apiFetch).mockImplementation((path) => {
+        const url = String(path);
+        if (url === '/api/v1/chat/dms') {
+          return Promise.resolve(
+            new Response(JSON.stringify({ dms: currentDMs }), { status: 200 })
+          );
+        }
+        if (url === '/api/v1/chat/spaces') {
+          return Promise.resolve(
+            new Response(JSON.stringify({ spaces: currentSpaces }), { status: 200 })
+          );
+        }
+        return Promise.resolve(new Response('{}', { status: 200 }));
+      });
+
+      const el = createUnrenderedPage();
+      const rail = {
+        reload: vi.fn((opts?: { startedAfter?: number }) =>
+          chatSpacesLoad.load(opts ? { startedAfter: opts.startedAfter } : {})
+        ),
+        refresh: vi.fn(async () => {
+          const waited: Promise<unknown>[] = [];
+          el.dispatchEvent(
+            new CustomEvent('rail-refresh', {
+              detail: { waitUntil: (p: Promise<unknown>) => waited.push(p) },
+            })
+          );
+          await Promise.all([chatSpacesLoad.load(), ...waited]);
+        }),
+      };
+      Object.defineProperty(el, 'shadowRoot', {
+        configurable: true,
+        get: () => ({
+          querySelector: (sel: string) => (sel === 'scion-chat-space-rail' ? rail : null),
+        }),
+      });
+      // Stub sidebar member loaders so poll ticks isolate /chat/dms behavior.
+      el.loadHubMembers = vi.fn(() => Promise.resolve());
+      el.refreshHubMemberPresence = vi.fn(() => Promise.resolve());
+
+      const startups = trackStartups(el);
+      window.history.replaceState({}, '', '/chat');
+      // Register chatUnread's SSE listeners BEFORE the page's, as main.ts does.
+      chatUnread.start({ immediate: false, userId: 'user-me' });
+      document.body.appendChild(el);
+      await startups.settled();
+      // Settle the initial badge refresh before clearing request counters.
+      await chatUnread.refresh();
+      expect(chatUnread.count).toBe(2);
+      vi.mocked(apiFetch).mockClear();
+      return {
+        el,
+        rail,
+        setDMs: (dms) => {
+          currentDMs = dms;
+        },
+        setSpaces: (spaces) => {
+          currentSpaces = spaces;
+        },
+      };
+    }
+
+    afterEach(() => {
+      chatUnread.stop();
+      localStorage.removeItem('scion-chat-unread-share');
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    });
+
+    it('space-thread message bursts with chatUnread running produce 0 /chat/dms fetches and refresh /chat/spaces', async () => {
+      vi.useFakeTimers();
+      const { el, setSpaces } = await connectedPageWithUnread();
+      try {
+        setSpaces([{ unreadCount: 4 }]);
+        for (let i = 0; i < 6; i++) {
+          dispatchSSE('chat-message-received', {
+            state: {},
+            data: { projectId: 'p1', threadId: SPACE_KEY, id: `m${i}` },
+          });
+          await vi.advanceTimersByTimeAsync(100);
+        }
+        await vi.advanceTimersByTimeAsync(5_000);
+
+        expect(dmListLoads()).toBe(0);
+        expect(spacesListLoads()).toBeGreaterThanOrEqual(1);
+        expect(chatUnread.count).toBe(5);
+      } finally {
+        el.remove();
+      }
+    });
+
+    it('a DM message with chatUnread running produces exactly 1 /chat/dms fetch', async () => {
+      vi.useFakeTimers();
+      const { el, setDMs } = await connectedPageWithUnread();
+      try {
+        setDMs([
+          {
+            conversationKey: DM_KEY,
+            peerId: 'user-1',
+            peerKind: 'user',
+            hasUnread: true,
+            lastMessageId: 'm1',
+          },
+          {
+            conversationKey: OTHER_DM_KEY,
+            peerId: 'user-2',
+            peerKind: 'user',
+            hasUnread: true,
+            lastMessageId: 'm2',
+          },
+        ]);
+        dispatchSSE('chat-message-received', {
+          state: {},
+          data: { threadId: OTHER_DM_KEY, id: 'dm-1' },
+        });
+        await vi.advanceTimersByTimeAsync(5_000);
+
+        expect(dmListLoads()).toBe(1);
+        expect(chatUnread.count).toBe(3);
+      } finally {
+        el.remove();
+      }
+    });
+
+    it('a poll tick during a DM message burst does not pin the badge to the pre-burst DM list', async () => {
+      vi.useFakeTimers();
+      const { el, setDMs } = await connectedPageWithUnread();
+      try {
+        // Event 1 at t=0: leading _dmDotsRefresh starts L1 (1 unread DM).
+        dispatchSSE('chat-message-received', {
+          state: {},
+          data: { threadId: DM_KEY, id: 'dm-1' },
+        });
+        await vi.advanceTimersByTimeAsync(300);
+
+        // Event 2 at t=300 ms (inside the 500 ms coalescing window): server now has 2 unread DMs.
+        setDMs([
+          {
+            conversationKey: DM_KEY,
+            peerId: 'user-1',
+            peerKind: 'user',
+            hasUnread: true,
+            lastMessageId: 'm1',
+          },
+          {
+            conversationKey: OTHER_DM_KEY,
+            peerId: 'user-2',
+            peerKind: 'user',
+            hasUnread: true,
+            lastMessageId: 'm2',
+          },
+        ]);
+        dispatchSSE('chat-message-received', {
+          state: {},
+          data: { threadId: OTHER_DM_KEY, id: 'dm-2' },
+        });
+        await vi.advanceTimersByTimeAsync(100);
+
+        // Fallback poll tick at t=400 ms joins L1 via maxAgeMs; must NOT mark L1 fresh for event 2.
+        await el.loadUnreadDMPeers({ maxAgeMs: 59_000 });
+        await vi.advanceTimersByTimeAsync(10_000);
+
+        expect(dmListLoads()).toBe(2);
+        expect(el.v2UnreadFromIds).toEqual(['user-1', 'user-2']);
+        expect(chatUnread.count).toBe(3);
+      } finally {
+        el.remove();
+      }
+    });
+
+    it('a local DM read plus its own SSE echo produces 1 /chat/dms fetch, while other-tab reads and mutes still reload', async () => {
+      vi.useFakeTimers();
+      const { el, setDMs } = await connectedPageWithUnread();
+      try {
+        setDMs([
+          {
+            conversationKey: DM_KEY,
+            peerId: 'user-1',
+            peerKind: 'user',
+            hasUnread: false,
+            lastMessageId: 'm1',
+          },
+        ]);
+        el.dispatchEvent(
+          new CustomEvent('read-state-updated', {
+            detail: { conversationKey: DM_KEY, messageId: 'm1' },
+          })
+        );
+        await vi.advanceTimersByTimeAsync(50);
+        dispatchSSE('chat-read-state-updated', {
+          data: { conversationKey: DM_KEY, userId: 'user-me', messageId: 'm1' },
+        });
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(dmListLoads()).toBe(1);
+        expect(chatUnread.count).toBe(1);
+
+        // Reading a different DM in another tab still reloads.
+        dispatchSSE('chat-read-state-updated', {
+          data: { conversationKey: OTHER_DM_KEY, userId: 'user-me', messageId: 'm2' },
+        });
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(dmListLoads()).toBe(2);
+
+        // A mute SSE event right after a local read is not suppressed as a read echo.
+        el.dispatchEvent(
+          new CustomEvent('read-state-updated', {
+            detail: { conversationKey: DM_KEY, messageId: 'm3' },
+          })
+        );
+        await vi.advanceTimersByTimeAsync(50);
+        expect(dmListLoads()).toBe(3);
+        dispatchSSE('chat-read-state-updated', {
+          data: { conversationKey: DM_KEY, userId: 'user-me', muted: true },
+        });
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(dmListLoads()).toBe(4);
+      } finally {
+        el.remove();
+      }
+    });
+
+    it('skips a 60 s poll tick after a recent DM-event load, and fetches once per 60 s when idle', async () => {
+      vi.useFakeTimers();
+      const { el } = await connectedPageWithUnread();
+      try {
+        // Idle first tick at 60 s fetches once.
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(dmListLoads()).toBe(1);
+
+        // Idle second tick at 120 s fetches once.
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(dmListLoads()).toBe(2);
+
+        // A DM message 20 s into the next interval refreshes immediately...
+        await vi.advanceTimersByTimeAsync(20_000);
+        dispatchSSE('chat-message-received', {
+          state: {},
+          data: { threadId: DM_KEY, id: 'dm-recent' },
+        });
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(dmListLoads()).toBe(3);
+
+        // ...so the 180 s poll tick (39 s after the DM load) issues no request.
+        await vi.advanceTimersByTimeAsync(39_000);
+        expect(dmListLoads()).toBe(3);
+
+        // The following idle 240 s poll tick fetches again.
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(dmListLoads()).toBe(4);
+      } finally {
+        el.remove();
+      }
+    });
+
+    it('tab resume after >= 60 s hidden shares 1 /chat/dms request between poll catch-up and rail catch-up', async () => {
+      let hidden = false;
+      vi.spyOn(document, 'hidden', 'get').mockImplementation(() => hidden);
+      vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() =>
+        hidden ? 'hidden' : 'visible'
+      );
+      vi.useFakeTimers();
+      const { el, rail, setDMs } = await connectedPageWithUnread();
+      try {
+        hidden = true;
+        document.dispatchEvent(new Event('visibilitychange'));
+        await vi.advanceTimersByTimeAsync(90_000);
+        expect(dmListLoads()).toBe(0);
+
+        setDMs([
+          {
+            conversationKey: DM_KEY,
+            peerId: 'user-1',
+            peerKind: 'user',
+            hasUnread: true,
+            lastMessageId: 'm1',
+          },
+          {
+            conversationKey: OTHER_DM_KEY,
+            peerId: 'user-2',
+            peerKind: 'user',
+            hasUnread: true,
+            lastMessageId: 'm2',
+          },
+        ]);
+        hidden = false;
+        document.dispatchEvent(new Event('visibilitychange'));
+        await vi.advanceTimersByTimeAsync(5_000);
+
+        expect(rail.refresh).toHaveBeenCalledTimes(1);
+        expect(dmListLoads()).toBe(1);
+        expect(chatUnread.count).toBe(3);
+      } finally {
+        el.remove();
+      }
+    });
+
+    it('coalesces a burst of DM read-state and lifecycle events instead of refetching in a tight loop', async () => {
+      vi.useFakeTimers();
+      const { el } = await connectedPageWithUnread();
+      try {
+        // 20 rapid DM read-state + lifecycle SSE events inside 1 second.
+        for (let i = 0; i < 10; i++) {
+          dispatchSSE('chat-read-state-updated', {
+            data: { conversationKey: OTHER_DM_KEY, userId: 'user-me', messageId: `m${i}` },
+          });
+          dispatchSSE('chat-dm-lifecycle', {
+            data: { conversationKey: OTHER_DM_KEY, action: 'unarchived' },
+          });
+          await vi.advanceTimersByTimeAsync(50);
+        }
+        await vi.advanceTimersByTimeAsync(5_000);
+
+        // Leading + single trailing refresh, never 20 un-coalesced fetches.
+        expect(dmListLoads()).toBeLessThanOrEqual(2);
+        expect(dmListLoads()).toBeGreaterThanOrEqual(1);
+      } finally {
+        el.remove();
+      }
+    });
+
+    it('dedupes concurrent /chat/dms requests while one is in flight', async () => {
+      vi.useFakeTimers();
+      const { el } = await connectedPageWithUnread();
+      try {
+        let active = 0;
+        let maxActive = 0;
+        const resolvers: Array<() => void> = [];
+        vi.mocked(apiFetch).mockImplementation((path) => {
+          const url = String(path);
+          if (url === '/api/v1/chat/dms') {
+            active++;
+            maxActive = Math.max(maxActive, active);
+            return new Promise<Response>((resolve) => {
+              resolvers.push(() => {
+                active--;
+                resolve(new Response(JSON.stringify({ dms: [] }), { status: 200 }));
+              });
+            });
+          }
+          return Promise.resolve(new Response(JSON.stringify({ spaces: [] }), { status: 200 }));
+        });
+
+        // Fire a leading event, then more events while the first /chat/dms is still slow/in flight.
+        dispatchSSE('chat-read-state-updated', {
+          data: { conversationKey: DM_KEY, userId: 'user-me', messageId: 'm-slow-1' },
+        });
+        expect(dmListLoads()).toBe(1);
+        expect(maxActive).toBe(1);
+
+        // Even after the 500 ms coalescer fires and more DM events arrive,
+        // no second concurrent /chat/dms request starts while the first is in flight.
+        dispatchSSE('chat-read-state-updated', {
+          data: { conversationKey: OTHER_DM_KEY, userId: 'user-me', messageId: 'm-slow-2' },
+        });
+        await vi.advanceTimersByTimeAsync(2_000);
+        dispatchSSE('chat-dm-lifecycle', {
+          data: { conversationKey: OTHER_DM_KEY, action: 'unarchived' },
+        });
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(dmListLoads()).toBe(1);
+        expect(maxActive).toBe(1);
+
+        // Resolving the first request allows at most one trailing follow-up.
+        resolvers.shift()?.();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(dmListLoads()).toBe(2);
+        expect(maxActive).toBe(1);
+
+        resolvers.shift()?.();
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(dmListLoads()).toBe(2);
+      } finally {
+        el.remove();
+      }
+    });
+
+    it('recovers DM list and unread dots after a 429 without waiting for the 60s fallback poll', async () => {
+      vi.useFakeTimers();
+      const { el } = await connectedPageWithUnread();
+      try {
+        let dmAttempts = 0;
+        vi.mocked(apiFetch).mockImplementation((path) => {
+          const url = String(path);
+          if (url === '/api/v1/chat/dms') {
+            dmAttempts++;
+            if (dmAttempts === 1) {
+              return Promise.resolve(
+                new Response('{}', { status: 429, headers: { 'Retry-After': '1' } })
+              );
+            }
+            return Promise.resolve(
+              new Response(
+                JSON.stringify({
+                  dms: [
+                    {
+                      conversationKey: OTHER_DM_KEY,
+                      peerId: 'peer-carol',
+                      peerKind: 'user',
+                      peerName: 'Carol',
+                      hasUnread: true,
+                      lastMessageId: 'm-carol-1',
+                    },
+                  ],
+                }),
+                { status: 200 }
+              )
+            );
+          }
+          return Promise.resolve(new Response(JSON.stringify({ spaces: [] }), { status: 200 }));
+        });
+
+        // A single DM event arrives; the hub rejects the initial refresh with 429.
+        dispatchSSE('chat-dm-lifecycle', {
+          data: { conversationKey: OTHER_DM_KEY, action: 'unarchived' },
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(dmAttempts).toBe(1);
+
+        // Inside the 1s Retry-After cooldown, no retry fires yet.
+        await vi.advanceTimersByTimeAsync(900);
+        expect(dmAttempts).toBe(1);
+
+        // Once the 1s cooldown expires, one deferred fetch runs and updates DM list + unread dots
+        // without advancing to the 60s fallback poll.
+        await vi.advanceTimersByTimeAsync(200);
+        expect(dmAttempts).toBe(2);
+        const page = el as unknown as {
+          v2DMList: Array<{ peerId: string }>;
+          v2UnreadFromIds: string[];
+        };
+        expect(page.v2DMList.map((d) => d.peerId)).toEqual(['peer-carol']);
+        expect(page.v2UnreadFromIds).toEqual(['peer-carol']);
+      } finally {
+        chatDMsLoad.reset();
+        el.remove();
+      }
+    });
+  });
+
   describe('when a lazy import fails', () => {
     const chunkError = new Error('Failed to fetch dynamically imported module');
     let unhandled: unknown[];
@@ -3330,12 +4175,16 @@ describe('conversation header More menu', () => {
   });
 
   it('offers every folded action of an agent DM, and runs the chosen one', () => {
+    (window as unknown as { __SCION_FEATURES__?: Record<string, boolean> }).__SCION_FEATURES__ = {
+      'web.decisions': false,
+    };
     const page = createPage();
     page.isMobileLayout = true;
     page.projectChimeOn = true;
     const conv = {
       conversationKey: 'dm:agent:a:user:u',
       projectId: 'p1',
+      peerProjectId: 'p1',
       isDM: true,
       peerKind: 'agent',
       peerId: 'a',
@@ -3347,6 +4196,9 @@ describe('conversation header More menu', () => {
     expect(actions.map((a: { id: string }) => a.id)).toEqual([
       'terminal',
       'graph',
+      'density-dense',
+      'density-comfy',
+      'density-expanded',
       'promote',
       'mute',
       'chime',
@@ -3354,18 +4206,22 @@ describe('conversation header More menu', () => {
       'export-print',
       'export-clipboard',
     ]);
-    // The mobile row trades the density toggle for the back button. The
-    // starred messages button counts while its experiment is on (the default).
-    expect(page.fullHeaderActionCount(conv)).toBe(10);
-    // Density does nothing in the mobile layout; the desktop menu offers it.
+    // Mobile has both the back button and the density dropdown.
+    expect(page.fullHeaderActionCount(conv)).toBe(11);
+    // Desktop omits the mobile back button while keeping density.
     page.isMobileLayout = false;
-    expect(page.headerMoreActions(conv).map((a: { id: string }) => a.id)).toContain('density');
+    expect(page.headerMoreActions(conv).map((a: { id: string }) => a.id)).toEqual(
+      expect.arrayContaining(['density-dense', 'density-comfy', 'density-expanded'])
+    );
     expect(page.fullHeaderActionCount(conv)).toBe(10);
     (window as unknown as { __SCION_FEATURES__?: Record<string, boolean> }).__SCION_FEATURES__ = {
-      'web.chat_starred_messages': false,
+      'web.decisions': true,
     };
     try {
-      expect(page.fullHeaderActionCount(conv)).toBe(9);
+      // Agent DM counts +1 when web.decisions is on.
+      expect(page.fullHeaderActionCount(conv)).toBe(11);
+      // User-to-user DM never renders open decisions (+0).
+      expect(page.fullHeaderActionCount({ ...conv, peerKind: 'user' })).toBe(7);
     } finally {
       delete (window as unknown as { __SCION_FEATURES__?: unknown }).__SCION_FEATURES__;
     }
@@ -3375,6 +4231,183 @@ describe('conversation header More menu', () => {
     page.runHeaderMoreAction('export-md');
     expect(exportMarkdown).toHaveBeenCalledOnce();
     expect(page.headerSheetOpen).toBe(false);
+  });
+
+  it('persists density dropdown selections and supports mobile default + explicit switching', async () => {
+    localStorage.removeItem('scion.chat.density');
+    const page = createPage();
+    document.body.appendChild(page);
+    try {
+      await page.updateComplete;
+      const conv = {
+        conversationKey: 'thread:p1:general',
+        projectId: 'p1',
+        projectSlug: 'p1',
+        threadName: 'general',
+        defaultAgent: '',
+        isDM: false,
+        peerName: '',
+        peerId: '',
+        peerKind: 'user' as const,
+      };
+      page.isMobileLayout = false;
+      page.v2Conversation = conv;
+      await page.updateComplete;
+
+      // Unset on desktop: no data-density attribute (falls back to :host dense),
+      // and Dense is marked checked in the toolbar menu.
+      expect(page.getAttribute('data-density')).toBeNull();
+      expect(page.checkedDensity()).toBe('dense');
+
+      // Unset on mobile: uses the +15% mobile default scale, so none of the
+      // three explicit tiers is marked checked until chosen.
+      page.isMobileLayout = true;
+      expect(page.checkedDensity()).toBeNull();
+      const mobileInitial = page
+        .headerMoreActions(conv)
+        .filter((a: { id: string }) => a.id.startsWith('density-'));
+      expect(mobileInitial.every((a: { checked?: boolean }) => a.checked === false)).toBe(true);
+
+      // Selecting Expanded via the mobile More sheet persists and marks it checked.
+      page.runHeaderMoreAction('density-expanded');
+      await page.updateComplete;
+      expect(page.getAttribute('data-density')).toBe('expanded');
+      expect(localStorage.getItem('scion.chat.density')).toBe('expanded');
+      const mobileAfter = page
+        .headerMoreActions(conv)
+        .filter((a: { id: string }) => a.id.startsWith('density-'));
+      expect(mobileAfter.map((a: { id: string; checked?: boolean }) => [a.id, a.checked])).toEqual([
+        ['density-dense', false],
+        ['density-comfy', false],
+        ['density-expanded', true],
+      ]);
+
+      // Selecting Dense explicitly on mobile persists 'dense' and reflects data-density="dense".
+      page.runHeaderMoreAction('density-dense');
+      await page.updateComplete;
+      expect(page.getAttribute('data-density')).toBe('dense');
+      expect(localStorage.getItem('scion.chat.density')).toBe('dense');
+
+      // Selecting Comfortable via the toolbar dropdown menu works and persists.
+      page.isMobileLayout = false;
+      await page.updateComplete;
+      const densityMenu = page.shadowRoot?.querySelector('.density-toggle sl-menu');
+      expect(densityMenu).not.toBeNull();
+      const comfyItem = densityMenu?.querySelector('sl-menu-item[value="comfy"]');
+      expect(comfyItem).not.toBeNull();
+      densityMenu!.dispatchEvent(
+        new CustomEvent('sl-select', { detail: { item: comfyItem }, bubbles: true, composed: true })
+      );
+      await page.updateComplete;
+      expect(page.getAttribute('data-density')).toBe('comfy');
+      expect(localStorage.getItem('scion.chat.density')).toBe('comfy');
+
+      // Restoring persisted 'expanded' on mount sets data-density="expanded".
+      localStorage.setItem('scion.chat.density', 'expanded');
+      const restored = createPage();
+      document.body.appendChild(restored);
+      try {
+        await restored.updateComplete;
+        expect(restored.getAttribute('data-density')).toBe('expanded');
+      } finally {
+        restored.remove();
+      }
+
+      // Invalid persisted values are ignored so defaults stay intact.
+      localStorage.setItem('scion.chat.density', 'bogus');
+      const fallback = createPage();
+      document.body.appendChild(fallback);
+      try {
+        await fallback.updateComplete;
+        expect(fallback.getAttribute('data-density')).toBeNull();
+      } finally {
+        fallback.remove();
+      }
+    } finally {
+      page.remove();
+      localStorage.removeItem('scion.chat.density');
+    }
+  });
+
+  it('keeps the active density item checked when Shoelace pre-toggles it before sl-select', async () => {
+    localStorage.removeItem('scion.chat.density');
+    const page = createPage();
+    document.body.appendChild(page);
+    try {
+      await page.updateComplete;
+      page.isMobileLayout = false;
+      page.v2Conversation = {
+        conversationKey: 'thread:p1:general',
+        projectId: 'p1',
+        projectSlug: 'p1',
+        threadName: 'general',
+        defaultAgent: '',
+        isDM: false,
+        peerName: '',
+        peerId: '',
+        peerKind: 'user' as const,
+      };
+      await page.updateComplete;
+
+      // 1. Toolbar density dropdown: clicking Dense while unset on desktop
+      // (already checked as the desktop default). Simulate Shoelace 2.x
+      // flipping checked to false before firing sl-select.
+      const densityMenu = page.shadowRoot?.querySelector('.density-toggle sl-menu');
+      expect(densityMenu).not.toBeNull();
+      const denseItem = densityMenu?.querySelector('sl-menu-item[value="dense"]') as
+        | (HTMLElement & { checked?: boolean })
+        | null;
+      expect(denseItem).not.toBeNull();
+      expect(denseItem!.hasAttribute('checked')).toBe(true);
+      denseItem!.checked = false;
+      denseItem!.removeAttribute('checked');
+      densityMenu!.dispatchEvent(
+        new CustomEvent('sl-select', { detail: { item: denseItem }, bubbles: true, composed: true })
+      );
+      await page.updateComplete;
+      expect(denseItem!.checked).toBe(true);
+      expect(denseItem!.hasAttribute('checked')).toBe(true);
+
+      // 2. Compact header More dropdown: re-clicking the already-active density item.
+      const moreMenu = page.shadowRoot?.querySelector('.header-more sl-menu');
+      expect(moreMenu).not.toBeNull();
+      const moreDenseItem = moreMenu?.querySelector('sl-menu-item[value="density-dense"]') as
+        | (HTMLElement & { checked?: boolean })
+        | null;
+      expect(moreDenseItem).not.toBeNull();
+      expect(moreDenseItem!.hasAttribute('checked')).toBe(true);
+      moreDenseItem!.checked = false;
+      moreDenseItem!.removeAttribute('checked');
+      moreMenu!.dispatchEvent(
+        new CustomEvent('sl-select', {
+          detail: { item: moreDenseItem },
+          bubbles: true,
+          composed: true,
+        })
+      );
+      await page.updateComplete;
+      expect(moreDenseItem!.checked).toBe(true);
+      expect(moreDenseItem!.hasAttribute('checked')).toBe(true);
+    } finally {
+      page.remove();
+      localStorage.removeItem('scion.chat.density');
+    }
+  });
+
+  it('orders mobile default scale before explicit density overrides in CSS', async () => {
+    const { ScionPageChat } = await import('./chat.js');
+    const stylesText = Array.isArray(ScionPageChat.styles)
+      ? ScionPageChat.styles.map((s) => s.cssText).join('\n')
+      : ScionPageChat.styles.cssText;
+    const mobileDefaultIdx = stylesText.indexOf('--chat-fs-lg: 1.21875rem');
+    const denseAttrIdx = stylesText.indexOf(":host([data-density='dense'])");
+    const comfyAttrIdx = stylesText.indexOf(":host([data-density='comfy'])");
+    const expandedAttrIdx = stylesText.indexOf(":host([data-density='expanded'])");
+    expect(mobileDefaultIdx).toBeGreaterThan(-1);
+    expect(denseAttrIdx).toBeGreaterThan(mobileDefaultIdx);
+    expect(comfyAttrIdx).toBeGreaterThan(mobileDefaultIdx);
+    expect(expandedAttrIdx).toBeGreaterThan(mobileDefaultIdx);
+    expect(stylesText).toContain('--chat-fs-lg: 1.3125rem');
   });
 
   it('stops watching the header width once the page is removed', async () => {
@@ -3742,5 +4775,151 @@ describe('chat page — thread default agent resolution', () => {
     ];
     expect(el.resolveDefaultAgentId('helper')).toBe('agent-b');
     expect(el.resolveDefaultAgentName('helper')).toBe('Helper Prime');
+  });
+});
+
+describe('chat page — cross-conversation star jump closes search', () => {
+  it('clears v2SearchActive before navigating to a starred message in another conversation', async () => {
+    vi.mocked(apiFetch).mockImplementation((path: string) => {
+      if (path === '/api/v1/chat/stars/msg-other') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              messageId: 'msg-other',
+              conversationKey: 'topic-2',
+              permalink: '/chat/alpha/topic-2?msg=msg-other',
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.resolve(new Response('{}', { status: 200 }));
+    });
+    vi.mocked(navigateTo).mockClear();
+
+    const el = createPage();
+    el.v2Conversation = { conversationKey: 'topic-1', projectId: 'p1', isDM: false };
+    el.v2SearchActive = true;
+
+    await el.openStarredMessage('msg-other', 'topic-1');
+
+    expect(el.v2SearchActive).toBe(false);
+    expect(navigateTo).toHaveBeenCalledWith('/chat/alpha/topic-2?msg=msg-other');
+  });
+
+  it('routes handleOpenDecisionOpen through jumpToMessage (scrollToMessageById and openInFullContext)', async () => {
+    const scrollToMessageById = vi.fn().mockResolvedValue(undefined);
+    const openInFullContext = vi.fn();
+    const threadStub = { scrollToMessageById, openInFullContext, jumpSequence: 0 };
+
+    const el = createPage();
+    el.v2Conversation = { conversationKey: 'topic-1', projectId: 'p1', isDM: false };
+    el.v2SearchActive = true;
+    Object.defineProperty(el, 'updateComplete', { get: () => Promise.resolve(true) });
+    Object.defineProperty(el, 'shadowRoot', {
+      value: {
+        querySelector: (sel: string) => (sel === 'scion-chat-thread' ? threadStub : null),
+      },
+    });
+
+    // Normal full-context branch -> scrollToMessageById(id, true, true).
+    el.handleOpenDecisionOpen(
+      new CustomEvent('open-decision-open', { detail: { messageId: 'msg-dec-1' } })
+    );
+    await flush();
+    expect(el.v2SearchActive).toBe(false);
+    expect(scrollToMessageById).toHaveBeenCalledWith('msg-dec-1', true, true);
+    expect(openInFullContext).not.toHaveBeenCalled();
+
+    // Starred-only centre branch -> openInFullContext(id).
+    scrollToMessageById.mockClear();
+    el.centerMessageFilter = 'starred';
+    el.handleOpenDecisionOpen(
+      new CustomEvent('open-decision-open', { detail: { messageId: 'msg-dec-2' } })
+    );
+    await flush();
+    expect(openInFullContext).toHaveBeenCalledWith('msg-dec-2');
+    expect(scrollToMessageById).not.toHaveBeenCalled();
+  });
+
+  it('routes same-conversation openStarredMessage through jumpToMessage', async () => {
+    vi.mocked(apiFetch).mockImplementation((path: string) => {
+      if (path === '/api/v1/chat/stars/msg-same') {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              messageId: 'msg-same',
+              conversationKey: 'topic-1',
+              permalink: '/chat/alpha/topic-1?msg=msg-same',
+            }),
+            { status: 200 }
+          )
+        );
+      }
+      return Promise.resolve(new Response('{}', { status: 200 }));
+    });
+    vi.mocked(navigateTo).mockClear();
+
+    const scrollToMessageById = vi.fn().mockResolvedValue(undefined);
+    const openInFullContext = vi.fn();
+    const threadStub = { scrollToMessageById, openInFullContext, jumpSequence: 0 };
+
+    const el = createPage();
+    el.v2Conversation = { conversationKey: 'topic-1', projectId: 'p1', isDM: false };
+    el.v2SearchActive = true;
+    Object.defineProperty(el, 'updateComplete', { get: () => Promise.resolve(true) });
+    Object.defineProperty(el, 'shadowRoot', {
+      value: {
+        querySelector: (sel: string) => (sel === 'scion-chat-thread' ? threadStub : null),
+      },
+    });
+
+    await el.openStarredMessage('msg-same', 'topic-1');
+
+    expect(el.v2SearchActive).toBe(false);
+    expect(navigateTo).not.toHaveBeenCalled();
+    expect(scrollToMessageById).toHaveBeenCalledWith('msg-same', true, true);
+  });
+
+  it('anchors the export dropdown directly on sl-icon-button instead of a display:contents sl-tooltip', () => {
+    const el = createPage();
+    el.v2Conversation = {
+      conversationKey: 'topic-1',
+      projectId: 'p1',
+      threadName: 'general',
+      isDM: false,
+    };
+
+    const header = renderToFragment(el.renderV2Conversation()).querySelector('.v2-thread-header');
+    expect(header).not.toBeNull();
+    // No sl-tooltip may serve as a dropdown slot="trigger" (sl-tooltip uses display: contents).
+    expect(header?.querySelector('sl-tooltip[slot="trigger"]')).toBeNull();
+
+    const trigger = header?.querySelector(
+      'sl-dropdown > sl-icon-button[slot="trigger"][name="download"][label="Export conversation"]'
+    );
+    expect(trigger).not.toBeNull();
+
+    const dropdown = trigger?.closest('sl-dropdown') as HTMLElement | null;
+    expect(dropdown).not.toBeNull();
+    expect(dropdown?.getAttribute('placement')).toBe('bottom-end');
+
+    const tooltip = dropdown?.parentElement as
+      | (HTMLElement & { disabled?: boolean; open?: boolean; hide?: () => Promise<void> })
+      | null;
+    expect(tooltip?.localName).toBe('sl-tooltip');
+    expect(tooltip?.getAttribute('content')).toBe('Export conversation');
+
+    // Opening the dropdown disables/hides the wrapping tooltip; closing re-enables it.
+    const hideSpy = vi.fn().mockResolvedValue(undefined);
+    tooltip!.hide = hideSpy;
+    tooltip!.open = true;
+    dropdown!.dispatchEvent(new Event('sl-show', { bubbles: true }));
+    expect(tooltip!.disabled).toBe(true);
+    expect(hideSpy).toHaveBeenCalledOnce();
+
+    dropdown!.dispatchEvent(new Event('sl-hide', { bubbles: true }));
+    expect(tooltip!.disabled).toBe(false);
+    expect(tooltip!.open).toBe(false);
   });
 });

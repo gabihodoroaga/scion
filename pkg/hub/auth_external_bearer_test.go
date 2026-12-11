@@ -549,7 +549,7 @@ func TestNoTokenInfoOutsideGoogleCredentialValidator(t *testing.T) {
 		if strings.HasSuffix(path, "_test.go") {
 			return nil
 		}
-		if filepath.Base(path) == "google_credential_validator.go" {
+		if filepath.ToSlash(path) == "internal/googleid/google_credential_validator.go" {
 			return nil
 		}
 		f, err := os.Open(path)
@@ -570,7 +570,7 @@ func TestNoTokenInfoOutsideGoogleCredentialValidator(t *testing.T) {
 		t.Fatalf("walk pkg/hub: %v", err)
 	}
 	if len(offenders) > 0 {
-		t.Errorf("unexpected 'tokeninfo' references outside google_credential_validator.go: %v", offenders)
+		t.Errorf("unexpected 'tokeninfo' references outside internal/googleid/google_credential_validator.go: %v", offenders)
 	}
 }
 
@@ -1279,10 +1279,8 @@ func TestExternalBearer_ValidAgentToken_NeverTouchesGoogleValidator(t *testing.T
 	if err != nil {
 		t.Fatalf("NewAgentTokenService: %v", err)
 	}
-	agentToken, err := agentTokenSvc.GenerateAgentToken("agent-1", "project-1", []AgentTokenScope{ScopeAgentStatusUpdate}, nil)
-	if err != nil {
-		t.Fatalf("GenerateAgentToken: %v", err)
-	}
+	credStore := newMemAgentCredentialStore()
+	agentToken := generateRecordedAgentToken(t, agentTokenSvc, credStore, "agent-1", "project-1", []AgentTokenScope{ScopeAgentStatusUpdate}, nil)
 
 	// A default error (rather than a zero-value fakeGoogleValidator, which
 	// returns (nil, nil)) means that if a mutation ever lets this "must not
@@ -1302,6 +1300,7 @@ func TestExternalBearer_ValidAgentToken_NeverTouchesGoogleValidator(t *testing.T
 	cfg := AuthConfig{
 		Mode:            "production",
 		AgentTokenSvc:   agentTokenSvc,
+		CredentialStore: credStore,
 		UserTokenSvc:    userTokenSvc,
 		FederationAuth:  federationAuthPointer(fa),
 		GoogleValidator: counting,
@@ -1449,9 +1448,9 @@ func TestNoPackageLevelMutableState(t *testing.T) {
 	files := []string{
 		"auth_external_bearer.go",
 		"google_identity_resolver.go",
-		"google_credential_cache.go",
+		"internal/googleid/google_credential_cache.go",
 		"external_bearer_ratelimit.go",
-		"google_sa.go",
+		"internal/googleid/google_sa.go",
 		// external_bearer_metrics.go declares only consts, type
 		// definitions and interfaces (no package-level var at all), unlike
 		// its OTel-backed implementation otel_external_bearer_metrics.go,
@@ -1471,7 +1470,7 @@ func TestNoPackageLevelMutableState(t *testing.T) {
 	fset := token.NewFileSet()
 	for _, file := range files {
 		t.Run(file, func(t *testing.T) {
-			f, err := parser.ParseFile(fset, file, nil, parser.AllErrors)
+			f, err := parser.ParseFile(fset, filepath.FromSlash(file), nil, parser.AllErrors)
 			if err != nil {
 				t.Fatalf("parse %s: %v", file, err)
 			}

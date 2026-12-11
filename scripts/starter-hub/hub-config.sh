@@ -37,6 +37,10 @@ ENABLE_GKE="${ENABLE_GKE:-false}"
 
 # --- Derived: GCP Resources ---
 INSTANCE_NAME="${INSTANCE_NAME:-scion-${HUB_NAME}}"
+# Optional SSH username for gcloud compute ssh/scp. Must not be "scion" (the
+# hub service user): on GCE, SSHing as "scion" adds it to google-sudoers.
+SSH_USER="${SSH_USER:-}"
+SSH_TARGET="${SSH_USER:+${SSH_USER}@}${INSTANCE_NAME}"
 SERVICE_ACCOUNT_NAME="${SERVICE_ACCOUNT_NAME:-scion-${HUB_NAME}-sa}"
 FIREWALL_RULE="${FIREWALL_RULE:-scion-${HUB_NAME}-allow-http-https}"
 CLUSTER_NAME="${CLUSTER_NAME:-scion-${HUB_NAME}-cluster}"
@@ -85,6 +89,19 @@ DNS_ZONE_DESCRIPTION="${DNS_ZONE_DESCRIPTION:-Scion Hub zone for ${CERT_DOMAIN}}
 # skips gce-certs.sh, and gce-start-hub.sh skips the Caddy/TLS step (same as
 # gce-start-hub.sh --no-tls). See gce-start-hub.sh for details.
 SKIP_TLS="${SKIP_TLS:-false}"
+
+# --- Optional: Public Ingress & Trusted Proxies ---
+# HUB_PUBLIC_INGRESS_URL sets server.hub.public_ingress.url in settings.yaml
+# during gce-start-hub.sh --full (e.g., https://public.example.com). Requires
+# the hub.public_ingress experiment to be enabled on the Hub.
+HUB_PUBLIC_INGRESS_URL="${HUB_PUBLIC_INGRESS_URL:-}"
+# Optional comma-separated list of public ingress categories to disable
+# (e.g., "oidc"), mapped to server.hub.public_ingress.disabled_categories.
+HUB_PUBLIC_INGRESS_DISABLED_CATEGORIES="${HUB_PUBLIC_INGRESS_DISABLED_CATEGORIES:-}"
+# Optional comma-separated list of trusted proxy CIDRs or IPs (e.g.,
+# "10.128.0.0/20" for Cloud Run Direct VPC Egress), mapped to
+# server.trusted_proxies in settings.yaml.
+HUB_TRUSTED_PROXIES="${HUB_TRUSTED_PROXIES:-}"
 
 # --- Shared Defaults ---
 GITHUB_REPO="${GITHUB_REPO:-GoogleCloudPlatform/scion}"
@@ -140,6 +157,35 @@ hub_env_base_url() {
 # safe to write into a quoted YAML string: letters, digits and . _ : / -.
 registry_is_valid() {
     [[ "$1" =~ ^[A-Za-z0-9._:/-]+$ ]]
+}
+
+# public_ingress_url_is_valid URL succeeds when URL is an origin-only https://
+# URL (or loopback http:// URL) with no path, query, fragment, userinfo,
+# quotes, or whitespace — safe to write into a quoted YAML string.
+public_ingress_url_is_valid() {
+    local url="$1"
+    if [[ "$url" =~ ^https://[A-Za-z0-9._-]+(:[0-9]{1,5})?$ ]]; then
+        return 0
+    fi
+    if [[ "$url" =~ ^https://\[[0-9A-Fa-f:]+\](:[0-9]{1,5})?$ ]]; then
+        return 0
+    fi
+    if [[ "$url" =~ ^http://(localhost|127\.0\.0\.1|\[::1\])(:[0-9]{1,5})?$ ]]; then
+        return 0
+    fi
+    return 1
+}
+
+# trusted_proxy_entry_is_valid ENTRY succeeds when ENTRY is a plain IP or CIDR
+# token safe to write into a quoted YAML string.
+trusted_proxy_entry_is_valid() {
+    [[ "$1" =~ ^[0-9A-Fa-f.:/]+$ ]]
+}
+
+# public_ingress_category_is_valid CAT succeeds when CAT is a lowercase
+# identifier safe to write into a quoted YAML string.
+public_ingress_category_is_valid() {
+    [[ "$1" =~ ^[a-z][a-z0-9_]*$ ]]
 }
 
 # registry_is_loopback REGISTRY succeeds when the host of REGISTRY is a
@@ -224,6 +270,20 @@ require_no_tls_https_base_url() {
     HUB_BASE_URL="$url"
 }
 
+# require_non_service_ssh_user refuses to connect over SSH as the hub service
+# user ("scion"). On GCE, SSHing as "scion" causes the guest agent to add the
+# "scion" Unix account to google-sudoers (passwordless root).
+require_non_service_ssh_user() {
+    local effective_user="${SSH_USER:-${USER:-$(id -un 2>/dev/null || true)}}"
+    if [[ "${effective_user}" == "scion" ]]; then
+        echo "Error: SSH user resolves to 'scion', which collides with the hub service user." >&2
+        echo "  On GCE, connecting via SSH as 'scion' adds the hub service user to google-sudoers." >&2
+        echo "  Set SSH_USER to a different username and rerun, for example:" >&2
+        echo "    export SSH_USER=admin" >&2
+        exit 1
+    fi
+}
+
 # Wait for the instance to be reachable via SSH and for cloud-init to finish.
 # Call this before the first SSH-dependent step after provisioning.
 wait_for_cloud_init() {
@@ -234,7 +294,7 @@ wait_for_cloud_init() {
 
     while (( elapsed < max_wait )); do
         local result
-        result=$(gcloud compute ssh "${INSTANCE_NAME}" \
+        result=$(gcloud compute ssh "${SSH_TARGET}" \
             --project="${PROJECT_ID}" \
             --zone="${ZONE}" \
             --ssh-flag="-o ConnectTimeout=10" \

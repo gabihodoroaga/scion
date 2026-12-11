@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/stretchr/testify/assert"
@@ -60,12 +61,12 @@ func TestClassifyHeldEdits_SaveParity(t *testing.T) {
 		reincarnate  []string
 	}{
 		{"re-rendering broker: clear and skill removal", `{"agent_instructions":"","skills":[{"uri":"hub://skills/review"}]}`, rerender, true, nil, []string{"config.agent_instructions", "config.skills"}},
-		{"clearing broker: clear and recorded env removal", `{"env":{"KEEP":"1"},"max_duration":null}`, clearing, true, []string{"config.env", "config.max_duration"}, nil},
+		{"clearing broker: clear and recorded env removal", `{"env":{"DROP":null,"KEEP":"1"},"max_duration":null}`, clearing, true, []string{"config.env", "config.max_duration"}, nil},
 		// A saver who cannot view env records no env removal: the edit is
 		// classified on its additions alone.
-		{"saver who cannot view env: removal not reported", `{"env":{"KEEP":"1","NEW":"1"}}`, brokerStartSupport{}, false, []string{"config.env"}, nil},
-		{"old broker: env addition and removal", `{"env":{"KEEP":"1","NEW":"1"}}`, brokerStartSupport{}, true, nil, []string{"config.env"}},
-		{"old broker: env addition only", `{"env":{"KEEP":"1","DROP":"2","NEW":"1"}}`, brokerStartSupport{}, true, []string{"config.env"}, nil},
+		{"saver who cannot view env: removal not reported", `{"env":{"DROP":null,"NEW":"1"}}`, brokerStartSupport{}, false, []string{"config.env"}, nil},
+		{"old broker: env addition and removal", `{"env":{"DROP":null,"NEW":"1"}}`, brokerStartSupport{}, true, nil, []string{"config.env"}},
+		{"old broker: env addition only", `{"env":{"NEW":"1"}}`, brokerStartSupport{}, true, []string{"config.env"}, nil},
 		{"resources dropping a sub-field", `{"resources":{"requests":{"cpu":"1"}}}`, clearing, true, nil, []string{"config.resources"}},
 		{"re-rendering broker: secrets", `{"secrets":[{"key":"API_TOKEN"}]}`, rerender, true, nil, []string{"config.secrets"}},
 		{"old broker: system prompt", `{"system_prompt":"new"}`, brokerStartSupport{}, true, nil, []string{"config.system_prompt"}},
@@ -127,6 +128,42 @@ func TestPlanPendingFold_KeepsReincarnateKeysPending(t *testing.T) {
 	assert.Equal(t, "old-model", agent.AppliedConfig.InlineConfig.Model, "the dropped key is not applied")
 	assert.Equal(t, "2h", agent.AppliedConfig.InlineConfig.MaxDuration, "the clear is not applied")
 	assert.Equal(t, []string{"config.max_duration", "config.max_model_calls"}, pendingConfigKeys(agent.PendingConfig))
+}
+
+// TestPlanPendingFold_ProvisionFailedTreatsReincarnateKeysAsHeld verifies
+// ptone/scion#7546: when an agent in phase created has ProvisionFailed=true,
+// planPendingFold classifies pending provision-rendered keys and container
+// clears as held (applied at first start) instead of heldForReincarnate,
+// even on a broker without changedFields/clearedFields support.
+func TestPlanPendingFold_ProvisionFailedTreatsReincarnateKeysAsHeld(t *testing.T) {
+	makeAgent := func(provisionFailed bool) *store.Agent {
+		return &store.Agent{
+			Phase: string(state.PhaseCreated),
+			AppliedConfig: &store.AgentAppliedConfig{
+				InlineConfig:    foldTestApplied(),
+				ProvisionFailed: provisionFailed,
+			},
+			PendingConfig: &store.AgentPendingConfig{Config: map[string]json.RawMessage{
+				"system_prompt": json.RawMessage(`"new prompt"`),
+				"max_duration":  json.RawMessage(`null`),
+			}},
+		}
+	}
+
+	// Control: provisioned created agent excludes system_prompt via startApplies
+	// and holds max_duration clear for reincarnation.
+	controlPlan, err := (&Server{}).planPendingFold(context.Background(), makeAgent(false), brokerStartSupport{})
+	assert.NoError(t, err)
+	assert.False(t, controlPlan.keep(agentEditFieldByKey["config.system_prompt"]))
+	assert.Equal(t, []string{"config.max_duration"}, controlPlan.reincarnate)
+	assert.Empty(t, controlPlan.drops)
+
+	// Unprovisioned created agent (ProvisionFailed=true) admits both keys and
+	// treats them as held (evaluated by savers rather than left in plan.reincarnate).
+	unprovPlan, err := (&Server{}).planPendingFold(context.Background(), makeAgent(true), brokerStartSupport{})
+	assert.NoError(t, err)
+	assert.Empty(t, unprovPlan.reincarnate)
+	assert.ElementsMatch(t, []string{"config.system_prompt", "config.max_duration"}, unprovPlan.drops[pendingDiscardTriggerSaverUnresolvable])
 }
 
 // TestLegacySaverKind_VisitorCannotPassNativeAllow (ruling B, N1 proof):

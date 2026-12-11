@@ -15,6 +15,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -223,14 +224,19 @@ func assertNoTempFiles(t *testing.T, dir string) {
 
 func TestUpdateVersionedSetting_AtomicWrite(t *testing.T) {
 	t.Run("mode preserved and no temp files", func(t *testing.T) {
-		dir := writeSettingsFixture(t, writebackFixture)
-		path := filepath.Join(dir, "settings.yaml")
-		require.NoError(t, os.Chmod(path, 0600))
-		require.NoError(t, UpdateVersionedSetting(dir, "hub.brokerId", "new"))
-		info, err := os.Stat(path)
-		require.NoError(t, err)
-		assert.Equal(t, os.FileMode(0600), info.Mode().Perm())
-		assertNoTempFiles(t, dir)
+		for _, mask := range []int{0o022, 0o077} {
+			t.Run(fmt.Sprintf("umask_%03o", mask), func(t *testing.T) {
+				setTestUmask(t, mask)
+				dir := writeSettingsFixture(t, writebackFixture)
+				path := filepath.Join(dir, "settings.yaml")
+				require.NoError(t, os.Chmod(path, 0600))
+				require.NoError(t, UpdateVersionedSetting(dir, "hub.brokerId", "new"))
+				info, err := os.Stat(path)
+				require.NoError(t, err)
+				assert.Equal(t, os.FileMode(0600), info.Mode().Perm())
+				assertNoTempFiles(t, dir)
+			})
+		}
 	})
 
 	t.Run("replaces the file rather than writing through it", func(t *testing.T) {
@@ -252,21 +258,30 @@ func TestUpdateVersionedSetting_AtomicWrite(t *testing.T) {
 	})
 
 	t.Run("symlinked settings file keeps its link", func(t *testing.T) {
-		dir := t.TempDir()
-		real := filepath.Join(t.TempDir(), "real-settings.yaml")
-		require.NoError(t, os.WriteFile(real, []byte(writebackFixture), 0640))
-		link := filepath.Join(dir, "settings.yaml")
-		require.NoError(t, os.Symlink(real, link))
-		require.NoError(t, UpdateVersionedSetting(dir, "hub.brokerId", "new"))
-		fi, err := os.Lstat(link)
-		require.NoError(t, err)
-		assert.True(t, fi.Mode()&os.ModeSymlink != 0, "symlink was replaced by a regular file")
-		data, err := os.ReadFile(real)
-		require.NoError(t, err)
-		assert.Contains(t, string(data), "broker_id: new")
-		info, err := os.Stat(real)
-		require.NoError(t, err)
-		assert.Equal(t, os.FileMode(0640), info.Mode().Perm())
+		for _, mask := range []int{0o022, 0o077} {
+			t.Run(fmt.Sprintf("umask_%03o", mask), func(t *testing.T) {
+				setTestUmask(t, mask)
+				home := t.TempDir()
+				t.Setenv("HOME", home)
+				dir := filepath.Join(home, GlobalDir)
+				require.NoError(t, os.MkdirAll(dir, 0755))
+				real := filepath.Join(t.TempDir(), "real-settings.yaml")
+				require.NoError(t, os.WriteFile(real, []byte(writebackFixture), 0640))
+				require.NoError(t, os.Chmod(real, 0640))
+				link := filepath.Join(dir, "settings.yaml")
+				require.NoError(t, os.Symlink(real, link))
+				require.NoError(t, UpdateVersionedSetting(dir, "hub.brokerId", "new"))
+				fi, err := os.Lstat(link)
+				require.NoError(t, err)
+				assert.True(t, fi.Mode()&os.ModeSymlink != 0, "symlink was replaced by a regular file")
+				data, err := os.ReadFile(real)
+				require.NoError(t, err)
+				assert.Contains(t, string(data), "broker_id: new")
+				info, err := os.Stat(real)
+				require.NoError(t, err)
+				assert.Equal(t, os.FileMode(0640), info.Mode().Perm())
+			})
+		}
 	})
 }
 
@@ -711,7 +726,11 @@ func TestWriteSettingsFileAtomic_DirectoryRefusesNewFiles(t *testing.T) {
 	})
 
 	t.Run("simulated other error is returned", func(t *testing.T) {
-		dir := writeSettingsFixture(t, writebackFixture)
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		dir := filepath.Join(home, GlobalDir)
+		require.NoError(t, os.MkdirAll(dir, 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "settings.yaml"), []byte(writebackFixture), 0644))
 		orig := createTempFile
 		t.Cleanup(func() { createTempFile = orig })
 		createTempFile = func(string, string) (*os.File, error) {
@@ -736,7 +755,10 @@ func TestWriteSettingsFileAtomic_DirectoryRefusesNewFiles(t *testing.T) {
 
 func TestWriteSettingsFileAtomic_DanglingSymlink(t *testing.T) {
 	t.Run("creates the link target and keeps the link", func(t *testing.T) {
-		dir := t.TempDir()
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		dir := filepath.Join(home, GlobalDir)
+		require.NoError(t, os.MkdirAll(dir, 0755))
 		require.NoError(t, os.Mkdir(filepath.Join(dir, "real"), 0755))
 		link := filepath.Join(dir, "settings.yaml")
 		require.NoError(t, os.Symlink(filepath.Join("real", "settings.yaml"), link))
@@ -750,7 +772,10 @@ func TestWriteSettingsFileAtomic_DanglingSymlink(t *testing.T) {
 	})
 
 	t.Run("target directory missing is a clear error", func(t *testing.T) {
-		dir := t.TempDir()
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		dir := filepath.Join(home, GlobalDir)
+		require.NoError(t, os.MkdirAll(dir, 0755))
 		link := filepath.Join(dir, "settings.yaml")
 		require.NoError(t, os.Symlink(filepath.Join(dir, "nope", "settings.yaml"), link))
 		err := UpdateVersionedSetting(dir, "active_profile", "local")
@@ -933,6 +958,7 @@ func TestWriteSettingsFileAtomic_SymlinkedDirectoryRelativeLink(t *testing.T) {
 		if realFile {
 			require.NoError(t, os.WriteFile(filepath.Join(root, "real", "shared", "settings.yaml"), []byte("schema_version: \"1\"\nimage_registry: a\n"), 0644))
 		}
+		t.Setenv("HOME", filepath.Join(root, "home"))
 		return root, filepath.Join(root, "home", ".scion")
 	}
 	assertResult := func(t *testing.T, root, scionDir string) {
@@ -971,7 +997,10 @@ func TestWriteSettingsFileAtomic_SymlinkedDirectoryRelativeLink(t *testing.T) {
 }
 
 func TestUpdateVersionedSetting_DanglingYMLSymlink(t *testing.T) {
-	dir := t.TempDir()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, GlobalDir)
+	require.NoError(t, os.MkdirAll(dir, 0755))
 	require.NoError(t, os.Mkdir(filepath.Join(dir, "real"), 0755))
 	link := filepath.Join(dir, "settings.yml")
 	require.NoError(t, os.Symlink(filepath.Join("real", "settings.yml"), link))
@@ -1071,7 +1100,10 @@ func TestUpdateVersionedSetting_StructDecodeGuard(t *testing.T) {
 }
 
 func TestSaveVersionedSettings_DanglingYMLSymlink(t *testing.T) {
-	dir := t.TempDir()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, GlobalDir)
+	require.NoError(t, os.MkdirAll(dir, 0755))
 	require.NoError(t, os.Mkdir(filepath.Join(dir, "real"), 0755))
 	link := filepath.Join(dir, "settings.yml")
 	require.NoError(t, os.Symlink(filepath.Join("real", "settings.yml"), link))
@@ -1159,7 +1191,10 @@ func TestNewSettingsFilePath_UnwritableDanglingYML(t *testing.T) {
 	for layoutName, layout := range layouts {
 		for writerName, write := range writers {
 			t.Run(layoutName+"/"+writerName, func(t *testing.T) {
-				dir := t.TempDir()
+				home := t.TempDir()
+				t.Setenv("HOME", home)
+				dir := filepath.Join(home, GlobalDir)
+				require.NoError(t, os.MkdirAll(dir, 0755))
 				layout(t, dir)
 				assert.Equal(t, filepath.Join(dir, "settings.yaml"), newSettingsFilePath(dir))
 				write(t, dir)

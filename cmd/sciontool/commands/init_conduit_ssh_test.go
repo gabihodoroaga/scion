@@ -83,7 +83,7 @@ func TestConduitSSHOnlyWithConduit(t *testing.T) {
 		if ssh != nil {
 			t.Fatal("SSH server prepared with conduit off")
 		}
-		runPortForwarding(t, newPortForwarding(client, false, conduit.PTYUser{}, ssh, getenv))
+		runPortForwarding(t, newPortForwarding(client, false, conduit.PTYUser{}, ssh, nil, nil, getenv))
 		waitSignal(t, h.tunnel, "the legacy tunnel")
 		if got := n.Load(); got != 0 {
 			t.Fatalf("SSH server built %d times with conduit off", got)
@@ -127,7 +127,7 @@ func TestConduitSSHOnlyWithConduit(t *testing.T) {
 			if posts := h.statusPosts(); len(posts) != 0 {
 				t.Fatalf("%d status POSTs with ssh disabled, want none", len(posts))
 			}
-			runPortForwarding(t, newPortForwarding(client, false, conduit.PTYUser{}, nil, getenv))
+			runPortForwarding(t, newPortForwarding(client, false, conduit.PTYUser{}, nil, nil, nil, getenv))
 			select {
 			case hello := <-h.hellos:
 				if kinds := hello.GetCapabilities().GetStreamKinds(); slices.Contains(kinds, grant.StreamKindSSH) || !slices.Contains(kinds, grant.StreamKindTCP) {
@@ -170,7 +170,7 @@ func TestConduitSSHOnlyWithConduit(t *testing.T) {
 		if len(posts[0]) != 1 || posts[0]["sshHostKey"] != want {
 			t.Fatalf("status POST %v, want only sshHostKey=%q", posts[0], want)
 		}
-		runPortForwarding(t, newPortForwarding(client, false, conduit.PTYUser{}, ssh, getenv))
+		runPortForwarding(t, newPortForwarding(client, false, conduit.PTYUser{}, ssh, nil, nil, getenv))
 		select {
 		case hello := <-h.hellos:
 			if kinds := hello.GetCapabilities().GetStreamKinds(); !slices.Contains(kinds, grant.StreamKindSSH) {
@@ -185,6 +185,23 @@ func TestConduitSSHOnlyWithConduit(t *testing.T) {
 	})
 }
 
+// trackingKeyReporter wraps an sshHostKeyReporter and closes bgDone once
+// the second (background) ReportSSHHostKey call returns.
+type trackingKeyReporter struct {
+	inner  sshHostKeyReporter
+	calls  atomic.Int32
+	bgDone chan struct{}
+}
+
+func (tr *trackingKeyReporter) ReportSSHHostKey(ctx context.Context, key string) error {
+	n := tr.calls.Add(1)
+	err := tr.inner.ReportSSHHostKey(ctx, key)
+	if n == 2 {
+		close(tr.bgDone)
+	}
+	return err
+}
+
 // TestPrepareConduitSSHFirstReportBounded: the first host key report runs
 // before prepareConduitSSH returns (and so before the harness starts), but
 // waits at most conduitSSHFirstReportWait for a hub that does not answer;
@@ -197,14 +214,29 @@ func TestPrepareConduitSSHFirstReportBounded(t *testing.T) {
 		case <-r.Context().Done():
 		}
 	}))
-	t.Cleanup(func() { close(release); hung.Close() })
 	orig, origBg := conduitSSHFirstReportWait, reportSSHHostKeyTimeout
 	conduitSSHFirstReportWait, reportSSHHostKeyTimeout = 300*time.Millisecond, 300*time.Millisecond
-	t.Cleanup(func() { conduitSSHFirstReportWait, reportSSHHostKeyTimeout = orig, origBg })
-	client := hub.NewClientWithConfig(hung.URL, "token-1", "agent-1")
+	reporter := &trackingKeyReporter{
+		inner:  hub.NewClientWithConfig(hung.URL, "token-1", "agent-1"),
+		bgDone: make(chan struct{}),
+	}
+	bgSpawned := false
+	t.Cleanup(func() {
+		close(release)
+		if bgSpawned {
+			select {
+			case <-reporter.bgDone:
+			case <-time.After(pfWait):
+				t.Error("background SSH host key report did not exit")
+			}
+		}
+		hung.Close()
+		conduitSSHFirstReportWait, reportSSHHostKeyTimeout = orig, origBg
+	})
 	env := map[string]string{conduit.EnvHubExperiments: conduit.ExperimentConduit, conduit.EnvLaunchID: "launch-1"}
 	start := time.Now()
-	ssh := prepareConduitSSH(client, true, conduit.PTYUser{}, nil, func(k string) string { return env[k] })
+	ssh := prepareConduitSSH(reporter, true, conduit.PTYUser{}, nil, func(k string) string { return env[k] })
+	bgSpawned = ssh != nil
 	if ssh == nil {
 		t.Fatal("no SSH server when the hub does not answer")
 	}

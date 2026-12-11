@@ -75,8 +75,13 @@ const (
 	// rplWait bounds every wait on a delivery or an A2A answer. It is sized
 	// for the A2A integration job's -race and -count=3 runs.
 	rplWait = 60 * time.Second
-	// rplBridgeSendTimeout is the bridge's own wait for an agent reply.
-	rplBridgeSendTimeout = 5 * time.Second
+	// rplBridgeSendTimeout is the bridge's own wait for an agent reply,
+	// sized above waitForTaskEvent's 2s SQLite backoff after a slow-CI
+	// outbound-message stall.
+	rplBridgeSendTimeout = 12 * time.Second
+	// rplShortSendTimeout bounds fast-refusal checks so a regression that
+	// waits for the send deadline fails promptly.
+	rplShortSendTimeout = 3 * time.Second
 	// rplLongSendTimeout is the bridge's wait in tests that take several
 	// hub round trips before the agent replies.
 	rplLongSendTimeout = 15 * time.Second
@@ -203,7 +208,7 @@ func (d *rplDispatcher) DispatchAgentProvision(context.Context, *store.Agent) er
 	return errRPLDispatchUnavailable
 }
 
-func (d *rplDispatcher) DispatchAgentReprovision(context.Context, *store.Agent) error {
+func (d *rplDispatcher) DispatchAgentReprovision(context.Context, *store.Agent, hub.ReprovisionOptions) error {
 	return errRPLDispatchUnavailable
 }
 
@@ -759,7 +764,14 @@ func (e *rplEnv) rplLocalUser(t *testing.T, email string) rplUser {
 	if status != http.StatusCreated && status != http.StatusOK {
 		t.Fatalf("add %s to the project: status %d, want 201; body %s", email, status, body)
 	}
-	token, _, err := e.hub.GetUserTokenService().MintAccessToken(u.ID, u.Email, u.DisplayName, u.Role, u.SessionGeneration, hub.ClientTypeWeb)
+	token, _, err := e.hub.GetUserTokenService().MintAccessToken(hub.UserTokenSubject{
+		UserID:            u.ID,
+		Email:             u.Email,
+		DisplayName:       u.DisplayName,
+		Role:              u.Role,
+		SessionGeneration: u.SessionGeneration,
+		ClientType:        hub.ClientTypeWeb,
+	})
 	if err != nil {
 		t.Fatalf("user JWT for %s: %v", email, err)
 	}
@@ -1242,7 +1254,10 @@ func TestLegacyCallReturnsReplyFromAdminConversation(t *testing.T) {
 // the send, and the call ends at once with no conversation read after the
 // send (no poll is started) and nothing delivered to the agent.
 func TestCallerWithoutMessagePermissionIsRefusedWithoutPolling(t *testing.T) {
-	e := rplNewEnv(t, rplOptions{users: []rplUserSpec{{email: "carol@example.com", noMessage: true}}})
+	e := rplNewEnv(t, rplOptions{
+		users:       []rplUserSpec{{email: "carol@example.com", noMessage: true}},
+		sendTimeout: rplShortSendTimeout,
+	})
 	carol := e.users["carol@example.com"]
 	const label = "no message permission"
 	ctx, cancel := context.WithTimeout(context.Background(), rplWait)
@@ -1252,7 +1267,7 @@ func TestCallerWithoutMessagePermissionIsRefusedWithoutPolling(t *testing.T) {
 	if out.State != a2a.TaskStateFailed || out.Text != rplMsgRouteFail {
 		t.Fatalf("%s: task ended %v with %q, want failed with %q", label, out.State, out.Text, rplMsgRouteFail)
 	}
-	if elapsed := time.Since(start); elapsed >= rplBridgeSendTimeout {
+	if elapsed := time.Since(start); elapsed >= rplShortSendTimeout {
 		t.Fatalf("%s: the call took %v, want it to end at once, not at the deadline", label, elapsed)
 	}
 	select {
@@ -1329,7 +1344,7 @@ func rplRunAgentWideStatus(t *testing.T, e *rplEnv) {
 	e.rplAgentStatus(t, label, "waiting_for_input", "a question for bob")
 
 	// The hub files the WAITING_FOR_INPUT notification in Alice's
-	// conversation with no thread ID.
+	// conversation with no channel.
 	var notifiedAt time.Time
 	rplWaitFor(t, label+": the WAITING_FOR_INPUT notification in alice's conversation", func() bool {
 		res, err := e.hubStore.ListMessages(ctx, store.MessageFilter{RecipientID: alice.user.ID}, store.ListOptions{})
@@ -1337,7 +1352,7 @@ func rplRunAgentWideStatus(t *testing.T, e *rplEnv) {
 			return false
 		}
 		for _, m := range res.Items {
-			if m.Type == messages.TypeInputNeeded && m.ThreadID == "" && m.SenderID == e.agent.ID && m.ConversationID != "" {
+			if m.Type == messages.TypeInputNeeded && m.Channel == "" && m.SenderID == e.agent.ID && m.ConversationID != "" {
 				notifiedAt = m.CreatedAt
 				return true
 			}

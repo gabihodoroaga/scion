@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -136,6 +137,7 @@ type mockRuntimeBrokerClient struct {
 	lastDeleteProjectPathQuery string
 	createCalled               bool
 	startCalled                bool
+	startCalledAtomic          atomic.Bool
 	stopCalled                 bool
 	lastStopRunID              string
 	lastStopAgentIDQuery       string
@@ -183,6 +185,30 @@ type mockRuntimeBrokerClient struct {
 	// failFirstStartWith, and the second (and later) calls succeed.
 	startCallCount     int
 	failFirstStartWith error
+	lastPrecheckReq    *api.MoveBundlePrecheckRequest
+}
+
+var _ moveBundleBrokerClient = (*mockRuntimeBrokerClient)(nil)
+
+func (m *mockRuntimeBrokerClient) PrecheckMoveBundle(_ context.Context, _, _, _, _ string, req *api.MoveBundlePrecheckRequest) (*api.MoveBundlePrecheckResponse, error) {
+	m.lastPrecheckReq = req
+	return &api.MoveBundlePrecheckResponse{Durable: true}, nil
+}
+
+func (m *mockRuntimeBrokerClient) StartMoveBundleExport(_ context.Context, _, _, _, _ string, req *api.MoveBundleExportRequest) (*api.MoveBundleJobStatus, error) {
+	return &api.MoveBundleJobStatus{ReincarnationID: req.ReincarnationID, Kind: api.MoveBundleJobKindExport, State: api.MoveBundleJobStateRunning}, nil
+}
+
+func (m *mockRuntimeBrokerClient) GetMoveBundleExportStatus(_ context.Context, _, _, _, _, rid string) (*api.MoveBundleJobStatus, error) {
+	return &api.MoveBundleJobStatus{ReincarnationID: rid, Kind: api.MoveBundleJobKindExport, State: api.MoveBundleJobStateSucceeded}, nil
+}
+
+func (m *mockRuntimeBrokerClient) StartMoveBundleImport(_ context.Context, _, _, _, _ string, req *api.MoveBundleImportRequest) (*api.MoveBundleJobStatus, error) {
+	return &api.MoveBundleJobStatus{ReincarnationID: req.ReincarnationID, Kind: api.MoveBundleJobKindImport, State: api.MoveBundleJobStateRunning}, nil
+}
+
+func (m *mockRuntimeBrokerClient) GetMoveBundleImportStatus(_ context.Context, _, _, _, _, rid string) (*api.MoveBundleJobStatus, error) {
+	return &api.MoveBundleJobStatus{ReincarnationID: rid, Kind: api.MoveBundleJobKindImport, State: api.MoveBundleJobStateSucceeded}, nil
 }
 
 // mockSecretBackend is a test implementation of secret.SecretBackend that
@@ -353,8 +379,13 @@ func (m *mockRuntimeBrokerClient) CreateAgent(ctx context.Context, brokerID, bro
 	}, nil
 }
 
+func (m *mockRuntimeBrokerClient) StartCalled() bool {
+	return m.startCalledAtomic.Load()
+}
+
 func (m *mockRuntimeBrokerClient) StartAgent(ctx context.Context, brokerID, brokerEndpoint, agentID, projectID, task, projectPath, projectSlug, harnessConfig, harnessConfigID, harnessConfigHash string, resolvedEnv map[string]string, resolvedSecrets []ResolvedSecret, inlineConfig *api.ScionConfig, sharedDirs []api.SharedDir, sharedWorkspace, resume bool, extras StartExtras) (*RemoteAgentResponse, error) {
 	m.startCalled = true
+	m.startCalledAtomic.Store(true)
 	m.lastBrokerID = brokerID
 	m.lastEndpoint = brokerEndpoint
 	m.lastAgentID = agentID

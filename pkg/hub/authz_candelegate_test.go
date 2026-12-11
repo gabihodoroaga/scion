@@ -490,7 +490,7 @@ func TestCanDelegate_ScheduledDispatch_FireTimeRecheck(t *testing.T) {
 		EventType: "dispatch_agent",
 		CreatedBy: userID,
 	}, userID)
-	_, err = srv.authorizeScheduledAgentCreate(ctx, evt)
+	_, err = authorizeDispatchAgentForTest(ctx, srv, evt)
 	require.NoError(t, err, "should succeed while user has project-admin role")
 
 	// Phase 2: revoke the user's project-admin role binding — simulating
@@ -499,7 +499,7 @@ func TestCanDelegate_ScheduledDispatch_FireTimeRecheck(t *testing.T) {
 
 	// Phase 3: at fire time, authorizeScheduledAgentCreate should now deny
 	// because the user no longer has the required permissions.
-	_, err = srv.authorizeScheduledAgentCreate(ctx, evt)
+	_, err = authorizeDispatchAgentForTest(ctx, srv, evt)
 	require.Error(t, err, "should be denied after permission revocation")
 	assert.Contains(t, err.Error(), userID, "error should reference the user")
 }
@@ -519,7 +519,7 @@ func TestIsProjectOwnerOrAdmin_NoRoleBinding_ReturnsFalse(t *testing.T) {
 	}))
 
 	// No role binding exists for this user in this project
-	result := authz.isProjectOwnerOrAdmin(ctx, userID, projectID)
+	result := authz.IsProjectOwnerOrAdmin(ctx, userID, projectID)
 	assert.False(t, result, "should return false when no role binding exists")
 }
 
@@ -533,7 +533,7 @@ func TestIsProjectOwnerOrAdmin_WithOwnerBinding_ReturnsTrue(t *testing.T) {
 	createDelegateTestProject(t, s, projectID, "test-project-with-rb", userID)
 	createTestUserWithProjectRole(t, s, userID, "owner@test.com", projectID, store.ProjectRoleOwner)
 
-	result := authz.isProjectOwnerOrAdmin(ctx, userID, projectID)
+	result := authz.IsProjectOwnerOrAdmin(ctx, userID, projectID)
 	assert.True(t, result, "should return true when owner role binding exists")
 }
 
@@ -547,7 +547,7 @@ func TestIsProjectOwnerOrAdmin_WithAdminBinding_ReturnsTrue(t *testing.T) {
 	createDelegateTestProject(t, s, projectID, "test-project-with-admin-rb", tid("some-owner"))
 	createTestUserWithProjectRole(t, s, userID, "admin@test.com", projectID, store.ProjectRoleAdmin)
 
-	result := authz.isProjectOwnerOrAdmin(ctx, userID, projectID)
+	result := authz.IsProjectOwnerOrAdmin(ctx, userID, projectID)
 	assert.True(t, result, "should return true when admin role binding exists")
 }
 
@@ -561,7 +561,7 @@ func TestIsProjectOwnerOrAdmin_WithMemberBinding_ReturnsFalse(t *testing.T) {
 	createDelegateTestProject(t, s, projectID, "test-project-member-rb", tid("some-owner"))
 	createTestUserWithProjectRole(t, s, userID, "member@test.com", projectID, store.ProjectRoleMember)
 
-	result := authz.isProjectOwnerOrAdmin(ctx, userID, projectID)
+	result := authz.IsProjectOwnerOrAdmin(ctx, userID, projectID)
 	assert.False(t, result, "should return false for member role binding (not owner/admin)")
 }
 

@@ -29,6 +29,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/conduit"
 	"github.com/GoogleCloudPlatform/scion/pkg/conduit/registry"
 	"github.com/GoogleCloudPlatform/scion/pkg/conduit/relay"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	conduitv1 "github.com/GoogleCloudPlatform/scion/proto/conduit/v1"
 )
@@ -92,9 +93,10 @@ type conduitRelayVerdict struct {
 }
 
 // recheckRelayAdmission re-checks an admission's credential and principal
-// against current state: the user row and access token, the agent row and
-// its run, or the broker registration and secret. The close codes are the
-// in-process ones: 4404 for a deleted agent, 4401 otherwise.
+// against current state: the user row and access token, the agent row,
+// its run and delegation standing, or the broker registration and secret.
+// The close codes are the in-process ones: 4404 for a deleted agent, 4401
+// otherwise.
 func (s *Server) recheckRelayAdmission(ctx context.Context, c conduitAdmissionClaims) conduitRelayVerdict {
 	deny := func(code uint32, reason string) conduitRelayVerdict {
 		return conduitRelayVerdict{verdict: conduitAuthzDenied, reason: reason, closeCode: code}
@@ -130,10 +132,24 @@ func (s *Server) recheckRelayAdmission(ctx context.Context, c conduitAdmissionCl
 		// The admitting agent token's current status and the agent's
 		// hold, as agent-token authentication checks them on every
 		// request.
-		if cs := s.authConfig.CredentialStore; cs != nil && c.CredentialID != "" {
-			if _, _, err := evaluateAgentCredentialStatus(ctx, cs, c.CredentialID); errors.Is(err, errAgentCredentialRevoked) {
+		if c.CredentialID == "" {
+			return deny(conduit.CloseUnauthenticated, "agent credential missing jti")
+		}
+		cs := s.authConfig.CredentialStore
+		if cs == nil {
+			return unavailable("agent credential store not configured")
+		}
+		if _, err := evaluateAgentCredentialStatus(ctx, cs, c.CredentialID, c.ID); err != nil {
+			switch {
+			case errors.Is(err, errAgentCredentialRevoked):
 				return deny(conduit.CloseUnauthenticated, "agent credential revoked")
-			} else if err != nil {
+			case errors.Is(err, errAgentCredentialNotFound):
+				return deny(conduit.CloseUnauthenticated, "agent credential not recorded")
+			case errors.Is(err, errAgentCredentialEmptyJTI):
+				return deny(conduit.CloseUnauthenticated, "agent credential missing jti")
+			case errors.Is(err, errAgentCredentialSubjectMismatch):
+				return deny(conduit.CloseUnauthenticated, "agent credential subject mismatch")
+			default:
 				return unavailable("agent credential lookup failed")
 			}
 		}
@@ -145,6 +161,12 @@ func (s *Server) recheckRelayAdmission(ctx context.Context, c conduitAdmissionCl
 			case held:
 				return deny(conduit.CloseUnauthenticated, "agent held")
 			}
+		}
+		if err := s.agentStanding(ctx, c.ID); err != nil {
+			if errors.Is(err, authz.ErrAgentNotInStanding) {
+				return deny(conduit.CloseUnauthenticated, "agent not in good standing")
+			}
+			return unavailable("agent standing lookup failed")
 		}
 		return conduitRelayVerdict{verdict: conduitAuthzAllowed}
 	case registry.PrincipalBroker:
@@ -216,7 +238,7 @@ func (s *Server) relayUserIdentity(ctx context.Context, c conduitAdmissionClaims
 		return nil, conduitAuthzDenied, "access token owner does not match"
 	}
 	boundary := TokenBoundary{Kind: BoundaryKind(tok.BoundaryKind), ProjectID: tok.ProjectID}
-	return NewScopedUserIdentityWithBoundary(base, boundary, tok.Scopes, tok.ID, tok.NormalizedCeiling()), conduitAuthzAllowed, ""
+	return NewScopedUserIdentityWithBoundary(base, boundary, tok.Scopes, tok.ID, s.effectiveUATCeiling(tok)), conduitAuthzAllowed, ""
 }
 
 // writeRelayDenied answers an operation whose re-check denied the session:
@@ -398,6 +420,9 @@ func (s *Server) hubRelaySessionRecheck(w http.ResponseWriter, r *http.Request, 
 				break
 			}
 			res.OK = true
+			if c.Kind == registry.PrincipalAgent {
+				s.maybeScheduleHeldMessageRedriveIfConnected(c.ID)
+			}
 			// Re-issued only while the credential itself is valid.
 			if admissionHalfLifeLeft(c, now) && (c.CredentialExpiry == 0 || now.Unix() < c.CredentialExpiry) {
 				if tok, err := s.reissueAdmissionToken(c, time.Time{}, now); err == nil {

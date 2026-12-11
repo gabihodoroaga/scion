@@ -39,7 +39,7 @@
  */
 
 import { LitElement, html, css, nothing } from 'lit';
-import { customElement, state } from 'lit/decorators.js';
+import { customElement, property, state } from 'lit/decorators.js';
 
 import { apiFetch, extractApiError } from '../../client/api.js';
 import { visibleInterval } from '../../client/visible-interval.js';
@@ -124,6 +124,10 @@ export interface HealthSummaryLinks {
 
 @customElement('scion-page-health-dashboard')
 export class ScionPageHealthDashboard extends LitElement {
+  /** When true, hides the standalone h1 (used inside Monitoring tabs). */
+  @property({ type: Boolean })
+  embedded = false;
+
   @state()
   private loading = true;
 
@@ -251,7 +255,7 @@ export class ScionPageHealthDashboard extends LitElement {
       .refresh-btn {
         background: none;
         border: 1px solid var(--scion-border);
-        border-radius: 0.375rem;
+        border-radius: calc(var(--scion-radius) * 0.75);
         padding: 0.25rem 0.5rem;
         font-size: 0.75rem;
         cursor: pointer;
@@ -308,7 +312,7 @@ export class ScionPageHealthDashboard extends LitElement {
       .error-banner {
         margin-bottom: 1rem;
         padding: 0.75rem;
-        border-radius: 0.375rem;
+        border-radius: calc(var(--scion-radius) * 0.75);
         font-size: 0.875rem;
         background: var(--scion-badge-danger-bg);
         color: var(--scion-badge-danger-text);
@@ -419,7 +423,7 @@ export class ScionPageHealthDashboard extends LitElement {
     return html`
       <div class="header">
         <div class="header-left">
-          <h1>Health Dashboard</h1>
+          ${this.embedded ? nothing : html`<h1>Health Dashboard</h1>`}
           <span class="pill overall-status tone-${healthTone(d.status)}" data-role="overall-status">
             <span class="dot" aria-hidden="true"></span>${d.status || 'unknown'}
           </span>

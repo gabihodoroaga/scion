@@ -31,18 +31,26 @@ const (
 	projectSubRouteInjectedSkills    projectSubRouteKind = "injected-skills"
 	projectSubRouteGCPServiceAccount projectSubRouteKind = "gcp-service-accounts"
 	projectSubRouteMessageLogs       projectSubRouteKind = "message-logs"
-	projectSubRouteBroadcast         projectSubRouteKind = "broadcast"
 	projectSubRouteSchedules         projectSubRouteKind = "schedules"
+	projectSubRouteTriggers          projectSubRouteKind = "triggers"
 	projectSubRouteMetrics           projectSubRouteKind = "metrics"
 	projectSubRoutePreStartHooks     projectSubRouteKind = "pre-start-hooks"
 	projectSubRouteSettings          projectSubRouteKind = "settings"
 	projectSubRouteMessagingPolicy   projectSubRouteKind = "messaging-policy"
+	projectSubRouteMessagePolicies   projectSubRouteKind = "message-policies"
 	projectSubRouteTemplate          projectSubRouteKind = "template"
 	projectSubRouteCatalogImport     projectSubRouteKind = "catalog-import"
 	projectSubRouteWorkspace         projectSubRouteKind = "workspace"
 	projectSubRouteGitHub            projectSubRouteKind = "github"
+	projectSubRouteJira              projectSubRouteKind = "jira"
 	projectSubRouteVisitors          projectSubRouteKind = "visitors"
 	projectSubRouteLeave             projectSubRouteKind = "leave"
+	projectSubRouteDecisions         projectSubRouteKind = "decisions"
+	projectSubRouteTriggerSources    projectSubRouteKind = "trigger-sources"
+	projectSubRouteSystemOne         projectSubRouteKind = "system-one"
+	projectSubRouteUsage             projectSubRouteKind = "usage"
+	projectSubRouteGit               projectSubRouteKind = "git"
+	projectSubRouteApp               projectSubRouteKind = "app"
 )
 
 // projectSubRouteTable lists every first path segment after
@@ -62,27 +70,45 @@ var projectSubRouteTable = map[string]projectSubRouteKind{
 	"injected-skills":          projectSubRouteInjectedSkills,
 	"gcp-service-accounts":     projectSubRouteGCPServiceAccount,
 	"message-logs":             projectSubRouteMessageLogs,
-	"broadcast":                projectSubRouteBroadcast,
 	"scheduled-events":         projectSubRouteSchedules,
 	"schedules":                projectSubRouteSchedules,
+	"triggers":                 projectSubRouteTriggers,
+	"trigger-events":           projectSubRouteTriggers,
+	"trigger-fires":            projectSubRouteTriggers,
+	"webhook-endpoints":        projectSubRouteTriggers,
+	"rule-proposals":           projectSubRouteTriggers,
 	"metrics-summary":          projectSubRouteMetrics,
 	"metrics":                  projectSubRouteMetrics,
 	"pre-start-hooks":          projectSubRoutePreStartHooks,
 	"settings":                 projectSubRouteSettings,
 	"messaging-policy":         projectSubRouteMessagingPolicy,
+	"message-policies":         projectSubRouteMessagePolicies,
 	"set-template":             projectSubRouteTemplate,
 	"clone":                    projectSubRouteTemplate,
+	"export":                   projectSubRouteTemplate,
+	"export-inventory":         projectSubRouteTemplate,
+	"import-checklist":         projectSubRouteTemplate,
 	"discover-templates":       projectSubRouteCatalogImport,
 	"discover-harness-configs": projectSubRouteCatalogImport,
 	"import-templates":         projectSubRouteCatalogImport,
 	"import-harness-configs":   projectSubRouteCatalogImport,
 	"workspace":                projectSubRouteWorkspace,
+	"workspace-migrations":     projectSubRouteWorkspace,
+	"github":                   projectSubRouteGitHub,
 	"github-installation":      projectSubRouteGitHub,
 	"github-status":            projectSubRouteGitHub,
 	"github-permissions":       projectSubRouteGitHub,
+	"github-extra-repos":       projectSubRouteGitHub,
 	"git-identity":             projectSubRouteGitHub,
+	"jira":                     projectSubRouteJira,
 	"visitors":                 projectSubRouteVisitors,
 	"leave":                    projectSubRouteLeave,
+	"decisions":                projectSubRouteDecisions,
+	"trigger-sources":          projectSubRouteTriggerSources,
+	"system-one":               projectSubRouteSystemOne,
+	"usage":                    projectSubRouteUsage,
+	"git":                      projectSubRouteGit,
+	"app":                      projectSubRouteApp,
 }
 
 // projectSubRouteListed reports whether subPath (the path after

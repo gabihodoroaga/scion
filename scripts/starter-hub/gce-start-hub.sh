@@ -150,15 +150,62 @@ if [[ -z "$PROJECT_ID" ]]; then
     exit 1
 fi
 
+require_non_service_ssh_user
+
 # IMAGE_REGISTRY (hub-config.sh) is written into settings.yaml (--full) as a
 # quoted YAML string, so it must be a plain registry path. With ENABLE_GKE=true
 # the registry that takes effect must not be a loopback address.
+TRUSTED_PROXIES_LIST=()
+PUBLIC_INGRESS_DISABLED_LIST=()
 if $FULL_DEPLOY; then
     if ! registry_is_valid "${IMAGE_REGISTRY}"; then
         echo "Error: IMAGE_REGISTRY '${IMAGE_REGISTRY}' is not a registry path (for example localhost/scion or us-docker.pkg.dev/<project>/<repo>)." >&2
         exit 1
     fi
     require_gke_reachable_registry
+
+    if [[ -n "${HUB_PUBLIC_INGRESS_URL}" ]]; then
+        if ! public_ingress_url_is_valid "${HUB_PUBLIC_INGRESS_URL}"; then
+            echo "Error: HUB_PUBLIC_INGRESS_URL '${HUB_PUBLIC_INGRESS_URL}' must be an origin-only https:// URL (e.g., https://public.example.com) with no path, query, or whitespace." >&2
+            exit 1
+        fi
+    fi
+
+    if [[ -n "${HUB_PUBLIC_INGRESS_DISABLED_CATEGORIES}" ]]; then
+        if [[ "${HUB_PUBLIC_INGRESS_DISABLED_CATEGORIES}" == *$'\n'* || "${HUB_PUBLIC_INGRESS_DISABLED_CATEGORIES}" == *$'\r'* ]]; then
+            echo "Error: HUB_PUBLIC_INGRESS_DISABLED_CATEGORIES must be a single comma-separated line (newlines are not allowed)." >&2
+            exit 1
+        fi
+        IFS=',' read -r -a _raw_cats <<< "${HUB_PUBLIC_INGRESS_DISABLED_CATEGORIES}"
+        for _cat in "${_raw_cats[@]}"; do
+            _cat="${_cat#"${_cat%%[![:space:]]*}"}"
+            _cat="${_cat%"${_cat##*[![:space:]]}"}"
+            [[ -z "${_cat}" ]] && continue
+            if ! public_ingress_category_is_valid "${_cat}"; then
+                echo "Error: HUB_PUBLIC_INGRESS_DISABLED_CATEGORIES contains invalid category '${_cat}' (expected lowercase identifier such as 'oidc')." >&2
+                exit 1
+            fi
+            PUBLIC_INGRESS_DISABLED_LIST+=("${_cat}")
+        done
+    fi
+
+    if [[ -n "${HUB_TRUSTED_PROXIES}" ]]; then
+        if [[ "${HUB_TRUSTED_PROXIES}" == *$'\n'* || "${HUB_TRUSTED_PROXIES}" == *$'\r'* ]]; then
+            echo "Error: HUB_TRUSTED_PROXIES must be a single comma-separated line (newlines are not allowed)." >&2
+            exit 1
+        fi
+        IFS=',' read -r -a _raw_proxies <<< "${HUB_TRUSTED_PROXIES}"
+        for _proxy in "${_raw_proxies[@]}"; do
+            _proxy="${_proxy#"${_proxy%%[![:space:]]*}"}"
+            _proxy="${_proxy%"${_proxy##*[![:space:]]}"}"
+            [[ -z "${_proxy}" ]] && continue
+            if ! trusted_proxy_entry_is_valid "${_proxy}"; then
+                echo "Error: HUB_TRUSTED_PROXIES contains invalid entry '${_proxy}' (expected IP or CIDR such as '10.128.0.0/20')." >&2
+                exit 1
+            fi
+            TRUSTED_PROXIES_LIST+=("${_proxy}")
+        done
+    fi
 fi
 
 # Compute total steps based on mode
@@ -193,6 +240,27 @@ if $FULL_DEPLOY; then
     else
         ACTIVE_PROFILE="local"
     fi
+    SERVER_EXTRA_YAML=""
+    if (( ${#TRUSTED_PROXIES_LIST[@]} > 0 )); then
+        SERVER_EXTRA_YAML+=$'  trusted_proxies:\n'
+        for _proxy in "${TRUSTED_PROXIES_LIST[@]}"; do
+            SERVER_EXTRA_YAML+="    - \"${_proxy}\""$'\n'
+        done
+    fi
+    if [[ -n "${HUB_PUBLIC_INGRESS_URL}" ]] || (( ${#PUBLIC_INGRESS_DISABLED_LIST[@]} > 0 )); then
+        SERVER_EXTRA_YAML+=$'  hub:\n'
+        SERVER_EXTRA_YAML+=$'    public_ingress:\n'
+        if [[ -n "${HUB_PUBLIC_INGRESS_URL}" ]]; then
+            SERVER_EXTRA_YAML+="      url: \"${HUB_PUBLIC_INGRESS_URL}\""$'\n'
+        fi
+        if (( ${#PUBLIC_INGRESS_DISABLED_LIST[@]} > 0 )); then
+            SERVER_EXTRA_YAML+=$'      disabled_categories:\n'
+            for _cat in "${PUBLIC_INGRESS_DISABLED_LIST[@]}"; do
+                SERVER_EXTRA_YAML+="        - \"${_cat}\""$'\n'
+            done
+        fi
+    fi
+
     cat <<SETTINGS_EOF > "$UPLOAD_DIR/scion-settings.yaml"
 schema_version: "1"
 active_profile: ${ACTIVE_PROFILE}
@@ -201,7 +269,7 @@ active_profile: ${ACTIVE_PROFILE}
 image_registry: "${IMAGE_REGISTRY}"
 server:
   mode: production
-telemetry:
+${SERVER_EXTRA_YAML}telemetry:
   enabled: true
   cloud:
     enabled: true
@@ -232,6 +300,13 @@ SETTINGS_EOF
     if registry_is_loopback "$(effective_image_registry)"; then
         substep "Note: agent images come from $(effective_image_registry) on the VM. This script does not build them; see image-build/README.md, or set SCION_IMAGE_REGISTRY in hub.env."
     fi
+
+    # Merge helper, run right before the file is installed. Uploaded next to
+    # the other config files and lands in /tmp on the instance.
+    cp "${SCRIPT_DIR}/merge-settings.py" "$UPLOAD_DIR/scion-merge-settings.py"
+
+    # Root-owned helper that validates and installs /home/scion/scion/scion.rebuild.
+    cp "${SCRIPT_DIR}/scion-install-rebuild.sh" "$UPLOAD_DIR/scion-install-rebuild.sh"
 
     # systemd service file, rendered from scion-hub.service.tmpl. Rebuild
     # from git compares the installed unit against that template, so the
@@ -264,7 +339,7 @@ EOF
     # Upload all config files to /tmp/ on the instance; they are placed into
     # their final locations at the start of the main remote SSH session.
     substep "Uploading files to instance..."
-    gcloud compute scp "$UPLOAD_DIR"/* "${INSTANCE_NAME}:/tmp/" --zone="${ZONE}"
+    gcloud compute scp "$UPLOAD_DIR"/* "${SSH_TARGET}:/tmp/" --zone="${ZONE}"
 
     substep "Files uploaded to instance"
 fi
@@ -290,12 +365,60 @@ if $FULL_DEPLOY; then
     # Place uploaded config files
     echo ""
     echo "==> Placing config files..."
+    MERGED_SETTINGS=""
+    cleanup_uploaded_settings() {
+        sudo rm -f /tmp/scion-settings.yaml /tmp/scion-merge-settings.py
+        if [ -n "${MERGED_SETTINGS:-}" ]; then
+            sudo rm -f "$MERGED_SETTINGS"
+        fi
+    }
+    trap cleanup_uploaded_settings EXIT
     sudo mkdir -p /home/scion/.scion
     sudo chown scion:scion /home/scion/.scion
     '"${PLACE_HUB_ENV}"'
-    sudo mv /tmp/scion-settings.yaml /home/scion/.scion/settings.yaml
-    sudo chown scion:scion /home/scion/.scion/settings.yaml
-    echo "  -> Installed settings.yaml"
+    # The settings.yaml generated above only holds the keys this script manages.
+    # Installing it over an existing file silently drops everything else, so on
+    # an update merge into the existing file and keep sections we do not own
+    # (broker plugin config, message_broker, ...). --reset-db and fresh
+    # instances start from the generated file (with a 0600 backup on --reset-db).
+    SETTINGS_PATH=/home/scion/.scion/settings.yaml
+    if [ "$RESET_DB" != "true" ] && sudo test -s "$SETTINGS_PATH"; then
+        if ! sudo python3 -c "import yaml" >/dev/null 2>&1; then
+            echo "  -> Installing python3-yaml for the settings merge..."
+            sudo apt-get update -qq || true
+            sudo apt-get install -y -qq python3-yaml || true
+        fi
+        if ! sudo python3 -c "import yaml" >/dev/null 2>&1; then
+            cleanup_uploaded_settings
+            echo "  -> WARNING: settings.yaml NOT updated (merge failed: python3-yaml is not installed and could not be installed); fix and re-run" >&2
+            exit 1
+        fi
+        MERGED_SETTINGS=$(sudo mktemp "${SETTINGS_PATH}.XXXXXX")
+        if MERGE_OUT=$(sudo python3 /tmp/scion-merge-settings.py "$SETTINGS_PATH" /tmp/scion-settings.yaml "$MERGED_SETTINGS" 2>&1); then
+            if [ -n "$MERGE_OUT" ]; then
+                echo "  -> $MERGE_OUT"
+            fi
+            sudo chmod 0600 "$MERGED_SETTINGS"
+            sudo chown scion:scion "$MERGED_SETTINGS"
+            sudo mv -f "$MERGED_SETTINGS" "$SETTINGS_PATH"
+            MERGED_SETTINGS=""
+            echo "  -> Merged and installed settings.yaml"
+        else
+            cleanup_uploaded_settings
+            MERGED_SETTINGS=""
+            echo "  -> WARNING: settings.yaml NOT updated (merge failed: ${MERGE_OUT:-unknown error}); fix and re-run" >&2
+            exit 1
+        fi
+    else
+        if [ "$RESET_DB" = "true" ] && sudo test -s "$SETTINGS_PATH"; then
+            BACKUP_PATH="${SETTINGS_PATH}.bak.$(date +%s)"
+            sudo install -m 0600 -o scion -g scion "$SETTINGS_PATH" "$BACKUP_PATH"
+            echo "  -> Backed up existing settings.yaml to ${BACKUP_PATH} (--reset-db)"
+        fi
+        sudo install -m 0600 -o scion -g scion /tmp/scion-settings.yaml "$SETTINGS_PATH"
+        echo "  -> Installed settings.yaml"
+    fi
+    cleanup_uploaded_settings
 
     # Ensure all build/runtime dependencies are present (cloud-init may have failed or not finished)
     NEED_APT_UPDATE=false
@@ -319,7 +442,7 @@ if $FULL_DEPLOY; then
     fi
     if [ ! -d /usr/local/go ]; then
         echo "  -> Installing Go..."
-        curl -L https://go.dev/dl/go1.26.1.linux-amd64.tar.gz -o /tmp/go.tar.gz
+        curl -L https://go.dev/dl/go1.26.11.linux-amd64.tar.gz -o /tmp/go.tar.gz
         sudo tar -C /usr/local -xzf /tmp/go.tar.gz
         sudo ln -sf /usr/local/go/bin/go /usr/bin/go
         sudo ln -sf /usr/local/go/bin/gofmt /usr/bin/gofmt
@@ -371,33 +494,57 @@ FULL_POST_INSTALL_COMMANDS=""
 if $FULL_DEPLOY; then
     # shellcheck disable=SC2016 # remote script: $vars must expand on the remote host, not locally
     FULL_POST_INSTALL_COMMANDS='
-    # Update systemd unit file if changed
+    # Update systemd unit file if changed (or if ownership/mode drifted from root:root 0644)
     echo ""
     echo "==> Installing infrastructure config..."
     if ! diff -q /tmp/scion-hub.service /etc/systemd/system/scion-hub.service >/dev/null 2>&1; then
-        sudo mv /tmp/scion-hub.service /etc/systemd/system/scion-hub.service
+        sudo install -o root -g root -m 0644 /tmp/scion-hub.service /etc/systemd/system/scion-hub.service
+        rm -f /tmp/scion-hub.service
         echo "  -> Systemd unit file updated, reloading daemon..."
         sudo systemctl daemon-reload
+    elif [ "$(sudo stat -c "%u:%g:%a" /etc/systemd/system/scion-hub.service 2>/dev/null || true)" != "0:0:644" ]; then
+        sudo install -o root -g root -m 0644 /tmp/scion-hub.service /etc/systemd/system/scion-hub.service
+        rm -f /tmp/scion-hub.service
+        echo "  -> Systemd unit file ownership/permissions repaired (root:root 0644)"
     else
+        rm -f /tmp/scion-hub.service
         echo "  -> Systemd unit file unchanged"
     fi
 
-    # Install sudoers rules for the "Rebuild Server from Git" maintenance task.
+    # Install the root-owned rebuild helper and sudoers rules for the
+    # "Rebuild Server from Git" and binary update maintenance tasks.
+    # Invariant: scion-hub.service runs as User=scion and must never run as root.
     # The scion service user needs elevated privileges for two operations:
-    #   1. Installing the rebuilt binary into /usr/local/bin/
+    #   1. Installing the rebuilt binary into /usr/local/bin/scion via a
+    #      root-owned helper that validates the source is a regular, non-symlink
+    #      file owned by scion before copying it
     #   2. Restarting the scion-hub systemd service
     # Each rule is scoped to the exact command used by the executor.
+    REBUILD_HELPER="/usr/local/libexec/scion/scion-install-rebuild.sh"
+    sudo install -d -m 0755 -o root -g root /usr/local/libexec/scion
+    if ! diff -q /tmp/scion-install-rebuild.sh "$REBUILD_HELPER" >/dev/null 2>&1; then
+        sudo install -m 0755 -o root -g root /tmp/scion-install-rebuild.sh "$REBUILD_HELPER"
+        echo "  -> Rebuild install helper installed at ${REBUILD_HELPER}"
+    else
+        echo "  -> Rebuild install helper unchanged"
+    fi
+    sudo rm -f /tmp/scion-install-rebuild.sh
+
     SUDOERS_RULE="/etc/sudoers.d/scion-rebuild-server"
     cat > /tmp/scion-rebuild-server <<SUDOERS_EOF
 # Scion rebuild-server maintenance task privileges.
-scion ALL=(root) NOPASSWD: /usr/bin/install -m 755 /home/scion/scion/scion.rebuild /usr/local/bin/scion
+scion ALL=(root) NOPASSWD: /usr/local/libexec/scion/scion-install-rebuild.sh ""
 scion ALL=(root) NOPASSWD: /usr/bin/systemctl restart scion-hub
 scion ALL=(root) NOPASSWD: /usr/bin/systemctl restart --no-block scion-hub
 SUDOERS_EOF
-    if ! diff -q /tmp/scion-rebuild-server "$SUDOERS_RULE" >/dev/null 2>&1; then
-        sudo install -m 440 -o root -g root /tmp/scion-rebuild-server "$SUDOERS_RULE"
+    if ! sudo diff -q /tmp/scion-rebuild-server "$SUDOERS_RULE" >/dev/null 2>&1; then
+        sudo install -o root -g root -m 0440 /tmp/scion-rebuild-server "$SUDOERS_RULE"
         rm -f /tmp/scion-rebuild-server
         echo "  -> Sudoers rules installed (scion user can install binary and restart service)"
+    elif [ "$(sudo stat -c "%u:%g:%a" "$SUDOERS_RULE" 2>/dev/null || true)" != "0:0:440" ]; then
+        sudo install -o root -g root -m 0440 /tmp/scion-rebuild-server "$SUDOERS_RULE"
+        rm -f /tmp/scion-rebuild-server
+        echo "  -> Sudoers rules ownership/permissions repaired (root:root 0440)"
     else
         rm -f /tmp/scion-rebuild-server
         echo "  -> Sudoers rules unchanged"
@@ -448,8 +595,10 @@ fi
 
 step "Remote: pull, build, restart..."
 
+CHECK_PERMS_SCRIPT="$(cat "${SCRIPT_DIR}/check-install-perms.sh")"
+
 # shellcheck disable=SC2016 # remote script: $vars must expand on the remote host, not locally
-gcloud compute ssh "${INSTANCE_NAME}" --zone="${ZONE}" --command '
+gcloud compute ssh "${SSH_TARGET}" --zone="${ZONE}" --command '
     set -euo pipefail
     RESET_DB='"${RESET_DB}"'
     FULL_DEPLOY='"${FULL_DEPLOY}"'
@@ -512,12 +661,36 @@ gcloud compute ssh "${INSTANCE_NAME}" --zone="${ZONE}" --command '
         echo "  -> Database deleted"
     fi
 
-    # Install binary
+    # Install binary as root:root 0755 (not writable by the scion service user)
     echo "  -> Installing binary..."
-    sudo mv /home/scion/scion/scion /usr/local/bin/scion
-    sudo chmod +x /usr/local/bin/scion
+    sudo install -o root -g root -m 0755 /home/scion/scion/scion /usr/local/bin/scion
+    sudo rm -f /home/scion/scion/scion
 
     '"${FULL_POST_INSTALL_COMMANDS}"'
+
+    # Repair drifted ownership/mode on the systemd unit file on every run
+    # (existing VMs provisioned before install -o root -g root may still have
+    # an operator-owned scion-hub.service left by the old sudo mv). Do not
+    # follow symlinks here; let check-install-perms.sh reject a symlinked unit.
+    if [ -f /etc/systemd/system/scion-hub.service ] && [ ! -L /etc/systemd/system/scion-hub.service ] && \
+       [ "$(sudo stat -c "%u:%g:%a" /etc/systemd/system/scion-hub.service 2>/dev/null || true)" != "0:0:644" ]; then
+        sudo chown root:root /etc/systemd/system/scion-hub.service
+        sudo chmod 0644 /etc/systemd/system/scion-hub.service
+        echo "  -> Systemd unit file ownership/permissions repaired (root:root 0644)"
+    fi
+
+    # Verify installed binary, systemd unit, sudoers drop-in, and every command
+    # and destination path in the sudoers rules (plus all parent directories)
+    # before starting the service. Refuses to continue on any failure.
+    echo ""
+    echo "==> Verifying installed binary, unit, and sudoers permissions..."
+    CHECK_PERMS_ARGS=()
+    if [ "$FULL_DEPLOY" = "true" ]; then
+        CHECK_PERMS_ARGS+=(--require-sudoers)
+    fi
+    sudo bash -s -- ${CHECK_PERMS_ARGS[@]+"${CHECK_PERMS_ARGS[@]}"} <<'\''SCION_CHECK_INSTALL_PERMS_EOF'\''
+'"${CHECK_PERMS_SCRIPT}"'
+SCION_CHECK_INSTALL_PERMS_EOF
 
     # Start service
     echo ""

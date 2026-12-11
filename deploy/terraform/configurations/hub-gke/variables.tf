@@ -55,6 +55,13 @@ variable "hostname" {
   type        = string
 }
 
+variable "public_ingress_hostname" {
+  description = "Optional non-IAP public ingress hostname for webhooks, OIDC discovery/JWKS, and health probes (e.g. public.example.com). Empty (the default) creates no public ingress backend or URL map rule and leaves chart_values unchanged."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
 variable "hub_image_digest" {
   description = "Digest of the hub-gke image (image-build/cloudbuild-hub-gke.yaml) in the shared Artifact Registry repo, as <repo>/scion-hub-gke@<digest>. Required, with no default: a digest exists only in the registry it was pushed to, so each operator sets the digest of their own build. Pinned by digest only: no tag, never latest. Change this to roll a new hub build."
   type        = string
@@ -106,6 +113,13 @@ variable "enable_http_redirect" {
   default     = true
 }
 
+variable "create_health_check_firewall" {
+  description = "Opt-in fallback. Creates a per-hub health-check firewall rule (<hub_name>-hub-allow-lb-hc). Defaults to false because configurations/shared-infra owns one shared rule (<shared_prefix>-allow-lb-hc) for all GKE hubs. Set true only temporarily if you must apply this hub before applying shared-infra; see README.md, \"Health-check firewall\"."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
 variable "nfs_uid" {
   description = "uid that owns this hub's NFS export (agent-runtime-k8s chowns it) and that the hub process runs as (hub-gke's hub_run_as_uid). One variable for both, because the hub writes workspaces that agents later read."
   type        = number
@@ -123,6 +137,25 @@ variable "nfs_subpath_root" {
   default = "projects"
 }
 
+variable "nfs_homes" {
+  description = "Agent home storage backend: \"local\" (default) or \"nfs\"."
+  type        = string
+  default     = "local"
+  nullable    = false
+}
+
+variable "nfs_homes_options" {
+  description = "Operational knobs for NFS agent homes (used only when nfs_homes is \"nfs\")."
+  type = object({
+    leaf                     = optional(string, "")
+    stop_grace_seconds       = optional(number, 0)
+    termination_wait_seconds = optional(number, 0)
+    skeleton_max_bytes       = optional(number, 0)
+  })
+  default  = {}
+  nullable = false
+}
+
 variable "nfs_capacity" {
   description = "Advertised PV/PVC capacity (bookkeeping only; Filestore Basic doesn't enforce per-subdirectory quotas)."
   type        = string
@@ -130,7 +163,7 @@ variable "nfs_capacity" {
 }
 
 variable "test_identities_enabled" {
-  description = "Sets the chart's hub.testIdentities.enabled, which lets the hub issue test identities. For test hubs only. Default false leaves the chart value unset (the chart's default is false). Unrelated to test login, which the chart does not offer."
+  description = "Sets the chart's hub.hubClass = \"test\" and hub.testIdentities.enabled = true, which lets the hub issue test identities. For test hubs only. Default false leaves both chart values unset (the chart's defaults are \"\" and false). Unrelated to test login, which the chart does not offer."
   type        = bool
   default     = false
   nullable    = false
@@ -155,4 +188,78 @@ variable "test_runner" {
   })
   default  = {}
   nullable = false
+}
+
+# --- High Availability & Separate Conduit Relay ---
+
+variable "hub_replica_count" {
+  description = "Number of Hub replicas (default 1; set >= 2 for multi-replica HA). Above 1, Terraform provisions a per-hub internal TLS CA and certificate Secret for the Conduit hop."
+  type        = number
+  default     = 1
+  nullable    = false
+
+  validation {
+    condition     = var.hub_replica_count >= 1 && floor(var.hub_replica_count) == var.hub_replica_count
+    error_message = "hub_replica_count must be an integer >= 1."
+  }
+}
+
+variable "conduit_relay_mode" {
+  description = "Conduit relay topology: \"in_process\" (default; each Hub pod runs its own relay) or \"external\" (separate --role relay Deployment with HMAC peer auth, internal TLS hop and dedicated <hub_name>-relay GSA/KSA)."
+  type        = string
+  default     = "in_process"
+  nullable    = false
+
+  validation {
+    condition     = contains(["in_process", "external"], var.conduit_relay_mode)
+    error_message = "conduit_relay_mode must be \"in_process\" or \"external\"."
+  }
+}
+
+variable "relay_replica_count" {
+  description = "Number of separate Conduit Relay replicas when conduit_relay_mode is \"external\"."
+  type        = number
+  default     = 2
+  nullable    = false
+
+  validation {
+    condition     = var.relay_replica_count >= 1 && floor(var.relay_replica_count) == var.relay_replica_count
+    error_message = "relay_replica_count must be an integer >= 1."
+  }
+}
+
+variable "enable_hub_pdb" {
+  description = "Enable the Hub Deployment's PodDisruptionBudget (hub.pdb.enabled). Requires hub_replica_count >= 2."
+  type        = bool
+  default     = false
+  nullable    = false
+
+  validation {
+    condition     = !var.enable_hub_pdb || var.hub_replica_count >= 2
+    error_message = "enable_hub_pdb = true requires hub_replica_count >= 2."
+  }
+}
+
+variable "enable_relay_pdb" {
+  description = "Enable the Conduit Relay Deployment's PodDisruptionBudget when conduit_relay_mode is \"external\" (relay.pdb.enabled). Requires conduit_relay_mode = \"external\" and relay_replica_count >= 2."
+  type        = bool
+  default     = false
+  nullable    = false
+
+  validation {
+    condition     = !var.enable_relay_pdb || (var.conduit_relay_mode == "external" && var.relay_replica_count >= 2)
+    error_message = "enable_relay_pdb = true requires conduit_relay_mode = \"external\" and relay_replica_count >= 2."
+  }
+}
+
+variable "enable_relay_db_user" {
+  description = "Create a dedicated Cloud SQL user \"<hub_name>-relay\" and wire it to separate Conduit Relay pods when conduit_relay_mode is \"external\". The chart also sets server.database.relay_role on the Hub so Hub schema migration applies the least-privilege PostgreSQL table grants automatically on first boot and every upgrade. google_sql_user.relay sets deletion_policy = \"ABANDON\" so turning enable_relay_db_user off (including rolling conduit_relay_mode back to \"in_process\") or destroying the hub does not fail on PostgreSQL's DROP ROLE privilege check; see README.md for the optional REVOKE + DROP ROLE cleanup. Default false reuses the hub's <hub_name> DB user so existing hubs see zero plan diff."
+  type        = bool
+  default     = false
+  nullable    = false
+
+  validation {
+    condition     = !var.enable_relay_db_user || var.conduit_relay_mode == "external"
+    error_message = "enable_relay_db_user = true requires conduit_relay_mode = \"external\" (in_process mode runs no separate relay pods, so a dedicated relay DB user and secrets would go unused)."
+  }
 }

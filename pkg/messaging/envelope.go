@@ -15,33 +15,37 @@
 package messaging
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 )
 
 // ---------- MessageKind ----------
 
-// MessageKind distinguishes text from lifecycle events.
+// MessageKind distinguishes text, lifecycle events, and chat reactions.
 type MessageKind string
 
 const (
-	KindText  MessageKind = "text"
-	KindEvent MessageKind = "event"
+	KindText     MessageKind = "text"
+	KindEvent    MessageKind = "event"
+	KindReaction MessageKind = "reaction"
 )
 
 // validMessageKinds enumerates all accepted MessageKind values.
 var validMessageKinds = map[MessageKind]bool{
-	KindText:  true,
-	KindEvent: true,
+	KindText:     true,
+	KindEvent:    true,
+	KindReaction: true,
 }
 
 // ValidateMessageKind returns an error if k is not a recognised kind.
 func ValidateMessageKind(k MessageKind) error {
 	if !validMessageKinds[k] {
-		return fmt.Errorf("invalid message kind %q: must be one of: text, event", k)
+		return fmt.Errorf("invalid message kind %q: must be one of: text, event, reaction", k)
 	}
 	return nil
 }
@@ -78,28 +82,34 @@ func ValidateTextIntent(i TextIntent) error {
 type EventType string
 
 const (
-	EventAgentStateChanged EventType = "agent.state-changed"
-	EventAgentInputNeeded  EventType = "agent.input-needed"
-	EventDeliveryFailed    EventType = "delivery.failed"
-	EventScheduleFired     EventType = "schedule.fired"
-	EventPortExposed       EventType = "port.exposed"
-	EventArtifactReview    EventType = "artifact.review"
+	EventAgentStateChanged            EventType = "agent.state-changed"
+	EventAgentInputNeeded             EventType = "agent.input-needed"
+	EventDeliveryFailed               EventType = "delivery.failed"
+	EventScheduleFired                EventType = "schedule.fired"
+	EventPortExposed                  EventType = "port.exposed"
+	EventArtifactReview               EventType = "artifact.review"
+	EventArtifactOwnershipTransferred EventType = "artifact.ownership-transferred"
+	EventWebhookReceived              EventType = "webhook.received"
+	EventTriggerFired                 EventType = "trigger.fired"
 )
 
 // validEventTypes enumerates all accepted EventType values.
 var validEventTypes = map[EventType]bool{
-	EventAgentStateChanged: true,
-	EventAgentInputNeeded:  true,
-	EventDeliveryFailed:    true,
-	EventScheduleFired:     true,
-	EventPortExposed:       true,
-	EventArtifactReview:    true,
+	EventAgentStateChanged:            true,
+	EventAgentInputNeeded:             true,
+	EventDeliveryFailed:               true,
+	EventScheduleFired:                true,
+	EventPortExposed:                  true,
+	EventArtifactReview:               true,
+	EventArtifactOwnershipTransferred: true,
+	EventWebhookReceived:              true,
+	EventTriggerFired:                 true,
 }
 
 // ValidateEventType returns an error if t is not a recognised event type.
 func ValidateEventType(t EventType) error {
 	if !validEventTypes[t] {
-		return fmt.Errorf("invalid event type %q: must be one of: agent.state-changed, agent.input-needed, delivery.failed, schedule.fired, port.exposed, artifact.review", t)
+		return fmt.Errorf("invalid event type %q: must be one of: agent.state-changed, agent.input-needed, delivery.failed, schedule.fired, port.exposed, artifact.review, artifact.ownership-transferred, webhook.received, trigger.fired", t)
 	}
 	return nil
 }
@@ -218,6 +228,147 @@ func ValidateDeliveryState(s DeliveryState) error {
 
 // ---------- EventBody ----------
 
+// MaxExternalPayloadInlineBytes bounds inline external payload content carried
+// in the agent delivery envelope (16 KiB, §8.3). Larger payloads are truncated
+// to valid UTF-8 on a rune boundary with Truncated=true.
+const MaxExternalPayloadInlineBytes = 16 * 1024
+
+// EventSource identifies the source of an event in an EventBody (§8.3).
+type EventSource struct {
+	Kind string `json:"kind"`
+	ID   string `json:"id"`
+	Name string `json:"name,omitempty"`
+}
+
+// EventTriggerRef identifies the trigger definition that delivered an event (§8.3).
+type EventTriggerRef struct {
+	ID   string `json:"id"`
+	Name string `json:"name,omitempty"`
+}
+
+// EventScheduleRef identifies the schedule that delivered a schedule.fired event (§8.3, §8.4).
+type EventScheduleRef struct {
+	ID      string `json:"id,omitempty"`
+	Name    string `json:"name,omitempty"`
+	EventID string `json:"event_id,omitempty"`
+	FireAt  string `json:"fire_at,omitempty"`
+}
+
+// EventReplyTo identifies the originating chat conversation, optional thread,
+// and message projected from a chat trigger event's stored facts snapshot so
+// the recipient agent can reply through normal messaging (T1, #10796).
+type EventReplyTo struct {
+	ConversationID string `json:"conversation_id"`
+	ThreadID       string `json:"thread_id,omitempty"`
+	MessageID      string `json:"message_id"`
+}
+
+// Canonical integrity-verification labels for ExternalPayload.Verified (§8.1a, §8.3; Stage 3 §4.3).
+const (
+	ExternalVerifiedScionV1                   = "scion-v1"
+	ExternalVerifiedHubToken                  = "hub-token"
+	ExternalVerifiedGitHubV1                  = "github-v1"
+	ExternalVerifiedStripeV1                  = "stripe-v1"
+	ExternalVerifiedHMACSHA256Body            = "hmac-sha256-body"
+	ExternalVerifiedGitHubHMACSHA256Projected = "github-hmac-sha256+projected"
+	ExternalVerifiedJiraHMACSHA256            = "jira-hmac-sha256"
+	ExternalVerifiedUnverified                = "unverified"
+)
+
+// ChatHistoryEntry is one preceding conversation message carried in
+// ExternalPayload.History for chat-source triggers (ptone/scion#10794, H1).
+// Carries trigger_chat-scope fields only: no message_id and no principal IDs.
+type ChatHistoryEntry struct {
+	SenderKind  string   `json:"sender_kind"`
+	SenderSlug  string   `json:"sender_slug"`
+	CreatedAt   string   `json:"created_at"`
+	Body        string   `json:"body"`
+	Attachments []string `json:"attachments,omitempty"`
+}
+
+// ExternalPayload carries integrity-verified external data inside an EventBody (§8.3).
+type ExternalPayload struct {
+	Verified            string              `json:"verified"`
+	Truncated           bool                `json:"truncated,omitempty"`
+	Bytes               int                 `json:"bytes"`
+	JSON                json.RawMessage     `json:"json,omitempty"`
+	Text                string              `json:"text,omitempty"`
+	History             *[]ChatHistoryEntry `json:"history,omitempty"`
+	HistoryOmittedCount int                 `json:"history_omitted_count,omitempty"`
+}
+
+// NewExternalPayload constructs an ExternalPayload capped at
+// MaxExternalPayloadInlineBytes (16 KiB). Bodies <= 16 KiB that are valid JSON
+// are carried in JSON; bodies > 16 KiB set Truncated=true and carry the first
+// 16 KiB cut on a valid UTF-8 rune boundary in Text.
+func NewExternalPayload(verified string, body []byte) *ExternalPayload {
+	ext := &ExternalPayload{
+		Verified: verified,
+		Bytes:    len(body),
+	}
+	if len(body) == 0 {
+		return ext
+	}
+	if len(body) <= MaxExternalPayloadInlineBytes {
+		if json.Valid(body) {
+			cp := make(json.RawMessage, len(body))
+			copy(cp, body)
+			ext.JSON = cp
+			return ext
+		}
+		ext.Text = truncateUTF8Bytes(body, MaxExternalPayloadInlineBytes)
+		return ext
+	}
+	ext.Truncated = true
+	ext.Text = truncateUTF8Bytes(body, MaxExternalPayloadInlineBytes)
+	return ext
+}
+
+// NewTruncatedExternalPayload constructs an ExternalPayload for an overflow
+// body stored out of line (§8): Truncated is always true, Bytes records the
+// full original payload size (N), and Text carries up to the first 16 KiB
+// (MaxExternalPayloadInlineBytes) cut on a valid UTF-8 rune boundary.
+func NewTruncatedExternalPayload(verified string, prefix []byte, totalBytes int) *ExternalPayload {
+	if totalBytes < len(prefix) {
+		totalBytes = len(prefix)
+	}
+	return &ExternalPayload{
+		Verified:  verified,
+		Truncated: true,
+		Bytes:     totalBytes,
+		Text:      truncateUTF8Bytes(prefix, MaxExternalPayloadInlineBytes),
+	}
+}
+
+func truncateUTF8Bytes(b []byte, maxBytes int) string {
+	if maxBytes <= 0 || len(b) == 0 {
+		return ""
+	}
+	if len(b) <= maxBytes && utf8.Valid(b) {
+		return string(b)
+	}
+	limit := len(b)
+	if limit > maxBytes {
+		limit = maxBytes
+		start := limit - 1
+		for start > 0 && limit-start < utf8.UTFMax && !utf8.RuneStart(b[start]) {
+			start--
+		}
+		if r, width := utf8.DecodeRune(b[start:limit]); r == utf8.RuneError && width == 1 && b[start] >= utf8.RuneSelf {
+			limit = start
+		}
+	}
+	s := string(b[:limit])
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "\uFFFD")
+		for len(s) > maxBytes {
+			_, size := utf8.DecodeLastRuneInString(s)
+			s = s[:len(s)-size]
+		}
+	}
+	return s
+}
+
 // EventBody carries the payload for an event-kind message.
 type EventBody struct {
 	Type    EventType `json:"type"`
@@ -225,6 +376,20 @@ type EventBody struct {
 	Status  string    `json:"status,omitempty"`  // e.g. "COMPLETED"
 	Reason  string    `json:"reason,omitempty"`  // for delivery.failed
 	URL     string    `json:"url,omitempty"`     // for port.exposed
+
+	// Additive Stage 1 / Stage 2 / Stage 3 trigger and schedule event fields (§8.3, S2 §5.4, §5.7, Stage 3 §4.3):
+	EventID       string              `json:"event_id,omitempty"`
+	FireID        string              `json:"fire_id,omitempty"`
+	EventType     string              `json:"event_type,omitempty"`
+	Source        *EventSource        `json:"source,omitempty"`
+	Trigger       *EventTriggerRef    `json:"trigger,omitempty"`
+	Schedule      *EventScheduleRef   `json:"schedule,omitempty"`
+	Attributes    map[string]string   `json:"attributes,omitempty"`
+	Lists         map[string][]string `json:"lists,omitempty"`
+	TemplatedVars []string            `json:"templated_vars,omitempty"`
+	External      *ExternalPayload    `json:"external_payload,omitempty"`
+	Facts         json.RawMessage     `json:"facts,omitempty"`
+	ReplyTo       *EventReplyTo       `json:"reply_to,omitempty"`
 }
 
 // Validate checks that the EventBody has a valid Type.
@@ -299,6 +464,13 @@ func (m *Message) validateStructural() error {
 		}
 		if m.Intent != nil {
 			return fmt.Errorf("event message must not have intent")
+		}
+	case KindReaction:
+		if m.Intent != nil {
+			return fmt.Errorf("reaction message must not have intent")
+		}
+		if m.Event != nil {
+			return fmt.Errorf("reaction message must not have event body")
 		}
 	}
 

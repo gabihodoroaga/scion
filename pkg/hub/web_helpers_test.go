@@ -21,6 +21,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -119,10 +120,11 @@ func newProxyAuthStoreWithRoles() *proxyAuthStore {
 // staticAccessSettings is a test implementation of AccessSettingsProvider
 // with mutable fields for simulating live config changes in tests.
 type staticAccessSettings struct {
-	adminEmails       []string
-	authorizedDomains []string
-	userAccessMode    string
-	defaultUserRole   string
+	adminEmails              []string
+	authorizedDomains        []string
+	userAccessMode           string
+	defaultUserRole          string
+	customDefaultRoleEnabled bool
 }
 
 func newTestWebServer(t *testing.T, cfg WebServerConfig) *WebServer {
@@ -175,10 +177,11 @@ func newDevAuthWebServer(t *testing.T, overrides ...func(*WebServerConfig)) *Web
 	// request.  This mirrors production where the store is always present.
 	devStore := newProxyAuthStore()
 	devStore.users[DevUserID] = &store.User{
-		ID:     DevUserID,
-		Email:  "dev@localhost",
-		Role:   "admin",
-		Status: store.UserStatusActive,
+		ID:          DevUserID,
+		Email:       "dev@localhost",
+		DisplayName: "Development User",
+		Role:        "admin",
+		Status:      store.UserStatusActive,
 	}
 	ws.store = devStore
 
@@ -186,8 +189,8 @@ func newDevAuthWebServer(t *testing.T, overrides ...func(*WebServerConfig)) *Web
 }
 
 // devSignIn signs a browser in to a dev-auth web server the way a user does:
-// it mints a code at the launch endpoint with the dev token, opens the
-// sign-in link, and returns the session cookies the link set.
+// it mints a code at the launch endpoint with the dev token, submits the
+// confirm form at devSignInPath, and returns the session cookies set.
 func devSignIn(t *testing.T, ws *WebServer) []*http.Cookie {
 	t.Helper()
 	h := ws.Handler()
@@ -199,7 +202,11 @@ func devSignIn(t *testing.T, ws *WebServer) []*http.Cookie {
 	var launch devLaunchResponse
 	require.NoError(t, json.Unmarshal(mintRec.Body.Bytes(), &launch))
 
-	signIn := httptest.NewRequest(http.MethodGet, launch.SignInPath, nil)
+	form := url.Values{"code": {launch.Code}, "next": {"/"}}
+	signIn := httptest.NewRequest(http.MethodPost, devSignInPath, strings.NewReader(form.Encode()))
+	signIn.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	signIn.Header.Set("Origin", "http://example.com")
+	signIn.Header.Set("Sec-Fetch-Site", "same-origin")
 	signInRec := httptest.NewRecorder()
 	h.ServeHTTP(signInRec, signIn)
 	require.Equal(t, http.StatusSeeOther, signInRec.Code, signInRec.Body.String())
@@ -265,6 +272,14 @@ func (s *proxyAuthStore) UpdateUserLastLogin(ctx context.Context, id string, tim
 		return err
 	}
 	u.LastLogin = timestamp
+	return nil
+}
+
+func (s *proxyAuthStore) WithTx(_ context.Context, fn func(tx store.Store) error) error {
+	return fn(s)
+}
+
+func (s *proxyAuthStore) LockUserRow(context.Context, string, bool) error {
 	return nil
 }
 
@@ -352,6 +367,9 @@ func (s *staticAccessSettings) DefaultUserRole() string {
 	}
 	return s.defaultUserRole
 }
+func (s *staticAccessSettings) CustomDefaultRoleEnabled() bool {
+	return s.customDefaultRoleEnabled
+}
 
 func (t *mockOAuthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	var body string
@@ -392,11 +410,12 @@ func hubPageHeaderValues(t *testing.T) map[string]string {
 
 // proxiedPageHeaderValues is hubPageHeaderValues for a page served from an
 // agent's port: the hub's own values, except that the untrusted-content
-// Permissions-Policy replaces the web pages' one.
+// Permissions-Policy and Referrer-Policy replace the web pages' ones.
 func proxiedPageHeaderValues(t *testing.T) map[string]string {
 	t.Helper()
 	out := hubPageHeaderValues(t)
 	out["Permissions-Policy"] = untrustedContentPermissionsPolicy
+	out["Referrer-Policy"] = "no-referrer"
 	return out
 }
 

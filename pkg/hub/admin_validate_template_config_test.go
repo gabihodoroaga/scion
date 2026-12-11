@@ -117,3 +117,93 @@ func TestAdminValidateResources_ListsTemplateEnvironmentKeys(t *testing.T) {
 		t.Errorf("project finding = %+v", p)
 	}
 }
+
+func TestAdminValidateResources_ListsTemplateAgentSchemaFindings(t *testing.T) {
+	srv, _ := newCommitTestServer(t, newCommitTestStorage(t))
+	// Seed invalid and unparseable templates while the flag is off.
+	setTemplateValidationExperiment(t, srv, false)
+	invalid := seedCommittedTemplate(t, srv, "schema-bad-tpl", store.TemplateScopeGlobal, "", map[string]string{
+		"scion-agent.yaml": "default_harness_config: claude\nmax_duration: \"2 hours\"\n",
+	})
+	unparsable := seedCommittedTemplate(t, srv, "schema-unparsable-tpl", store.TemplateScopeGlobal, "", map[string]string{
+		"scion-agent.yaml": ": invalid: yaml: [",
+	})
+	seedCommittedTemplate(t, srv, "schema-good-tpl", store.TemplateScopeGlobal, "", map[string]string{
+		"scion-agent.yaml": commitCfgBoth,
+	})
+
+	w := doTemplateRequest(t, srv, http.MethodGet, "/api/v1/admin/validate-resources", "", nil)
+	mustStatus(t, w, http.StatusOK)
+	var resp struct {
+		TemplateConfigFindings []TemplateConfigFinding `json:"templateConfigFindings"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v: %s", err, w.Body.String())
+	}
+
+	byName := map[string]TemplateConfigFinding{}
+	for _, f := range resp.TemplateConfigFindings {
+		if f.Kind == TemplateFindingAgentSchema {
+			byName[f.Template] = f
+		}
+	}
+	if len(byName) != 2 {
+		t.Fatalf("agent_schema findings = %+v, want exactly schema-bad-tpl and schema-unparsable-tpl", resp.TemplateConfigFindings)
+	}
+	badF := byName["schema-bad-tpl"]
+	if badF.TemplateID != invalid.ID || !reflect.DeepEqual(badF.Keys, []string{"max_duration"}) || !strings.Contains(badF.Message, "max_duration") {
+		t.Errorf("schema-bad-tpl finding = %+v", badF)
+	}
+	unpF := byName["schema-unparsable-tpl"]
+	if unpF.TemplateID != unparsable.ID || !strings.Contains(unpF.Message, "failed to parse agent config scion-agent.yaml") {
+		t.Errorf("schema-unparsable-tpl finding = %+v", unpF)
+	}
+}
+
+func TestAdminValidateResources_ReportsLegacyHarnessPreflightFinding(t *testing.T) {
+	srv, s := newCommitTestServer(t, newCommitTestStorage(t))
+	stor := srv.GetStorage()
+	// Seed a pre-existing template directly in store + storage carrying the
+	// removed top-level 'harness:' field (as existed before save-time refusal).
+	content := []byte("harness: claude\n")
+	tmpl := &store.Template{
+		ID:          api.NewUUID(),
+		Name:        "legacy-harness-tpl",
+		Slug:        "legacy-harness-tpl",
+		Scope:       store.TemplateScopeGlobal,
+		Status:      store.TemplateStatusActive,
+		Layout:      store.TemplateLayoutBlobs,
+		StoragePath: "templates/global/legacy-harness-tpl",
+	}
+	hash, _, err := srv.writeTemplateFileBlob(context.Background(), stor, tmpl, content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl.Files = []store.TemplateFile{{Path: "scion-agent.yaml", Size: int64(len(content)), Hash: hash}}
+	if err := s.CreateTemplate(context.Background(), tmpl); err != nil {
+		t.Fatal(err)
+	}
+
+	w := doTemplateRequest(t, srv, http.MethodGet, "/api/v1/admin/validate-resources", "", nil)
+	mustStatus(t, w, http.StatusOK)
+	var resp struct {
+		TemplateConfigFindings []TemplateConfigFinding `json:"templateConfigFindings"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v: %s", err, w.Body.String())
+	}
+	var found *TemplateConfigFinding
+	for i := range resp.TemplateConfigFindings {
+		f := &resp.TemplateConfigFindings[i]
+		if f.Kind == TemplateFindingAgentSchema && f.Template == "legacy-harness-tpl" {
+			found = f
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("expected agent_schema finding for legacy-harness-tpl, got %+v", resp.TemplateConfigFindings)
+	}
+	if !reflect.DeepEqual(found.Keys, []string{"harness"}) || !strings.Contains(found.Message, "'harness' field is no longer supported") {
+		t.Errorf("finding = %+v", found)
+	}
+}

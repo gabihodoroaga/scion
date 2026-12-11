@@ -21,6 +21,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,6 +29,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/scm"
 	"github.com/google/uuid"
 )
 
@@ -174,6 +176,13 @@ func isCompleteShellWord(s string) bool {
 
 // GetGitVersion returns the git version string and the path to the git binary used.
 func GetGitVersion() (string, string, error) {
+	return GetGitVersionContext(context.Background())
+}
+
+// GetGitVersionContext returns the git version string and the path to the git
+// binary used, honoring ctx for cancellation and deadlines. It checks
+// SCION_GIT_BINARY first and otherwise resolves "git" from PATH on every call.
+func GetGitVersionContext(ctx context.Context) (string, string, error) {
 	gitPath := os.Getenv("SCION_GIT_BINARY")
 	if gitPath == "" {
 		var err error
@@ -182,7 +191,7 @@ func GetGitVersion() (string, string, error) {
 			return "", "", err
 		}
 	}
-	cmd := exec.Command(gitPath, "--version")
+	cmd := exec.CommandContext(ctx, gitPath, "--version")
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", gitPath, err
@@ -190,6 +199,11 @@ func GetGitVersion() (string, string, error) {
 	// Output is usually "git version 2.48.0"
 	version := strings.TrimPrefix(strings.TrimSpace(string(output)), "git version ")
 	return version, gitPath, nil
+}
+
+// CheckGitVersionString returns an error if version is less than 2.48.0.
+func CheckGitVersionString(version string) error {
+	return CompareGitVersion(version, 2, 48)
 }
 
 // CheckGitVersion returns an error if the git version is less than 2.48.0.
@@ -202,7 +216,7 @@ func CheckGitVersion() error {
 		return fmt.Errorf("failed to get git version: %w", err)
 	}
 
-	if err := CompareGitVersion(version, 2, 48); err != nil {
+	if err := CheckGitVersionString(version); err != nil {
 		return fmt.Errorf("git version 2.48.0 or newer is required; scion requires worktree support with relative paths (found %s at %s)", version, gitPath)
 	}
 
@@ -669,6 +683,19 @@ func pathResolvedUnderBase(base, candidate string) (ok bool, resolvedCandidate s
 //
 // It reports whether the branch was deleted.
 func RemoveWorktree(base, path, repoRoot, branch string) (bool, error) {
+	return removeWorktree(base, path, repoRoot, branch, false)
+}
+
+// RemoveWorktreeForced is RemoveWorktree for a forced delete (ptone/scion#5597):
+// after the same pre-removal containment validation and directory removal, it
+// removes git's worktree entry with RemoveWorktreeEntryForcedIn so a locked
+// worktree entry does not block removal or branch deletion. Containment checks
+// (ErrPathNotContained) are never bypassed.
+func RemoveWorktreeForced(base, path, repoRoot, branch string) (bool, error) {
+	return removeWorktree(base, path, repoRoot, branch, true)
+}
+
+func removeWorktree(base, path, repoRoot, branch string, force bool) (bool, error) {
 	// Every failure from here through the containment check is a pre-removal
 	// validation failure, not a removal-mechanics failure — none of them have
 	// proven path safe to act on, so all of them wrap ErrPathNotContained
@@ -740,9 +767,15 @@ func RemoveWorktree(base, path, repoRoot, branch string) (bool, error) {
 	// missing or unreadable from this process (ptone/scion#5060). Without a
 	// repository root there is no entry to target, so nothing is done.
 	if repoRoot != "" {
-		Debugf("RemoveWorktree: removing the worktree entry for %s in %s", resolvedPath, repoRoot)
-		if err := RemoveWorktreeEntryIn(repoRoot, resolvedPath); err != nil {
-			slog.Warn("remove worktree: could not remove the worktree entry", "path", resolvedPath, "repo_root", repoRoot, "error", err)
+		Debugf("RemoveWorktree: removing the worktree entry for %s in %s (force=%v)", resolvedPath, repoRoot, force)
+		var entryErr error
+		if force {
+			entryErr = RemoveWorktreeEntryForcedIn(repoRoot, resolvedPath)
+		} else {
+			entryErr = RemoveWorktreeEntryIn(repoRoot, resolvedPath)
+		}
+		if entryErr != nil {
+			slog.Warn("remove worktree: could not remove the worktree entry", "path", resolvedPath, "repo_root", repoRoot, "error", entryErr)
 		}
 	}
 
@@ -906,6 +939,18 @@ func BaseRepoGitCommand(ctx context.Context, repoRoot string, args ...string) (*
 // the same location. Any other failure (for example a locked entry) is
 // returned; callers must not fall back to a repository-wide prune.
 func RemoveWorktreeEntryIn(repoRoot, path string) error {
+	return removeWorktreeEntryIn(repoRoot, path, false)
+}
+
+// RemoveWorktreeEntryForcedIn is RemoveWorktreeEntryIn for a forced delete
+// (ptone/scion#5597): it passes "-f -f" to "git worktree remove" so a locked
+// worktree entry is removed once its directory is gone. All path-containment
+// and missing-directory checks still apply.
+func RemoveWorktreeEntryForcedIn(repoRoot, path string) error {
+	return removeWorktreeEntryIn(repoRoot, path, true)
+}
+
+func removeWorktreeEntryIn(repoRoot, path string, force bool) error {
 	if os.Getenv("SCION_HOST_UID") != "" {
 		return nil
 	}
@@ -914,9 +959,9 @@ func RemoveWorktreeEntryIn(repoRoot, path string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), baseRepoGitTimeout)
 	defer cancel()
-	return RemoveWorktreeEntry(ctx, path, func(ctx context.Context, args ...string) (*exec.Cmd, error) {
+	return removeWorktreeEntry(ctx, path, func(ctx context.Context, args ...string) (*exec.Cmd, error) {
 		return BaseRepoGitCommand(ctx, repoRoot, args...)
-	})
+	}, force)
 }
 
 // RemoveWorktreeEntry is the contract of RemoveWorktreeEntryIn without its
@@ -938,6 +983,16 @@ func RemoveWorktreeEntryIn(repoRoot, path string) error {
 // failure is returned; callers must not fall back to a repository-wide
 // prune.
 func RemoveWorktreeEntry(ctx context.Context, path string, newCmd func(ctx context.Context, args ...string) (*exec.Cmd, error)) error {
+	return removeWorktreeEntry(ctx, path, newCmd, false)
+}
+
+// RemoveWorktreeEntryForced is RemoveWorktreeEntry with "-f -f" so a locked
+// worktree entry is removed once its directory is gone (ptone/scion#5597).
+func RemoveWorktreeEntryForced(ctx context.Context, path string, newCmd func(ctx context.Context, args ...string) (*exec.Cmd, error)) error {
+	return removeWorktreeEntry(ctx, path, newCmd, true)
+}
+
+func removeWorktreeEntry(ctx context.Context, path string, newCmd func(ctx context.Context, args ...string) (*exec.Cmd, error), force bool) error {
 	if path == "" {
 		return nil
 	}
@@ -962,22 +1017,27 @@ func RemoveWorktreeEntry(ctx context.Context, path string, newCmd func(ctx conte
 	if state == resolvedOutside {
 		return fmt.Errorf("worktree entry %s: resolves to a path other than the agent's own directory; left alone", path)
 	}
-	known, err := removeWorktreeEntryAt(ctx, newCmd, path)
+	known, err := removeWorktreeEntryAt(ctx, newCmd, path, force)
 	if err != nil || known {
 		return err
 	}
 	if state != resolvedWithin || resolved == path {
 		return nil
 	}
-	_, err = removeWorktreeEntryAt(ctx, newCmd, resolved)
+	_, err = removeWorktreeEntryAt(ctx, newCmd, resolved, force)
 	return err
 }
 
-// removeWorktreeEntryAt runs "git worktree remove target" through newCmd.
+// removeWorktreeEntryAt runs "git worktree remove [-f -f] -- target" through newCmd.
 // It reports known=false, with no error, when git has no worktree at
 // target.
-func removeWorktreeEntryAt(ctx context.Context, newCmd func(ctx context.Context, args ...string) (*exec.Cmd, error), target string) (known bool, err error) {
-	cmd, err := newCmd(ctx, "worktree", "remove", target)
+func removeWorktreeEntryAt(ctx context.Context, newCmd func(ctx context.Context, args ...string) (*exec.Cmd, error), target string, force bool) (known bool, err error) {
+	args := []string{"worktree", "remove"}
+	if force {
+		args = append(args, "-f", "-f")
+	}
+	args = append(args, "--", target)
+	cmd, err := newCmd(ctx, args...)
 	if err != nil {
 		return true, fmt.Errorf("git worktree remove %s: %w", target, err)
 	}
@@ -1378,6 +1438,7 @@ func ExtractRepoName(remoteURL string) string {
 //   - git@github.com:org/repo.git -> github.com/org/repo
 //   - https://x-access-token:TOKEN@github.com/org/repo.git -> github.com/org/repo
 //   - ssh://git@github.com/org/repo.git -> github.com/org/repo
+//   - ssh://git@gitlab.example.com:2222/org/repo.git -> gitlab.example.com:2222/org/repo
 func NormalizeGitRemote(remote string) string {
 	if remote == "" {
 		return ""
@@ -1386,11 +1447,27 @@ func NormalizeGitRemote(remote string) string {
 	// Lowercase for consistent prefix/suffix matching
 	remote = strings.ToLower(remote)
 
+	// Parse ssh:// URLs with net/url before stripping schemes so that an
+	// authority with a port (ssh://git@host:2222/org/repo.git) is not
+	// misinterpreted as SCP shorthand (git@host:path).
+	if strings.HasPrefix(remote, "ssh://") {
+		if u, err := url.Parse(remote); err == nil && u.Host != "" {
+			remote = strings.ToLower(u.Host + u.EscapedPath())
+			remote = strings.TrimRight(remote, "/")
+			remote = strings.TrimSuffix(remote, ".git")
+			return remote
+		}
+	}
+
 	// Remove protocol prefix
-	remote = strings.TrimPrefix(remote, "https://")
-	remote = strings.TrimPrefix(remote, "http://")
-	remote = strings.TrimPrefix(remote, "ssh://")
-	remote = strings.TrimPrefix(remote, "git://")
+	hasScheme := false
+	for _, scheme := range []string{"https://", "http://", "ssh://", "git://"} {
+		if strings.HasPrefix(remote, scheme) {
+			remote = strings.TrimPrefix(remote, scheme)
+			hasScheme = true
+			break
+		}
+	}
 
 	// Handle SSH shorthand format (git@host:path → host/path). A bracketed
 	// IPv6 host (git@[::1]:path) is split after its closing ']'; one followed
@@ -1400,7 +1477,7 @@ func NormalizeGitRemote(remote string) string {
 	// below, so any '@' in it remains (callers that persist the result refuse
 	// a normalized remote with '@').
 	malformedBracket := false
-	if strings.HasPrefix(remote, "git@") {
+	if !hasScheme && strings.HasPrefix(remote, "git@") {
 		remote = strings.TrimPrefix(remote, "git@")
 		if strings.HasPrefix(remote, "[") {
 			end := strings.Index(remote, "]")
@@ -1587,11 +1664,12 @@ func isHostAndPort(s string) bool {
 }
 
 // ToHTTPSCloneURL converts any git URL to HTTPS clone form with a .git suffix.
-// SSH shorthand and ssh:// URLs are converted; HTTPS URLs are passed through
-// (with .git appended if missing). Azure DevOps URLs (dev.azure.com,
-// visualstudio.com, or paths containing /_git/) are an exception: .git is
-// never appended and is stripped if already present, because ADO encodes the
-// repository via the /_git/<repo> path segment.
+// SSH shorthand and ssh:// URLs are converted (with ssh:// ports dropped, as
+// they belong to the SSH daemon rather than the HTTPS server); HTTPS URLs are
+// passed through (with .git appended if missing). Azure DevOps URLs
+// (dev.azure.com, visualstudio.com, or paths containing /_git/) are an
+// exception: .git is never appended and is stripped if already present,
+// because ADO encodes the repository via the /_git/<repo> path segment.
 func ToHTTPSCloneURL(gitURL string) string {
 	if gitURL == "" {
 		return ""
@@ -1599,18 +1677,36 @@ func ToHTTPSCloneURL(gitURL string) string {
 
 	result := gitURL
 
-	// Strip known schemes
-	for _, scheme := range []string{"https://", "http://", "ssh://", "git://"} {
-		if strings.HasPrefix(strings.ToLower(result), scheme) {
-			result = result[len(scheme):]
-			break
+	// Parse ssh:// URLs with net/url before stripping schemes so that an
+	// authority with a port (ssh://git@host:2222/org/repo.git) is not
+	// misinterpreted as SCP shorthand (git@host:path), and drop the SSH port
+	// since it belongs to the SSH daemon, not the HTTPS server.
+	if strings.HasPrefix(strings.ToLower(result), "ssh://") {
+		if u, err := url.Parse(result); err == nil && u.Hostname() != "" {
+			host := u.Hostname()
+			if strings.Contains(host, ":") {
+				host = "[" + host + "]"
+			}
+			result = host + u.EscapedPath()
+		} else {
+			result = result[len("ssh://"):]
 		}
-	}
+	} else {
+		// Strip known schemes
+		hasScheme := false
+		for _, scheme := range []string{"https://", "http://", "git://"} {
+			if strings.HasPrefix(strings.ToLower(result), scheme) {
+				result = result[len(scheme):]
+				hasScheme = true
+				break
+			}
+		}
 
-	// Handle SSH shorthand: git@host:org/repo
-	if strings.HasPrefix(result, "git@") {
-		result = strings.TrimPrefix(result, "git@")
-		result = strings.Replace(result, ":", "/", 1)
+		// Handle SSH shorthand: git@host:org/repo
+		if !hasScheme && strings.HasPrefix(result, "git@") {
+			result = strings.TrimPrefix(result, "git@")
+			result = strings.Replace(result, ":", "/", 1)
+		}
 	}
 
 	// Strip optional user@ prefix (for ssh://git@host/path after scheme removal)
@@ -1628,7 +1724,7 @@ func ToHTTPSCloneURL(gitURL string) string {
 	// appending .git would break them. For ADO we strip any erroneous
 	// .git suffix. For every other host we ensure the .git suffix is present.
 	if isAzureDevOpsURL(result) {
-		result = strings.TrimSuffix(result, ".git")
+		result = stripADOGitSuffix(result)
 	} else if !strings.HasSuffix(result, ".git") {
 		result += ".git"
 	}
@@ -1637,25 +1733,64 @@ func ToHTTPSCloneURL(gitURL string) string {
 }
 
 // isAzureDevOpsURL reports whether hostAndPath (without scheme) looks like an
-// Azure DevOps clone URL. It matches dev.azure.com, *.visualstudio.com hosts,
-// and any path containing the /_git/ segment that ADO uses.
+// Azure DevOps clone URL. It matches dev.azure.com, ssh.dev.azure.com,
+// *.visualstudio.com hosts, and any path containing the /_git/ segment that
+// ADO (including on-prem Azure DevOps Server / TFS) uses.
 func isAzureDevOpsURL(hostAndPath string) bool {
 	lower := strings.ToLower(hostAndPath)
-	if strings.HasPrefix(lower, "dev.azure.com/") {
+	authority, _, _ := strings.Cut(lower, "/")
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		authority = authority[at+1:]
+	}
+	host := authority
+	if isHostAndPort(authority) {
+		host = authority[:strings.LastIndex(authority, ":")]
+	}
+	if host == "dev.azure.com" || host == "ssh.dev.azure.com" {
 		return true
 	}
-	// <org>.visualstudio.com/...
-	if dotIdx := strings.Index(lower, "."); dotIdx > 0 {
-		rest := lower[dotIdx:]
-		if strings.HasPrefix(rest, ".visualstudio.com/") || rest == ".visualstudio.com" {
-			return true
-		}
+	if len(host) > len(".visualstudio.com") && strings.HasSuffix(host, ".visualstudio.com") {
+		return true
 	}
 	// Catch-all: any URL with the /_git/ path segment is ADO-style.
 	if strings.Contains(lower, "/_git/") {
 		return true
 	}
 	return false
+}
+
+// stripADOGitSuffix removes a trailing ".git" (case-insensitive, ignoring any
+// trailing slashes) from an Azure DevOps URL path.
+func stripADOGitSuffix(s string) string {
+	trimmed := strings.TrimRight(s, "/")
+	if len(trimmed) >= 4 && strings.EqualFold(trimmed[len(trimmed)-4:], ".git") {
+		return trimmed[:len(trimmed)-4]
+	}
+	return s
+}
+
+// StripADOCloneURLGitSuffix removes an erroneous trailing ".git" from an Azure
+// DevOps clone URL while leaving all non-ADO URLs and local paths unchanged.
+func StripADOCloneURLGitSuffix(rawURL string) string {
+	if rawURL == "" || isLocalPath(rawURL) {
+		return rawURL
+	}
+	if scheme, rest, ok := splitScheme(rawURL); ok {
+		if (scheme == "https" || scheme == "http" || isSSHScheme(scheme)) && isAzureDevOpsURL(rest) {
+			return rawURL[:len(rawURL)-len(rest)] + stripADOGitSuffix(rest)
+		}
+		return rawURL
+	}
+	if login, host, path, ok := splitSCP(rawURL); ok {
+		if isAzureDevOpsURL(host + "/" + path) {
+			return login + "@" + host + ":" + stripADOGitSuffix(path)
+		}
+		return rawURL
+	}
+	if isAzureDevOpsURL(rawURL) {
+		return stripADOGitSuffix(rawURL)
+	}
+	return rawURL
 }
 
 // ExtractOrgRepo extracts the organization and repository name from a git URL.
@@ -1711,6 +1846,15 @@ type HostGitHardening struct {
 	// and, as on every clone and fetch, no host credential is
 	// (HostGitRemoteEnv).
 	NoCredentialHelpers bool
+	// SSHIdentity, when non-nil, authenticates an SSH clone or fetch through
+	// HostGitRemoteEnvSSH (ephemeral private key + pinned known_hosts,
+	// removed when the command completes). No HTTPS token is offered when
+	// SSHIdentity is set (D11).
+	SSHIdentity *SSHIdentity
+	// Provider selects the compile-time credential-helper username when an
+	// HTTPS token is offered (oauth2 when empty, preserving legacy behavior).
+	// Ignored when SSHIdentity is set (D11).
+	Provider scm.Provider
 }
 
 // configArgs returns h.Config as -c arguments.
@@ -1732,13 +1876,25 @@ func cloneSharedWorkspace(workspacePath, cloneURL, branch, token string, h HostG
 	gitArgs := h.configArgs()
 	baseEnv := append(HostGitEnv(os.Environ()), "GIT_TERMINAL_PROMPT=0", "GIT_LFS_SKIP_SMUDGE=1")
 	baseEnv = append(baseEnv, h.Env...)
-	// The clone offers the token, if one is offered at all, and no host
-	// credential (HostGitRemoteEnv). A non-http(s) URL ignores the token.
-	offered := token
-	if h.NoCredentialHelpers {
-		offered = ""
+	// The clone offers the project SSH identity when configured (D11: never
+	// with an HTTPS token), or the HTTPS token if one is offered at all, and
+	// no host credential (HostGitRemoteEnv / HostGitRemoteEnvSSH).
+	var env []string
+	if h.SSHIdentity != nil {
+		var cleanup func()
+		var err error
+		env, cleanup, err = HostGitRemoteEnvSSH(baseEnv, cloneURL, h.SSHIdentity)
+		defer cleanup()
+		if err != nil {
+			return err
+		}
+	} else {
+		offered := token
+		if h.NoCredentialHelpers {
+			offered = ""
+		}
+		env = HostGitRemoteEnvForProvider(baseEnv, cloneURL, offered, h.Provider)
 	}
-	env := HostGitRemoteEnv(baseEnv, cloneURL, offered)
 
 	runClone := func(args ...string) ([]byte, error) {
 		cmd := hostGit(args...)
@@ -1762,11 +1918,11 @@ func cloneSharedWorkspace(workspacePath, cloneURL, branch, token string, h HostG
 		output, err = runClone(append(append([]string{}, gitArgs...), "clone", "--", cloneURL, workspacePath)...)
 		if err != nil {
 			sanitized := strings.TrimSpace(sanitizeGitOutput(string(output), token))
-			gitErr := ClassifyGitError(sanitized)
+			gitErr := ClassifyGitErrorForURL(sanitized, cloneURL)
 			if guidance := gitErr.UserGuidance(); guidance != "" {
-				return &GitError{Kind: gitErr.Kind, Message: fmt.Sprintf("git clone failed: %s (%s)", sanitized, guidance)}
+				return &GitError{Kind: gitErr.Kind, RemoteHost: gitErr.RemoteHost, Message: fmt.Sprintf("git clone failed: %s (%s)", sanitized, guidance)}
 			}
-			return &GitError{Kind: gitErr.Kind, Message: fmt.Sprintf("git clone failed: %s", sanitized)}
+			return &GitError{Kind: gitErr.Kind, RemoteHost: gitErr.RemoteHost, Message: fmt.Sprintf("git clone failed: %s", sanitized)}
 		}
 
 		// Create the requested branch locally. The checkout gets the remote
@@ -1782,11 +1938,11 @@ func cloneSharedWorkspace(workspacePath, cloneURL, branch, token string, h HostG
 		}
 	} else if err != nil {
 		sanitized := strings.TrimSpace(sanitizeGitOutput(string(output), token))
-		gitErr := ClassifyGitError(sanitized)
+		gitErr := ClassifyGitErrorForURL(sanitized, cloneURL)
 		if guidance := gitErr.UserGuidance(); guidance != "" {
-			return &GitError{Kind: gitErr.Kind, Message: fmt.Sprintf("git clone failed: %s (%s)", sanitized, guidance)}
+			return &GitError{Kind: gitErr.Kind, RemoteHost: gitErr.RemoteHost, Message: fmt.Sprintf("git clone failed: %s (%s)", sanitized, guidance)}
 		}
-		return &GitError{Kind: gitErr.Kind, Message: fmt.Sprintf("git clone failed: %s", sanitized)}
+		return &GitError{Kind: gitErr.Kind, RemoteHost: gitErr.RemoteHost, Message: fmt.Sprintf("git clone failed: %s", sanitized)}
 	}
 
 	if err := gitConfig(workspacePath, "user.name", "Scion"); err != nil {
@@ -1852,11 +2008,11 @@ func PullSharedWorkspaceHardened(workspacePath, cloneURL, token string, h HostGi
 func pullSharedWorkspace(workspacePath, cloneURL, token string, h HostGitHardening) (*PullResult, error) {
 	pullErr := func(msg string) error {
 		msg = sanitizeGitOutput(msg, token)
-		gitErr := ClassifyGitError(msg)
+		gitErr := ClassifyGitErrorForURL(msg, cloneURL)
 		if guidance := gitErr.UserGuidance(); guidance != "" {
-			return &GitError{Kind: gitErr.Kind, Message: fmt.Sprintf("git pull failed: %s (%s)", msg, guidance)}
+			return &GitError{Kind: gitErr.Kind, RemoteHost: gitErr.RemoteHost, Message: fmt.Sprintf("git pull failed: %s (%s)", msg, guidance)}
 		}
-		return &GitError{Kind: gitErr.Kind, Message: fmt.Sprintf("git pull failed: %s", msg)}
+		return &GitError{Kind: gitErr.Kind, RemoteHost: gitErr.RemoteHost, Message: fmt.Sprintf("git pull failed: %s", msg)}
 	}
 	if cloneURL == "" {
 		return nil, pullErr("the shared workspace has no clone URL")
@@ -1931,13 +2087,20 @@ func pullSharedWorkspace(workspacePath, cloneURL, token string, h HostGitHardeni
 	}
 	oldHeadStr := strings.TrimSpace(string(res.Stdout))
 
+	var remote *HostGitRemote
+	if h.SSHIdentity != nil {
+		remote = NewHostGitRemoteSSH(cloneURL, h.SSHIdentity)
+	} else {
+		remote = NewHostGitRemoteWithProvider(cloneURL, offered, h.Provider)
+	}
 	fetch, err := HostGitCommand(ctx, workspacePath, HostGitOptions{
-		Env: fetchEnv, Network: true, Remote: NewHostGitRemote(cloneURL, offered), Config: h.Config,
+		Env: fetchEnv, Network: true, Remote: remote, Config: h.Config,
 	},
 		"fetch", "--no-tags", "--", cloneURL, "+refs/heads/"+remoteBranch+":"+trackingRef)
 	if err != nil {
 		return nil, pullErr(err.Error())
 	}
+	defer fetch.Close()
 	if output, err := fetch.CombinedOutput(); err != nil {
 		return nil, pullErr(strings.TrimSpace(string(output)))
 	}
@@ -2025,14 +2188,114 @@ const (
 	GitErrNonFastForward
 )
 
-// GitError wraps a git operation error with a classified kind and sanitized message.
+// GitError wraps a git operation error with a classified kind, sanitized
+// message, and optional remote host (lowercase, without port or userinfo).
 type GitError struct {
-	Kind    GitErrorKind
-	Message string
+	Kind       GitErrorKind
+	Message    string
+	RemoteHost string
 }
 
 func (e *GitError) Error() string {
 	return e.Message
+}
+
+// IsGitHubHost reports whether host is github.com (case-insensitive).
+func IsGitHubHost(host string) bool {
+	return strings.EqualFold(host, "github.com")
+}
+
+// CloneURLHost returns the lowercase hostname (without userinfo or port) for a
+// git clone URL, or "" for local paths and unparseable values.
+func CloneURLHost(rawURL string) string {
+	rawURL = trimSpaceEdges(rawURL)
+	if rawURL == "" || isLocalPath(rawURL) {
+		return ""
+	}
+	if _, rest, ok := splitScheme(rawURL); ok {
+		authority, _, _ := strings.Cut(rest, "/")
+		if at := strings.LastIndex(authority, "@"); at >= 0 {
+			authority = authority[at+1:]
+		}
+		if authority == "" {
+			return ""
+		}
+		if isHostAndPort(authority) {
+			authority = authority[:strings.LastIndex(authority, ":")]
+		}
+		return strings.ToLower(authority)
+	}
+	if _, host, _, ok := splitSCP(rawURL); ok {
+		return strings.ToLower(host)
+	}
+	authority, _, hasSlash := strings.Cut(rawURL, "/")
+	if !hasSlash || authority == "" {
+		return ""
+	}
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		authority = authority[at+1:]
+	}
+	if isHostAndPort(authority) {
+		authority = authority[:strings.LastIndex(authority, ":")]
+	}
+	if authority == "" || strings.ContainsAny(authority, " \t\r\n") {
+		return ""
+	}
+	return strings.ToLower(authority)
+}
+
+// extractHostFromGitStderr extracts the first remote hostname referenced in git
+// stderr output (e.g. "fatal: repository 'https://dev.azure.com/...' not found"
+// or "git@gitlab.com: Permission denied"), or "" if none is found.
+func extractHostFromGitStderr(stderr string) string {
+	for _, field := range strings.Fields(stderr) {
+		token := strings.Trim(field, "'\"()[]<>.,;:")
+		if token == "" {
+			continue
+		}
+		if _, _, ok := splitScheme(token); ok {
+			if host := CloneURLHost(token); host != "" {
+				return host
+			}
+			continue
+		}
+		// Match scp-style "git@host:..." (git may include trailing colon with no path,
+		// e.g. "git@gitlab.com: Permission denied").
+		if _, host, _, ok := splitSCP(token); ok && host != "" {
+			return strings.ToLower(host)
+		}
+		// Handle "git@host:" where Trim stripped the trailing ':'.
+		if strings.HasPrefix(field, "git@") && strings.Contains(field, ":") {
+			if _, host, _, ok := splitSCP(strings.Trim(field, "'\"()[]<>.,;")); ok && host != "" {
+				return strings.ToLower(host)
+			}
+		}
+	}
+	return ""
+}
+
+// containsStatusCode reports whether s contains code as a standalone token
+// (not embedded in a larger alphanumeric identifier such as Azure DevOps's
+// "TF401019" error code).
+func containsStatusCode(s, code string) bool {
+	isAlnum := func(b byte) bool {
+		return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+	}
+	for start := 0; start < len(s); {
+		idx := strings.Index(s[start:], code)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		end := pos + len(code)
+		leftOK := pos == 0 || !isAlnum(s[pos-1])
+		rightOK := end == len(s) || !isAlnum(s[end])
+		if leftOK && rightOK {
+			return true
+		}
+		start = pos + 1
+	}
+	return false
 }
 
 // ClassifyGitError inspects sanitized git stderr and returns a classified GitError.
@@ -2044,13 +2307,13 @@ func ClassifyGitError(sanitizedStderr string) *GitError {
 	case strings.Contains(lower, "authentication failed") ||
 		strings.Contains(lower, "could not read username") ||
 		strings.Contains(lower, "invalid credentials") ||
-		strings.Contains(lower, "403") ||
-		strings.Contains(lower, "401"):
+		containsStatusCode(lower, "403") ||
+		containsStatusCode(lower, "401"):
 		kind = GitErrAuth
 	case strings.Contains(lower, "repository not found") ||
 		strings.Contains(lower, "not found") ||
 		strings.Contains(lower, "does not exist") ||
-		strings.Contains(lower, "404"):
+		containsStatusCode(lower, "404"):
 		kind = GitErrNotFound
 	case strings.Contains(lower, "could not resolve host") ||
 		strings.Contains(lower, "unable to access") ||
@@ -2063,23 +2326,65 @@ func ClassifyGitError(sanitizedStderr string) *GitError {
 		kind = GitErrNonFastForward
 	}
 
-	return &GitError{Kind: kind, Message: sanitizedStderr}
+	return &GitError{
+		Kind:       kind,
+		Message:    sanitizedStderr,
+		RemoteHost: extractHostFromGitStderr(sanitizedStderr),
+	}
 }
 
-// UserGuidance returns a user-facing hint for the error kind.
+// ClassifyGitErrorForURL classifies sanitized git stderr and records the
+// remote host from cloneURL (falling back to any host parsed from stderr).
+func ClassifyGitErrorForURL(sanitizedStderr, cloneURL string) *GitError {
+	gitErr := ClassifyGitError(sanitizedStderr)
+	if host := CloneURLHost(cloneURL); host != "" {
+		gitErr.RemoteHost = host
+	}
+	return gitErr
+}
+
+// UserGuidance returns a user-facing hint for the error kind, tailored to
+// RemoteHost when known.
 func (e *GitError) UserGuidance() string {
+	host := e.RemoteHost
 	switch e.Kind {
 	case GitErrAuth:
-		return "Check that GITHUB_TOKEN (or GitHub App credentials) are valid and have repository read access."
+		if host != "" && !IsGitHubHost(host) {
+			return fmt.Sprintf("Check that the project's git credentials for %s are valid and have repository read access.", host)
+		}
+		if host != "" {
+			return fmt.Sprintf("Check that GITHUB_TOKEN (or GitHub App credentials) for %s are valid and have repository read access.", host)
+		}
+		return "Check that the project's git credentials (GITHUB_TOKEN or GitHub App for GitHub) are valid and have repository read access."
 	case GitErrNotFound:
-		return "Verify the repository URL exists and that the token has access to it (private repos require explicit access)."
+		if host != "" {
+			return fmt.Sprintf("Verify the repository URL on %s exists and that the project's git credentials have access to it (private repos require explicit access).", host)
+		}
+		return "Verify the repository URL exists and that the project's git credentials have access to it (private repos require explicit access)."
 	case GitErrNetwork:
+		if host != "" {
+			return fmt.Sprintf("A network error occurred reaching %s. Check connectivity and try again.", host)
+		}
 		return "A network error occurred. Check connectivity and try again."
 	case GitErrNonFastForward:
 		return "The workspace has local commits that diverge from the remote. Merge or reset manually before pulling."
 	default:
 		return ""
 	}
+}
+
+// NoTokenGuidance returns a user-facing hint when a clone fails without a
+// configured git token. Repository-not-found errors keep their not-found
+// guidance instead of being misreported as a missing credential, and
+// non-GitHub hosts name the actual remote host.
+func (e *GitError) NoTokenGuidance() string {
+	if e.Kind == GitErrNotFound {
+		return e.UserGuidance()
+	}
+	if e.RemoteHost != "" && !IsGitHubHost(e.RemoteHost) {
+		return fmt.Sprintf("no git credentials configured for %s — the repository may require authentication", e.RemoteHost)
+	}
+	return "no GITHUB_TOKEN secret configured — the repository may require authentication"
 }
 
 // sanitizeGitOutput removes a token from git output to prevent credential leaks.

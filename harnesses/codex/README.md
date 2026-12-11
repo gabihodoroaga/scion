@@ -14,7 +14,7 @@ scion harness-config install harnesses/codex
 Or directly from GitHub:
 
 ```sh
-scion harness-config install github.com/GoogleCloudPlatform/scion/tree/main/harnesses/codex
+scion harness-config install https://github.com/GoogleCloudPlatform/scion/harnesses/codex
 ```
 
 ## Auth Modes
@@ -44,8 +44,8 @@ codex/
 registers `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PreToolUse`,
 `PostToolUse`, `Stop` and `SubagentStop`. Each one runs `scion_notify.sh`,
 which forwards the payload to `sciontool hook --dialect=codex`, mapped by
-`dialect.yaml`. The legacy `notify` callback (`agent-turn-complete`) is wired
-too.
+`dialect.yaml`. Task completion is signaled explicitly by the agent via
+`sciontool status task_completed`.
 
 `SubagentStart`, `PermissionRequest`, `PreCompact`, `PostCompact` and
 `Interrupt` are left unregistered: codex supports them, but the dialect has no

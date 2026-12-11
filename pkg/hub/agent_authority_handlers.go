@@ -16,17 +16,15 @@ package hub
 
 import (
 	"context"
-	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
-// Where an agent's authority state (agent_authority_state.go) is shown:
+// Where an agent's authority state (authz_agent_authority_state.go) is shown:
 //   - the single-agent GET always includes it;
 //   - the agent list endpoints include it in the full view only when the
 //     request carries include=authority, so a list without it makes no
@@ -50,14 +48,7 @@ const agentListIncludeAuthority = "authority"
 // include values are ignored, as legacy list callers never got a 400 for
 // an unknown parameter.
 func agentListIncludesAuthority(query url.Values) bool {
-	for _, v := range query["include"] {
-		for _, part := range strings.Split(v, ",") {
-			if strings.TrimSpace(part) == agentListIncludeAuthority {
-				return true
-			}
-		}
-	}
-	return false
+	return agentListQueryIncludes(query, agentListIncludeAuthority)
 }
 
 // agentAuthorityReader answers authority states for one reader within one
@@ -84,9 +75,10 @@ func (s *Server) newAgentAuthorityReader(identity Identity) *agentAuthorityReade
 // authority returns agent's authority state as this reader may see it,
 // or nil when it cannot be computed (logged; the response omits it).
 func (r *agentAuthorityReader) authority(ctx context.Context, agent *store.Agent) *api.AgentAuthority {
-	out, err := r.res.resolve(ctx, agent)
+	out, err := r.res.Resolve(ctx, agent)
 	if err != nil {
-		slog.WarnContext(ctx, "agent authority state could not be computed", "agent_id", agent.ID, "error", err)
+		logAuthzCheckFault(ctx, nil, "agent_authority_state",
+			"agent authority state could not be computed", err, "agent_id", agent.ID)
 		return nil
 	}
 	if out.Principal != nil && out.Principal.ID != "" && !r.principalVisible(ctx, agent, *out.Principal) {
@@ -95,6 +87,19 @@ func (r *agentAuthorityReader) authority(ctx context.Context, agent *store.Agent
 		out.Principal = &p
 	}
 	return &out
+}
+
+// withheldScopes returns the ceiling-optional role scopes that agent's
+// delegation chain ceiling currently withholds from minted tokens, or nil when
+// none are withheld or the check fails (logged; the response omits it).
+func (r *agentAuthorityReader) withheldScopes(ctx context.Context, agent *store.Agent) []string {
+	scopes, err := r.res.WithheldCeilingOptionalScopes(ctx, agent)
+	if err != nil {
+		logAuthzCheckFault(ctx, nil, "agent_withheld_scopes",
+			"agent withheld scopes could not be computed", err, "agent_id", agent.ID)
+		return nil
+	}
+	return scopes
 }
 
 // principalVisible reports whether the reader may see principal p's ID.
@@ -122,7 +127,7 @@ func (r *agentAuthorityReader) principalVisible(ctx context.Context, agent *stor
 			return v
 		}
 		resource := Resource{Type: "agent", ID: p.ID, ParentType: "project", ParentID: agent.ProjectID}
-		if principal, err := r.res.getAgent(ctx, p.ID); err == nil {
+		if principal, err := r.res.GetAgent(ctx, p.ID); err == nil {
 			resource = agentStatusReadResource(principal)
 		}
 		v := r.s.authzService.CheckAccess(ctx, r.identity, resource, ActionRead).Allowed

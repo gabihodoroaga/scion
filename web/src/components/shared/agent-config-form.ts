@@ -52,6 +52,7 @@
 
 import { LitElement, html, css, nothing, type TemplateResult } from 'lit';
 import { customElement, property, state } from 'lit/decorators.js';
+import { repeat } from 'lit/directives/repeat.js';
 
 import type {
   AgentEditability,
@@ -60,12 +61,31 @@ import type {
   AgentFieldEditState,
   AgentInlineConfig,
   AgentResourceSpec,
+  AgentSecretInput,
+  AgentSuspendPolicy,
+  AgentTimezoneSource,
   CapabilityField,
   HarnessAdvancedCapabilities,
   MessageMode,
+  SecretType,
   TelemetryConfig,
 } from '../../shared/types.js';
+import {
+  emptyAgentSecretRow,
+  isAgentSecretRowEmpty,
+  MAX_CREATE_AGENT_SECRETS,
+  toCreateAgentSecrets,
+  validateAgentSecretRows,
+  type AgentSecretDraftRow,
+} from '../../shared/agent-create-secrets.js';
+import {
+  AGENT_SECRETS_FLAG,
+  FEATURE_FLAGS_CHANGED_EVENT,
+  isFeatureEnabled,
+  neverSuspendEnabled,
+} from '../../utils/feature-flags.js';
 import type { AgentConfigPlaceholder } from '../../shared/agent-config-inherited.js';
+import { isZeroDurationLimit } from '../../shared/duration-limit.js';
 import type { GcpIdentityState, GcpMetadataMode } from '../../shared/gcp-identity-state.js';
 import { MESSAGE_MODE_DISPLAY } from '../../shared/message-mode.js';
 import { isValidTimeZone } from '../../utils/time.js';
@@ -75,9 +95,11 @@ import {
   renderServiceAccountOption,
 } from './gcp-sa-picker-options.js';
 import type { EnvEntry } from './env-editor.js';
+import type { ScionSecretValueField, SecretValueChangeDetail } from './secret-value-field.js';
 import type { TimezoneChangeDetail } from './timezone-picker.js';
 import './env-editor.js';
 import './message-mode-badge.js';
+import './secret-value-field.js';
 import './timezone-picker.js';
 
 export type { AgentConfigPlaceholder } from '../../shared/agent-config-inherited.js';
@@ -87,7 +109,14 @@ export type { AgentConfigPlaceholder } from '../../shared/agent-config-inherited
  * tabs, and in edit mode the Agent group first (name, next task and the
  * fields fixed at creation).
  */
-export type AgentConfigTab = 'agent' | 'general' | 'auth' | 'prompts' | 'limits' | 'environment';
+export type AgentConfigTab =
+  | 'agent'
+  | 'general'
+  | 'auth'
+  | 'prompts'
+  | 'limits'
+  | 'environment'
+  | 'secrets';
 
 export const AGENT_CONFIG_TABS: ReadonlyArray<{ id: AgentConfigTab; label: string }> = [
   { id: 'agent', label: 'Agent' },
@@ -96,10 +125,8 @@ export const AGENT_CONFIG_TABS: ReadonlyArray<{ id: AgentConfigTab; label: strin
   { id: 'prompts', label: 'Prompts' },
   { id: 'limits', label: 'Limits & Resources' },
   { id: 'environment', label: 'Environment & Labels' },
+  { id: 'secrets', label: 'Secrets' },
 ];
-
-/** The function groups create mode shows as tabs: every group but Agent. */
-const CREATE_TABS = AGENT_CONFIG_TABS.filter((t) => t.id !== 'agent');
 
 /** How the edit form groups its fields. */
 export type AgentConfigGrouping = 'function' | 'tier';
@@ -136,7 +163,9 @@ type StringConfigKey = {
  * emits its key's JSON type (a duration is a string, so Unlimited is "0").
  */
 export type AgentConfigPatch = {
-  [K in keyof AgentInlineConfig]?: NonNullable<AgentInlineConfig[K]> | null;
+  [K in keyof AgentInlineConfig]?: K extends 'env'
+    ? Record<string, string | null> | null
+    : NonNullable<AgentInlineConfig[K]> | null;
 };
 
 /** The create or PATCH request's top-level keys the form owns. */
@@ -150,6 +179,8 @@ export interface AgentConfigTopLevel {
   gcp_identity?: { metadata_mode: GcpMetadataMode; service_account_id?: string };
   /** Edit mode only: a zone name pins it, "" unpins it. */
   explicitTimezone?: string;
+  /** Edit mode only (when lifecycle.never_suspend is on): "auto" or "never". */
+  suspendPolicy?: AgentSuspendPolicy;
 }
 
 /**
@@ -163,15 +194,19 @@ export interface AgentConfigEditValues {
   explicitTimezone?: string | undefined;
   /** The pin was adopted from a TZ an older hub saved in env. */
   explicitTimezoneLegacy?: boolean | undefined;
+  /** Container TZ the agent's next start gets ("" with source "none" when none is sent). */
+  resolvedTimezone?: string | undefined;
+  /** Rung of the agent TZ chain that supplied resolvedTimezone. */
+  timezoneSource?: AgentTimezoneSource | undefined;
+  suspendPolicy?: AgentSuspendPolicy | undefined;
   messageMode?: string | undefined;
   agentRole?: string | undefined;
   /** The agent's live env (AppliedConfig.Env). */
   env?: Record<string, string> | undefined;
   /**
    * False when the hub withheld the agent's env from the caller (it is
-   * returned only with attach access). The env fields are then locked: a
-   * PATCH env replaces the whole env, so an edit made without seeing it
-   * would drop the keys the caller cannot see.
+   * returned only with attach access). The env fields are then locked, since
+   * editing config.env also requires attach access.
    */
   envVisible?: boolean | undefined;
   /**
@@ -251,6 +286,7 @@ export type AgentConfigFieldDef = AgentConfigFieldBase &
           | 'gcp-identity'
           | 'name'
           | 'timezone'
+          | 'suspend-policy'
           | 'fixed';
       }
   );
@@ -459,6 +495,15 @@ export const AGENT_CONFIG_FIELDS: ReadonlyArray<AgentConfigFieldDef> = [
     help: "Pins the container's timezone. Clear unpins it.",
     editOnly: true,
   },
+  {
+    key: 'suspendPolicy',
+    control: 'suspend-policy',
+    tab: 'general',
+    label: 'Never suspend',
+    tier: 'T0',
+    help: 'Skips automatic idle/stalled and bulk suspends; manual suspend requires force.',
+    editOnly: true,
+  },
   // Auth & Security
   {
     key: 'agentRole',
@@ -528,7 +573,7 @@ export const AGENT_CONFIG_FIELDS: ReadonlyArray<AgentConfigFieldDef> = [
     label: 'Max turns',
     control: 'limit-count',
     tier: 'T1',
-    help: 'Stop the agent after this many turns.',
+    help: 'Stop the agent after this many turns (cooperative budget guardrail, not a security boundary).',
     capability: (c) => c.limits?.max_turns,
   },
   {
@@ -538,7 +583,7 @@ export const AGENT_CONFIG_FIELDS: ReadonlyArray<AgentConfigFieldDef> = [
     label: 'Max model calls',
     control: 'limit-count',
     tier: 'T1',
-    help: 'Stop the agent after this many model calls.',
+    help: 'Stop the agent after this many model calls (cooperative budget guardrail, not a security boundary).',
     capability: (c) => c.limits?.max_model_calls,
   },
   {
@@ -651,6 +696,46 @@ export const AUTO_EXPOSE_SOURCE_LABELS: Record<AutoExposeSource, string> = {
   inherited: 'inherited (hub default shown; template may override)',
 };
 
+/** Human-readable labels for `Agent.timezoneSource` values (pkg/hub/agent_tz.go). */
+export const TIMEZONE_SOURCE_LABELS: Record<string, string> = {
+  user: 'user TZ setting',
+  project: 'project TZ setting',
+  hub: 'hub TZ setting',
+  broker: 'broker TZ setting',
+  progeny: 'ancestor TZ setting',
+  'hub-default': 'hub default',
+  none: 'image default',
+};
+
+const DEFAULT_UNPINNED_TIMEZONE_PLACEHOLDER =
+  'Not pinned: resolved at start from a TZ setting (user, project, hub or broker), then the hub default, then UTC';
+
+function unpinnedTimezonePlaceholder(
+  resolvedTimezone?: string,
+  timezoneSource?: AgentTimezoneSource
+): string {
+  if (
+    resolvedTimezone === undefined ||
+    timezoneSource === 'explicit' ||
+    timezoneSource === 'legacy'
+  ) {
+    return DEFAULT_UNPINNED_TIMEZONE_PLACEHOLDER;
+  }
+  if (resolvedTimezone === '') {
+    if (timezoneSource === 'none') {
+      return `Not pinned: currently UTC (from ${TIMEZONE_SOURCE_LABELS['none']})`;
+    }
+    return DEFAULT_UNPINNED_TIMEZONE_PLACEHOLDER;
+  }
+  if (timezoneSource) {
+    const label = Object.hasOwn(TIMEZONE_SOURCE_LABELS, timezoneSource)
+      ? TIMEZONE_SOURCE_LABELS[timezoneSource]
+      : timezoneSource;
+    return `Not pinned: currently ${resolvedTimezone} (from ${label})`;
+  }
+  return `Not pinned: currently ${resolvedTimezone}`;
+}
+
 /**
  * The effective SCION_AUTO_EXPOSE_PORTS of an agent and its source. The
  * live env holds the explicit or project-derived value; when it lacks the
@@ -736,6 +821,13 @@ export interface AgentConfigChangeDetail {
   touched: string[];
 }
 
+/** Hub-level run-limit ceilings surfaced from GET .../settings/resolved. */
+export interface AgentLimitCeilings {
+  max_turns?: number;
+  max_model_calls?: number;
+  max_duration?: string;
+}
+
 @customElement('scion-agent-config-form')
 export class ScionAgentConfigForm extends LitElement {
   /** 'create' renders every field as editable now; 'edit' follows editability. */
@@ -754,6 +846,9 @@ export class ScionAgentConfigForm extends LitElement {
   /** Inherited values for unset fields, by field key. */
   @property({ attribute: false }) placeholders: Record<string, AgentConfigPlaceholder> = {};
 
+  /** Active Hub run-limit ceilings from resolved project settings, when configured. */
+  @property({ attribute: false }) limitCeilings: AgentLimitCeilings | null = null;
+
   /** The hub's per-field editability for the agent and the caller. */
   @property({ attribute: false }) editability: AgentEditability | null = null;
 
@@ -764,6 +859,9 @@ export class ScionAgentConfigForm extends LitElement {
 
   /** Whether the Branch field applies (the project has a git remote, not a shared workspace). */
   @property({ type: Boolean }) branchAvailable = false;
+
+  /** Whether telemetry is enforced by the hub operator (disables opting out). */
+  @property({ type: Boolean }) telemetryLockedByHub = false;
 
   /** The GCP identity picker's state, owned by the page. */
   @property({ attribute: false }) gcpIdentity: GcpIdentityState | null = null;
@@ -782,10 +880,39 @@ export class ScionAgentConfigForm extends LitElement {
   @state() private autoExpose: AutoExposeDraft | null = null;
   @state() private envEntries: EnvEntry[] | null = null;
   @state() private labelEntries: Array<{ key: string; value: string }> | null = null;
+  /**
+   * Create-time agent secrets (behind hub.agent_secrets). Held strictly in
+   * memory here: never written to drafts, localStorage, sessionStorage, URL,
+   * logs or config.env. Cleared on disconnect, reset(), and clearSecrets().
+   */
+  @state() private secretRows: AgentSecretDraftRow[] = [];
   /** Bumped when the GCP identity state changes, to re-render. */
   @state() private gcpVersion = 0;
 
   private unsubscribeGcp: (() => void) | null = null;
+
+  private readonly boundOnFeatureFlagsChanged = (): void => {
+    if (!this.createSecretsEnabled) {
+      this.clearSecrets();
+    }
+    this.requestUpdate();
+  };
+
+  /** Clears ephemeral create-time secrets on pagehide so bfcache cannot restore them. */
+  private readonly boundOnPageHide = (): void => {
+    this.clearSecrets();
+  };
+
+  /** Whether the create-mode Secrets tab is enabled. */
+  private get createSecretsEnabled(): boolean {
+    return this.mode === 'create' && isFeatureEnabled(AGENT_SECRETS_FLAG);
+  }
+
+  /** The tabs create mode shows: every group except Agent, plus Secrets when enabled. */
+  private get createTabs(): ReadonlyArray<{ id: AgentConfigTab; label: string }> {
+    const showSecrets = this.createSecretsEnabled;
+    return AGENT_CONFIG_TABS.filter((t) => t.id !== 'agent' && (t.id !== 'secrets' || showSecrets));
+  }
 
   /** The rendered fields. */
   get fields(): ReadonlyArray<AgentConfigFieldDef> {
@@ -796,6 +923,7 @@ export class ScionAgentConfigForm extends LitElement {
       // An agent's branch is shown read-only in edit mode whatever its project.
       if (!edit && f.control === 'branch' && !this.branchAvailable) return false;
       if (f.control === 'gcp-identity' && !this.gcpIdentity) return false;
+      if (f.control === 'suspend-policy' && !neverSuspendEnabled()) return false;
       return true;
     });
   }
@@ -898,6 +1026,7 @@ export class ScionAgentConfigForm extends LitElement {
           break;
         }
         case 'telemetry': {
+          if (this.telemetryLockedByHub) break;
           const v: TelemetryConfig | null =
             d.cleared || d.text === '' ? null : { enabled: d.text === 'true' };
           if (v !== null || !create) out.telemetry = v;
@@ -941,15 +1070,29 @@ export class ScionAgentConfigForm extends LitElement {
       out.env = { ...env, ...autoExposeEnv };
       return out;
     }
-    // Edit mode: the hub replaces the agent's env with the one sent, so the
-    // whole env goes: every row, shown or edited, minus TZ. The auto-expose
-    // keys go only when that control was used; the hub keeps the agent's
-    // auto-expose keys a request leaves out.
-    const rows = this.envEntries ?? this.storedEnvEntries();
-    for (const e of rows) {
-      if (e.key && e.key !== TZ_ENV_KEY && !AUTO_EXPOSE_ENV_KEYS.has(e.key)) env[e.key] = e.value;
+    // Edit mode: the hub merges config.env by key (explicit null removes a
+    // key; absent keys are kept). Send only added/changed keys and explicit
+    // nulls for stored keys that were deleted or renamed away, skipping TZ
+    // and auto-expose keys. Auto-expose keys are sent only when that control
+    // was used.
+    const envDelta: Record<string, string | null> = {};
+    if (this.envEntries !== null) {
+      const stored = new Map(this.storedEnvEntries().map((e) => [e.key, e.value]));
+      const next = new Map<string, string>();
+      for (const e of this.envEntries) {
+        if (e.key && e.key !== TZ_ENV_KEY && !AUTO_EXPOSE_ENV_KEYS.has(e.key)) {
+          next.set(e.key, e.value);
+        }
+      }
+      for (const [k, v] of next) {
+        if (!stored.has(k) || stored.get(k) !== v) envDelta[k] = v;
+      }
+      for (const k of stored.keys()) {
+        if (!next.has(k)) envDelta[k] = null;
+      }
     }
-    out.env = { ...env, ...autoExposeEnv };
+    const merged: Record<string, string | null> = { ...envDelta, ...autoExposeEnv };
+    if (Object.keys(merged).length > 0) out.env = merged;
     return out;
   }
 
@@ -969,6 +1112,10 @@ export class ScionAgentConfigForm extends LitElement {
           const d = this.drafts[f.key];
           // Clear unpins: "" reverts to the zone resolved at start.
           out.explicitTimezone = d.cleared ? '' : d.text.trim();
+          break;
+        }
+        case 'suspend-policy': {
+          out.suspendPolicy = this.drafts[f.key].text === 'never' ? 'never' : 'auto';
           break;
         }
         case 'branch': {
@@ -1025,7 +1172,34 @@ export class ScionAgentConfigForm extends LitElement {
         errors.push(`${f.label} must be a duration such as 30m or 2h, or Unlimited.`);
       }
     }
+    if (this.createSecretsEnabled) {
+      errors.push(...validateAgentSecretRows(this.secretRows));
+    }
     return errors;
+  }
+
+  /**
+   * Returns create-time agent secrets for the CreateAgentRequest `secrets`
+   * field. Empty when none were entered, in edit mode, or with the experiment
+   * off, so callers omit `secrets` from the request body.
+   */
+  collectSecrets(): AgentSecretInput[] {
+    if (!this.createSecretsEnabled) return [];
+    return toCreateAgentSecrets(this.secretRows);
+  }
+
+  private clearSecretFields(): void {
+    this.shadowRoot
+      ?.querySelectorAll<ScionSecretValueField>('scion-secret-value-field')
+      .forEach((field) => field.clear());
+  }
+
+  /** Clears all in-memory create-time secret values immediately. */
+  clearSecrets(): void {
+    this.clearSecretFields();
+    if (this.secretRows.length === 0) return;
+    this.secretRows = [];
+    this.emitChange();
   }
 
   /**
@@ -1045,6 +1219,8 @@ export class ScionAgentConfigForm extends LitElement {
     this.autoExpose = null;
     this.envEntries = null;
     this.labelEntries = null;
+    this.clearSecretFields();
+    this.secretRows = [];
     this.emitChange();
   }
 
@@ -1094,12 +1270,22 @@ export class ScionAgentConfigForm extends LitElement {
   override connectedCallback(): void {
     super.connectedCallback();
     this.subscribeGcp();
+    if (typeof window !== 'undefined') {
+      window.addEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.boundOnFeatureFlagsChanged);
+      window.addEventListener('pagehide', this.boundOnPageHide);
+    }
   }
 
   override disconnectedCallback(): void {
     super.disconnectedCallback();
     this.unsubscribeGcp?.();
     this.unsubscribeGcp = null;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.boundOnFeatureFlagsChanged);
+      window.removeEventListener('pagehide', this.boundOnPageHide);
+    }
+    this.clearSecretFields();
+    this.secretRows = [];
   }
 
   private subscribeGcp(): void {
@@ -1114,6 +1300,8 @@ export class ScionAgentConfigForm extends LitElement {
           return this.editValues.name ?? '';
         case 'timezone':
           return this.editValues.explicitTimezone ?? '';
+        case 'suspend-policy':
+          return this.editValues.suspendPolicy ?? 'auto';
         case 'top-choice':
           return (
             (f.topKey === 'agentRole' ? this.editValues.agentRole : this.editValues.messageMode) ??
@@ -1186,11 +1374,12 @@ export class ScionAgentConfigForm extends LitElement {
   }
 
   /**
-   * Whether the stored value of a limit is Unlimited: "0" for a duration, 0
-   * for a count limit (absent or null is inherit).
+   * Whether the stored value of a limit is Unlimited: any Go zero-duration
+   * spelling ("0", "0s", "0m", "0h", etc.) for a duration, 0 for a count limit
+   * (absent or null is inherit).
    */
   private storedUnlimited(f: AgentConfigFieldDef): boolean {
-    if (f.control === 'limit-duration') return this.values?.[f.configKey] === '0';
+    if (f.control === 'limit-duration') return isZeroDurationLimit(this.values?.[f.configKey]);
     if (f.control === 'limit-count') return this.values?.[f.configKey] === 0;
     return false;
   }
@@ -1357,16 +1546,47 @@ export class ScionAgentConfigForm extends LitElement {
               >`
             : nothing;
         const unlimitedNote = this.unlimitedUnsupportedNote(f);
+        const ceilingNote = this.limitCeilingNote(f);
         const help = f.help ? `${f.help} ` : '';
         return html`<div class="status help">
-          <span>${help}${this.applyText(st)}${session}.</span>${clearNote}${unlimitedNote}
+          <span>${help}${this.applyText(st)}${session}.</span
+          >${ceilingNote}${clearNote}${unlimitedNote}
         </div>`;
       }
     }
   }
 
+  /** Active Hub ceiling for a limit field, or undefined when none applies. */
+  private ceilingFor(f: AgentConfigFieldDef): number | string | undefined {
+    const c = this.limitCeilings;
+    if (!c) return undefined;
+    switch (f.key) {
+      case 'config.max_turns':
+        return typeof c.max_turns === 'number' && c.max_turns > 0 ? c.max_turns : undefined;
+      case 'config.max_model_calls':
+        return typeof c.max_model_calls === 'number' && c.max_model_calls > 0
+          ? c.max_model_calls
+          : undefined;
+      case 'config.max_duration':
+        return typeof c.max_duration === 'string' && c.max_duration.trim() !== ''
+          ? c.max_duration.trim()
+          : undefined;
+      default:
+        return undefined;
+    }
+  }
+
+  private limitCeilingNote(f: AgentConfigFieldDef) {
+    const ceiling = this.ceilingFor(f);
+    if (ceiling === undefined) return nothing;
+    return html`<span class="ceiling-note" data-testid="limit-ceiling">
+      Hub ceiling: ${ceiling}.</span
+    >`;
+  }
+
   /** Why the Unlimited control is disabled, wherever that control is shown. */
   private unlimitedUnsupportedNote(f: AgentConfigFieldDef) {
+    if (this.ceilingFor(f) !== undefined) return nothing;
     if (!this.unlimitedUnsupported(f)) return nothing;
     return html`<span class="unlimited-note" data-testid="unlimited-unsupported">
       ${UNLIMITED_UNSUPPORTED_REASON}</span
@@ -1458,6 +1678,9 @@ export class ScionAgentConfigForm extends LitElement {
       case 'timezone':
         control = this.renderTimezone(f, off, d, id);
         break;
+      case 'suspend-policy':
+        control = this.renderSuspendPolicy(f, off, d, id);
+        break;
       case 'resources':
         control = this.renderResources(off, st.disposition === 'held');
         break;
@@ -1479,7 +1702,13 @@ export class ScionAgentConfigForm extends LitElement {
         control = this.renderText(f, off, d, id);
     }
     return html`
-      <div class="field" data-key=${f.key} data-disposition=${st.disposition} data-tier=${st.tier}>
+      <div
+        class="field"
+        data-key=${f.key}
+        data-control=${f.control}
+        data-disposition=${st.disposition}
+        data-tier=${st.tier}
+      >
         ${this.renderLabel(f, st, id)} ${control} ${this.renderOverrideNote(f)}
         ${this.renderStatus(f, st, d)}
       </div>
@@ -1539,8 +1768,12 @@ export class ScionAgentConfigForm extends LitElement {
     id: string
   ) {
     const text = d ? d.text : this.storedText(f);
-    const unpinned =
-      'Not pinned: resolved at start from a TZ setting (user, project, hub or broker), then the hub default, then UTC';
+    const unpinned = d?.cleared
+      ? DEFAULT_UNPINNED_TIMEZONE_PLACEHOLDER
+      : unpinnedTimezonePlaceholder(
+          this.editValues.resolvedTimezone,
+          this.editValues.timezoneSource
+        );
     const legacy =
       !d && this.editValues.explicitTimezoneLegacy && text
         ? html`<div class="inherited" data-testid="timezone-legacy">
@@ -1551,6 +1784,7 @@ export class ScionAgentConfigForm extends LitElement {
         <scion-timezone-picker
           id=${id}
           label=""
+          size=${this.mode === 'edit' ? 'small' : 'medium'}
           .value=${text}
           placeholder=${d?.cleared ? `Unpinned — ${unpinned}` : text ? text : unpinned}
           ?disabled=${off}
@@ -1562,6 +1796,35 @@ export class ScionAgentConfigForm extends LitElement {
         ${this.renderClear(f, off || (!d && !this.storedText(f)), d)}
       </div>
       ${legacy}`;
+  }
+
+  /**
+   * Never suspend toggle: switches between "never" and "auto" (T0 metadata,
+   * immediate in any phase).
+   */
+  private renderSuspendPolicy(
+    f: AgentConfigFieldDef,
+    off: boolean,
+    d: FieldDraft | undefined,
+    id: string
+  ) {
+    const value = d ? d.text : this.storedText(f);
+    const checked = value === 'never';
+    return html`<div class="row">
+      <sl-checkbox
+        id=${id}
+        data-testid="suspend-policy-toggle"
+        size=${this.mode === 'edit' ? 'small' : 'medium'}
+        ?checked=${checked}
+        ?disabled=${off}
+        @sl-change=${(e: Event) => {
+          const next = (e.target as HTMLInputElement).checked ? 'never' : 'auto';
+          this.editField(f.key, { typed: true, cleared: false, text: next }, f);
+        }}
+      >
+        Prevent automatic idle/stalled and bulk suspension
+      </sl-checkbox>
+    </div>`;
   }
 
   /** A choice that an override setting will replace today is still recorded. */
@@ -1578,6 +1841,10 @@ export class ScionAgentConfigForm extends LitElement {
     const text = d ? d.text : this.storedText(f);
     const unlimited = d ? d.unlimited : this.storedUnlimited(f);
     const isLimit = f.control === 'limit-count' || f.control === 'limit-duration';
+    const ceiling = isLimit ? this.ceilingFor(f) : undefined;
+    const hasCeiling = ceiling !== undefined;
+    const numericMax =
+      f.control === 'limit-count' && typeof ceiling === 'number' ? String(ceiling) : nothing;
     const placeholder = d?.cleared ? `Cleared — ${this.placeholderFor(f)}` : this.placeholderFor(f);
     const onInput = (e: Event) =>
       this.editField(
@@ -1600,13 +1867,15 @@ export class ScionAgentConfigForm extends LitElement {
         : html`<sl-input
             id=${id}
             size="small"
+            type=${f.control === 'limit-count' && hasCeiling ? 'number' : 'text'}
+            max=${numericMax}
             .value=${unlimited ? '' : text}
-            placeholder=${unlimited ? 'Unlimited' : placeholder}
+            placeholder=${unlimited && !hasCeiling ? 'Unlimited' : placeholder}
             inputmode=${f.control === 'limit-count' ? 'numeric' : 'text'}
-            ?disabled=${off || unlimited}
+            ?disabled=${off || (unlimited && !hasCeiling)}
             @sl-input=${onInput}
           ></sl-input>`}
-      ${isLimit
+      ${isLimit && !hasCeiling
         ? html`<sl-checkbox
             size="small"
             class="unlimited"
@@ -1672,6 +1941,19 @@ export class ScionAgentConfigForm extends LitElement {
     d: FieldDraft | undefined,
     id: string
   ) {
+    if (f.control === 'telemetry' && this.telemetryLockedByHub) {
+      return html`<div class="row">
+        <sl-select
+          id=${id}
+          size="small"
+          .value=${'true'}
+          help-text="Required by hub operator"
+          disabled
+        >
+          <sl-option value="true">Enabled</sl-option>
+        </sl-select>
+      </div>`;
+    }
     const options =
       f.control === 'choice' || f.control === 'top-choice' ? f.options : TOGGLE_OPTIONS;
     const value = d ? (d.cleared ? '' : d.text) : this.storedText(f);
@@ -1801,19 +2083,26 @@ export class ScionAgentConfigForm extends LitElement {
 
   /**
    * Edit mode: the user emptied a resource value the agent stores, and the
-   * hub reports (subfieldClearUnsupported on config.resources) that the
-   * agent's broker keeps a value the request leaves out at a start, so the
-   * removal reaches the agent only at its next reincarnation. Without the
-   * flag the broker applies the removal at the next start.
+   * hub reports that the agent's broker cannot apply that clear at the next
+   * start, so the removal reaches the agent only at its next reincarnation.
+   * Emptying every sub-field sends a whole-key clear (resources: null), which
+   * needs reincarnation only when clearNeedsReincarnate is true (broker lacks
+   * clearedFields); a partial removal (other sub-fields remain set) needs
+   * reincarnation when subfieldClearUnsupported is true (broker lacks
+   * clearedResourceSubfields).
    */
   private resourcesRemoveStored(): boolean {
     if (this.mode !== 'edit') return false;
-    if (this.editability?.fields['config.resources']?.subfieldClearUnsupported !== true)
-      return false;
-    return RESOURCE_FIELDS.some((r) => {
+    const st = this.editability?.fields['config.resources'];
+    if (!st) return false;
+    const removedAny = RESOURCE_FIELDS.some((r) => {
       const draft = this.resourceDrafts[r.sub];
       return draft !== undefined && draft.trim() === '' && !!r.get(this.values?.resources);
     });
+    if (!removedAny) return false;
+    return this.emitResources() === null
+      ? st.clearNeedsReincarnate === true
+      : st.subfieldClearUnsupported === true;
   }
 
   private renderAutoExpose(f: AgentConfigFieldDef, off: boolean, id: string) {
@@ -1935,9 +2224,9 @@ export class ScionAgentConfigForm extends LitElement {
     }
     return html`${this.mode === 'edit'
         ? html`<div class="hint">TZ is not set here: the Timezone field pins the timezone.</div>
-            <div class="hint" data-testid="env-replace-note">
-              Saving a change here replaces the agent's stored environment with this list. Values
-              this page cannot show you, such as GITHUB_TOKEN, are not kept.
+            <div class="hint" data-testid="env-merge-note">
+              Only added, changed, or removed variables are sent. Values this page cannot show you,
+              such as GITHUB_TOKEN, are kept.
             </div>`
         : nothing}
       <scion-env-editor
@@ -2020,6 +2309,10 @@ export class ScionAgentConfigForm extends LitElement {
   ): TemplateResult {
     const g = this.gcpIdentity!;
     void this.gcpVersion;
+    const placeholder =
+      this.mode === 'create' && this.placeholders?.[f.key]
+        ? this.placeholderFor(f)
+        : 'Choose an identity...';
     return html`
       <div
         class="field form-field"
@@ -2030,7 +2323,8 @@ export class ScionAgentConfigForm extends LitElement {
         ${this.renderLabel(f, st, 'input-gcp_identity')}
         <sl-select
           id="input-gcp_identity"
-          placeholder="Choose an identity..."
+          size=${this.mode === 'edit' ? 'small' : 'medium'}
+          placeholder=${placeholder}
           .value=${g.pickerBlank ? '' : g.gcpMetadataMode}
           ?disabled=${off}
           @sl-change=${(e: Event) => {
@@ -2056,6 +2350,7 @@ export class ScionAgentConfigForm extends LitElement {
                 ? html`
                     <sl-select
                       placeholder="Select a service account..."
+                      size=${this.mode === 'edit' ? 'small' : 'medium'}
                       .value=${g.gcpServiceAccountId}
                       ?disabled=${off}
                       @sl-change=${(e: Event) => {
@@ -2079,22 +2374,180 @@ export class ScionAgentConfigForm extends LitElement {
     `;
   }
 
+  private updateSecretRow(index: number, patch: Partial<AgentSecretDraftRow>): void {
+    this.secretRows = this.secretRows.map((row, i) => (i === index ? { ...row, ...patch } : row));
+    this.emitChange();
+  }
+
+  private addSecretRow(): void {
+    if (this.secretRows.length >= MAX_CREATE_AGENT_SECRETS) return;
+    this.secretRows = [...this.secretRows, emptyAgentSecretRow()];
+    this.emitChange();
+  }
+
+  private removeSecretRow(index: number): void {
+    this.secretRows = this.secretRows.filter((_, i) => i !== index);
+    this.emitChange();
+  }
+
+  private renderCreateSecretsTab(): TemplateResult {
+    const activeCount = this.secretRows.filter((r) => !isAgentSecretRowEmpty(r)).length;
+    return html`
+      <div class="secrets-editor" data-testid="create-secrets-editor">
+        <div class="hint secrets-intro">
+          Encrypted secrets stored only for this agent. Values are write-only, go directly to the
+          secret backend at creation, and are never saved in drafts or the agent's environment
+          config. For secrets shared across agents, use
+          <a href="/profile/secrets" data-testid="profile-secrets-link">Profile Secrets</a>.
+        </div>
+
+        ${repeat(
+          this.secretRows,
+          (row) => row.id,
+          (row, i) => html`
+            <div class="secret-row" data-testid="secret-row" data-index=${i}>
+              <div class="secret-row-top">
+                <sl-input
+                  size="small"
+                  label=${row.type === 'file' ? 'Name' : 'Key'}
+                  data-field="key"
+                  placeholder=${row.type === 'file' ? 'e.g. ssh_deploy_key' : 'e.g. GITHUB_TOKEN'}
+                  .value=${row.key}
+                  ?disabled=${this.disabled}
+                  @sl-input=${(e: Event) =>
+                    this.updateSecretRow(i, {
+                      key: (e.target as HTMLElement & { value: string }).value,
+                    })}
+                ></sl-input>
+
+                <sl-select
+                  size="small"
+                  data-field="type"
+                  .value=${row.type}
+                  ?disabled=${this.disabled}
+                  @sl-change=${(e: Event) => {
+                    const nextType = (e.target as HTMLElement & { value: string })
+                      .value as SecretType;
+                    this.updateSecretRow(i, {
+                      type: nextType,
+                      ...(nextType !== 'file' ? { target: '' } : {}),
+                      injectionMode: nextType === 'on_demand' ? 'as_needed' : 'always',
+                    });
+                  }}
+                >
+                  <span slot="label" class="type-label-with-help">
+                    Type
+                    <sl-tooltip hoist data-testid="secret-type-tooltip">
+                      <div slot="content" class="secret-type-tooltip">
+                        <div><strong>Environment:</strong> injected as an env var at start.</div>
+                        <div><strong>File:</strong> written to the target path at start.</div>
+                        <div>
+                          <strong>On demand:</strong> never placed in the container — the agent
+                          reads it with <code>scion secret get --value KEY</code> and sees it in
+                          <code>scion secret list</code>.
+                        </div>
+                      </div>
+                      <sl-icon
+                        name="info-circle"
+                        class="type-help-icon"
+                        tabindex="0"
+                        aria-label="Secret type help"
+                      ></sl-icon>
+                    </sl-tooltip>
+                  </span>
+                  <sl-option value="environment">Environment</sl-option>
+                  <sl-option value="file">File</sl-option>
+                  <sl-option value="on_demand">On demand</sl-option>
+                </sl-select>
+
+                <sl-icon-button
+                  class="secret-remove-btn"
+                  name="trash"
+                  label="Remove secret"
+                  data-action="remove"
+                  ?disabled=${this.disabled}
+                  @click=${() => this.removeSecretRow(i)}
+                ></sl-icon-button>
+              </div>
+
+              <div class="secret-row-value">
+                <scion-secret-value-field
+                  data-field="value"
+                  .label=${'Value'}
+                  .secretKey=${row.key}
+                  .rowId=${row.id}
+                  .allowFileLoad=${row.type === 'file'}
+                  .disabled=${this.disabled}
+                  .showError=${true}
+                  @secret-value-change=${(e: CustomEvent<SecretValueChangeDetail>) =>
+                    this.updateSecretRow(i, { value: e.detail.value })}
+                ></scion-secret-value-field>
+              </div>
+
+              ${row.type === 'file'
+                ? html`
+                    <div class="secret-row-target">
+                      <sl-input
+                        size="small"
+                        label="Target path (required)"
+                        data-field="target"
+                        placeholder="e.g. ~/.ssh/id_ed25519 or /etc/app/key.pem"
+                        .value=${row.target}
+                        ?disabled=${this.disabled}
+                        @sl-input=${(e: Event) =>
+                          this.updateSecretRow(i, {
+                            target: (e.target as HTMLElement & { value: string }).value,
+                          })}
+                      ></sl-input>
+                    </div>
+                  `
+                : nothing}
+            </div>
+          `
+        )}
+
+        <div class="secrets-footer">
+          <sl-button
+            size="small"
+            variant="default"
+            data-testid="add-secret-row"
+            ?disabled=${this.disabled || this.secretRows.length >= MAX_CREATE_AGENT_SECRETS}
+            @click=${() => this.addSecretRow()}
+          >
+            <sl-icon slot="prefix" name="plus-lg"></sl-icon>
+            Add Secret
+          </sl-button>
+          ${activeCount > 0
+            ? html`<span class="hint" data-testid="secrets-count"
+                >${activeCount} / ${MAX_CREATE_AGENT_SECRETS} secrets</span
+              >`
+            : nothing}
+        </div>
+      </div>
+    `;
+  }
+
   override render() {
     if (this.mode === 'create') {
-      const groups = CREATE_TABS.map((t) => ({
+      const groups = this.createTabs.map((t) => ({
         ...t,
         fields: this.fields.filter((f) => f.tab === t.id),
       }));
       return html`
         <sl-tab-group>
           ${groups.map(
-            (g, i) => html`<sl-tab slot="nav" panel=${g.id} ?active=${i === 0}>${g.label}</sl-tab>`
+            (g, i) =>
+              html`<sl-tab slot="nav" panel=${g.id} ?active=${i === 0} data-testid="tab-${g.id}"
+                >${g.label}</sl-tab
+              >`
           )}
           ${groups.map(
             (g) => html`
               <sl-tab-panel name=${g.id}>
                 <section class="group" data-tab=${g.id}>
-                  ${g.fields.map((f) => this.renderField(f))}
+                  ${g.id === 'secrets'
+                    ? this.renderCreateSecretsTab()
+                    : g.fields.map((f) => this.renderField(f))}
                 </section>
               </sl-tab-panel>
             `
@@ -2103,20 +2556,24 @@ export class ScionAgentConfigForm extends LitElement {
       `;
     }
     const tier = this.grouping === 'tier';
+    // Edit mode: each section is a card, as on the agent and project
+    // settings pages, with its fields on a responsive grid (.fields).
     return html`
       ${this.showTierSummary ? this.renderSummary() : nothing}
       ${this.sections.map(
         (g) => html`
           <section
-            class="group"
+            class="group card"
             data-grouping=${this.grouping}
             data-section=${g.id}
             data-tab=${tier ? nothing : g.id}
           >
             <h3>${g.title}</h3>
-            ${tier && g.id === 'reincarnate'
-              ? this.renderReincarnateSection(g.fields)
-              : g.fields.map((f) => this.renderField(f))}
+            <div class="fields">
+              ${tier && g.id === 'reincarnate'
+                ? this.renderReincarnateSection(g.fields)
+                : g.fields.map((f) => this.renderField(f))}
+            </div>
           </section>
         `
       )}
@@ -2279,6 +2736,139 @@ export class ScionAgentConfigForm extends LitElement {
     scion-timezone-picker {
       flex: 1 1 auto;
       max-width: 28rem;
+    }
+    .secrets-editor {
+      display: flex;
+      flex-direction: column;
+      gap: 0.75rem;
+    }
+    .secrets-intro {
+      margin-top: 0;
+    }
+    .secret-row {
+      display: flex;
+      flex-direction: column;
+      gap: 0.5rem;
+      padding: 0.75rem;
+      border: 1px solid var(--scion-border, var(--sl-color-neutral-200));
+      border-radius: var(--scion-radius, var(--sl-border-radius-medium));
+      background: var(--scion-bg-subtle, var(--sl-color-neutral-50));
+    }
+    .secret-row-top {
+      display: grid;
+      grid-template-columns: 1fr 9.5rem auto;
+      gap: 0.5rem;
+      align-items: end;
+    }
+    .type-label-with-help {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+    }
+    .type-help-icon {
+      font-size: 0.875rem;
+      color: var(--scion-text-muted);
+      cursor: help;
+      vertical-align: middle;
+    }
+    .secret-type-tooltip {
+      display: flex;
+      flex-direction: column;
+      gap: 0.25rem;
+      text-align: left;
+      max-width: 24rem;
+      line-height: 1.4;
+    }
+    .secret-type-tooltip code {
+      font-family: var(--scion-font-mono);
+      font-size: 0.9em;
+    }
+    .secret-row-value {
+      display: flex;
+      align-items: flex-start;
+    }
+    .secret-row-value scion-secret-value-field {
+      flex: 1 1 auto;
+      min-width: 0;
+    }
+    .secret-remove-btn {
+      flex-shrink: 0;
+    }
+    .secrets-footer {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+    }
+
+    /* ---- Edit mode: card sections, as on the agent and project settings pages ---- */
+    .group.card {
+      background: var(--scion-surface, #ffffff);
+      border: 1px solid var(--scion-border, #e2e8f0);
+      border-radius: var(--scion-radius-lg, 0.75rem);
+      padding: 1.5rem;
+      margin-bottom: 1.5rem;
+    }
+    .group.card h3 {
+      font-size: 1.125rem;
+      font-weight: 600;
+      color: var(--scion-text, #1e293b);
+      margin: 0 0 1.25rem;
+      padding-bottom: 0.75rem;
+      border-bottom: 1px solid var(--scion-border, #e2e8f0);
+    }
+    /* Short fields pair up on wide screens; long ones take the full row;
+       narrow screens get one column. Each column's minimum is half the row
+       less 1.5rem: with the 2rem gap, three columns can never fit, and the
+       0.5rem left over keeps two columns from dropping to one when the
+       width rounds by a subpixel (fractional widths, 125%/150% scaling). */
+    .group.card .fields {
+      display: grid;
+      grid-template-columns: repeat(
+        auto-fit,
+        minmax(max(min(100%, 22rem), calc(50% - 1.5rem)), 1fr)
+      );
+      gap: 1.25rem 2rem;
+      align-items: start;
+    }
+    .group.card .field {
+      margin-bottom: 0;
+      min-width: 0;
+    }
+    .group.card .field[data-control='textarea'],
+    .group.card .field[data-control='env'],
+    .group.card .field[data-control='labels'],
+    .group.card .field[data-control='resources'],
+    .group.card .field[data-control='suspend-policy'],
+    .group.card .field[data-key^='gcp_identity'],
+    .group.card .subhead {
+      grid-column: 1 / -1;
+    }
+    .group.card .subhead {
+      margin: 0.25rem 0 0;
+    }
+    .group.card .label {
+      font-size: 0.875rem;
+      color: var(--scion-text, #1e293b);
+    }
+    .group.card .row sl-input,
+    .group.card .row sl-select:not(.alias),
+    .group.card .row sl-textarea,
+    .group.card .row sl-range,
+    .group.card scion-timezone-picker {
+      max-width: none;
+    }
+    .group.card .field[data-control='textarea'] .row {
+      align-items: flex-start;
+    }
+    .group.card .grid {
+      max-width: none;
+    }
+    .group.card .status,
+    .group.card .hint,
+    .group.card .inherited,
+    .group.card .sub-label,
+    .group.card .env-readonly {
+      color: var(--scion-text-muted, #64748b);
     }
   `;
 }

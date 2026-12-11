@@ -25,6 +25,33 @@ harnesses/copilot/
 scion harness-config install harnesses/copilot
 ```
 
+## Copilot CLI Version
+
+`Dockerfile` pins `ARG COPILOT_CLI_VERSION` to a known-good release of
+[`github/copilot-cli`](https://github.com/github/copilot-cli/releases) instead
+of defaulting to `latest`, and runs a build-time smoke check that parses the
+`command:` flags from `config.yaml` and verifies `copilot <flags> --version`
+exits 0 before the image is published.
+
+The CLI is installed from npm as
+[`@github/copilot`](https://www.npmjs.com/package/@github/copilot), the same
+way the claude harness installs Claude Code. npm verifies the package against
+the registry's integrity hash. To build behind a network that blocks
+`registry.npmjs.org`, build core-base with `--build-arg NPM_REGISTRY=<mirror>`.
+The harness images inherit it as `NPM_CONFIG_REGISTRY`, which takes precedence
+over a `registry=` line in `.npmrc`. If the mirror needs credentials, pass an
+`.npmrc` holding only the auth lines as a build secret:
+`--secret id=npmrc,src=<path to .npmrc>`.
+
+To bump the bundled CLI version:
+
+1. Update `ARG COPILOT_CLI_VERSION` in `harnesses/copilot/Dockerfile` to the
+   target release (without the leading `v`).
+2. Rebuild the image (or pass `--build-arg COPILOT_CLI_VERSION=<version>` for
+   ad-hoc testing; `--build-arg COPILOT_CLI_VERSION=latest` remains supported).
+   If the new release removed or renamed any configured launch flag, the
+   build-time smoke check fails the build immediately.
+
 ## Authentication
 
 The Copilot CLI requires a GitHub account with an active Copilot subscription.
@@ -53,10 +80,15 @@ browser-based OAuth device flow, then capture credentials:
 python3 /home/scion/.scion/harness/capture_auth.py
 ```
 
-In no-auth mode Copilot runs with no session bus (`no-auth-env.yaml` sets
-`DBUS_SESSION_BUS_ADDRESS` to a path that never exists), and the sign-in is
-kept in `~/.copilot/config.json`, the file the capture script reads. Starts
-with a token or a captured credential file do not set it.
+Copilot always runs with no session bus: `config.yaml` sets
+`DBUS_SESSION_BUS_ADDRESS` to `disabled:` for every start, so a keychain
+lookup fails at once instead of starting a `dbus-daemon` and
+`gnome-keyring-daemon` that are never reaped. The sign-in is therefore kept in
+`~/.copilot/config.json`, the file the capture script reads. (`no-auth-env.yaml`
+still names a missing bus path for no-auth mode; the value from `config.yaml`
+is already set, so it is kept.) To give Copilot a real keyring, run a session
+bus in your image and override the variable for the `copilot` harness, for
+example in `harness_overrides`.
 
 ### Credential File (`COPILOT_CONFIG`)
 

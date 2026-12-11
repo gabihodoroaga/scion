@@ -18,15 +18,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"entgo.io/ent/dialect"
 	entsql "entgo.io/ent/dialect/sql"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/conversation"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/message"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/predicate"
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
@@ -52,9 +55,14 @@ type MessagePublisher interface {
 // MessageStore implements store.MessageStore using the Ent ORM.
 type MessageStore struct {
 	client *ent.Client
+	inTx   bool
 	// publisher, when non-nil, is notified after each successful CreateMessage.
 	// See MessagePublisher.
 	publisher MessagePublisher
+	// pendingPublish, when non-nil (inside CompositeStore.WithTx), collects
+	// newly created messages so CompositeStore.WithTx invokes publisher only
+	// after tx.Commit() succeeds (ptone/scion#8136).
+	pendingPublish *[]*store.Message
 	// pendingLogger receives the entered-pending line for a row that took the
 	// schema default dispatch_state (ptone/scion#4827). Nil means
 	// slog.Default(). Tests set it to capture the line.
@@ -80,8 +88,17 @@ func entMessageToStore(e *ent.Message) *store.Message {
 	if e.ConversationID != nil {
 		conversationID = e.ConversationID.String()
 	}
+	var fanoutPrimaryID string
+	if e.FanoutPrimaryID != nil {
+		fanoutPrimaryID = e.FanoutPrimaryID.String()
+	}
 	senderProjectID := uuidPtrToStringPtr(e.SenderProjectID)
 	recipientProjectID := uuidPtrToStringPtr(e.RecipientProjectID)
+
+	var conversationSeq int64
+	if e.ConversationSeq != nil {
+		conversationSeq = *e.ConversationSeq
+	}
 
 	return &store.Message{
 		ID:                    e.ID.String(),
@@ -98,17 +115,53 @@ func entMessageToStore(e *ent.Message) *store.Message {
 		AgentID:               e.AgentID,
 		GroupID:               e.GroupID,
 		Channel:               e.Channel,
-		ThreadID:              e.ThreadID,
 		ConversationID:        conversationID,
+		ConversationSeq:       conversationSeq,
 		CreatedAt:             e.Created,
 		SenderProjectID:       senderProjectID,
 		RecipientProjectID:    recipientProjectID,
 		AuthorizingUserID:     derefString(e.AuthorizingUserID),
 		DelegationGrantID:     derefString(e.DelegationGrantID),
 		DispatchState:         e.DispatchState,
-		DispatchedAt:          e.DispatchedAt,
+		DispatchedAt:          timePtrUTC(e.DispatchedAt),
+		DeliveredAt:           timePtrUTC(e.DeliveredAt),
+		DeliveringAt:          timePtrUTC(e.DeliveringAt),
+		DeliveryOutcome:       parseDeliveryOutcome(e.DeliveryOutcome),
+		DeliveryStatus:        store.DeriveMessageDeliveryStatus(e.Type, e.DispatchState),
 		DispatchFailureReason: e.DispatchFailureReason,
+		HoldUntil:             timePtrUTC(e.HoldUntil),
+		HoldLaunchID:          derefString(e.HoldLaunchID),
+		HoldKind:              derefString(e.HoldKind),
+		NotReached:            derefString(e.NotReached),
+		NotReachedAt:          timePtrUTC(e.NotReachedAt),
+		ScheduledEventID:      derefString(e.ScheduledEventID),
+		TriggerFireID:         derefString(e.TriggerFireID),
+		ChatV2Origin:          e.ChatV2Origin,
+		FanoutCopy:            e.FanoutCopy,
+		FanoutPrimaryID:       fanoutPrimaryID,
 	}
+}
+
+// timePtrUTC normalizes a nullable timestamp to UTC so callers observe
+// consistent time.UTC values across SQLite and PostgreSQL (pgx scans
+// timestamptz columns in time.Local).
+func timePtrUTC(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	u := t.UTC()
+	return &u
+}
+
+func parseDeliveryOutcome(raw *string) *store.DeliveryOutcome {
+	if raw == nil || *raw == "" {
+		return nil
+	}
+	var out store.DeliveryOutcome
+	if err := json.Unmarshal([]byte(*raw), &out); err != nil {
+		return nil
+	}
+	return &out
 }
 
 // uuidPtrToStringPtr converts a nullable UUID column to the nullable string
@@ -137,34 +190,22 @@ func (s *MessageStore) CreateMessage(ctx context.Context, msg *store.Message) er
 		return err
 	}
 
-	create := s.client.Message.Create().
-		SetID(uid).
-		SetProjectID(pid).
-		SetSender(msg.Sender).
-		SetSenderID(msg.SenderID).
-		SetRecipient(msg.Recipient).
-		SetRecipientID(msg.RecipientID).
-		SetMsg(msg.Msg).
-		SetType(msg.Type).
-		SetUrgent(msg.Urgent).
-		SetBroadcasted(msg.Broadcasted).
-		SetRead(msg.Read).
-		SetAgentID(msg.AgentID).
-		SetGroupID(msg.GroupID)
-
-	if msg.Channel != "" {
-		create.SetChannel(msg.Channel)
-	}
-	if msg.ThreadID != "" {
-		create.SetThreadID(msg.ThreadID)
-	}
+	var (
+		hasConvID bool
+		convUUID  uuid.UUID
+	)
 	if msg.ConversationID != "" {
 		cid, err := parseUUID(msg.ConversationID)
 		if err != nil {
 			return err
 		}
-		create.SetConversationID(cid)
+		hasConvID = true
+		convUUID = cid
 	}
+	var (
+		hasSenderProj bool
+		senderProjID  uuid.UUID
+	)
 	// Cross-project provenance (ptone/scion#2282). An absent or empty stamp
 	// persists as NULL; a malformed one is rejected like any other bad ID.
 	if msg.SenderProjectID != nil && *msg.SenderProjectID != "" {
@@ -172,61 +213,272 @@ func (s *MessageStore) CreateMessage(ctx context.Context, msg *store.Message) er
 		if err != nil {
 			return err
 		}
-		create.SetSenderProjectID(spid)
+		hasSenderProj = true
+		senderProjID = spid
 	}
+	var (
+		hasRecipientProj bool
+		recipientProjID  uuid.UUID
+	)
 	if msg.RecipientProjectID != nil && *msg.RecipientProjectID != "" {
 		rpid, err := parseUUID(*msg.RecipientProjectID)
 		if err != nil {
 			return err
 		}
-		create.SetRecipientProjectID(rpid)
+		hasRecipientProj = true
+		recipientProjID = rpid
 	}
-	// Delegated-send attribution (.design/agent-delegation.md §14.5). An
-	// empty value persists as NULL.
-	if msg.AuthorizingUserID != "" {
-		create.SetAuthorizingUserID(msg.AuthorizingUserID)
+	var (
+		hasFanoutPrimary bool
+		fanoutPrimaryID  uuid.UUID
+	)
+	if msg.FanoutPrimaryID != "" {
+		fpid, err := parseUUID(msg.FanoutPrimaryID)
+		if err != nil {
+			return err
+		}
+		hasFanoutPrimary = true
+		fanoutPrimaryID = fpid
 	}
-	if msg.DelegationGrantID != "" {
-		create.SetDelegationGrantID(msg.DelegationGrantID)
-	}
-	if msg.Type == "" {
-		create.SetType("instruction")
-	}
+
 	// An empty DispatchState takes the schema default ("pending"); that row is
 	// logged below once it is persisted.
 	defaulted := msg.DispatchState == ""
-	if msg.DispatchState != "" {
-		create.SetDispatchState(msg.DispatchState)
-	}
-	if msg.DispatchedAt != nil {
-		create.SetDispatchedAt(*msg.DispatchedAt)
-	}
-	// A row may be born failed (e.g. a group member that is not
-	// deliverable), so its reason must persist with the same write.
-	if msg.DispatchFailureReason != nil {
-		create.SetDispatchFailureReason(*msg.DispatchFailureReason)
-	}
-	if !msg.CreatedAt.IsZero() {
-		create.SetCreated(msg.CreatedAt)
+
+	// Resolve the message timestamp up front so the inserted row and
+	// conversations.last_activity_at share the exact same UTC instant.
+	activityAt := msg.CreatedAt.UTC()
+	if msg.CreatedAt.IsZero() {
+		activityAt = time.Now().UTC()
 	}
 
-	created, err := create.Save(ctx)
-	if err != nil {
-		return mapError(err)
+	buildCreate := func(mc *ent.MessageClient, seq int64, hasSeq bool) *ent.MessageCreate {
+		create := mc.Create().
+			SetID(uid).
+			SetProjectID(pid).
+			SetSender(msg.Sender).
+			SetSenderID(msg.SenderID).
+			SetRecipient(msg.Recipient).
+			SetRecipientID(msg.RecipientID).
+			SetMsg(msg.Msg).
+			SetType(msg.Type).
+			SetUrgent(msg.Urgent).
+			SetBroadcasted(msg.Broadcasted).
+			SetRead(msg.Read).
+			SetAgentID(msg.AgentID).
+			SetGroupID(msg.GroupID).
+			SetChatV2Origin(msg.ChatV2Origin).
+			SetFanoutCopy(msg.FanoutCopy)
+
+		if msg.Channel != "" {
+			create.SetChannel(msg.Channel)
+		}
+		if hasConvID {
+			create.SetConversationID(convUUID)
+		}
+		if hasSeq {
+			create.SetConversationSeq(seq)
+		}
+		if hasSenderProj {
+			create.SetSenderProjectID(senderProjID)
+		}
+		if hasRecipientProj {
+			create.SetRecipientProjectID(recipientProjID)
+		}
+		if hasFanoutPrimary {
+			create.SetFanoutPrimaryID(fanoutPrimaryID)
+		}
+		// Delegated-send attribution (.design/agent-delegation.md §14.5). An
+		// empty value persists as NULL.
+		if msg.AuthorizingUserID != "" {
+			create.SetAuthorizingUserID(msg.AuthorizingUserID)
+		}
+		if msg.DelegationGrantID != "" {
+			create.SetDelegationGrantID(msg.DelegationGrantID)
+		}
+		if msg.Type == "" {
+			create.SetType("instruction")
+		}
+		if msg.DispatchState != "" {
+			create.SetDispatchState(msg.DispatchState)
+		}
+		if msg.DispatchedAt != nil {
+			create.SetDispatchedAt(*msg.DispatchedAt)
+		}
+		// A row may be born failed (e.g. a group member that is not
+		// deliverable), so its reason must persist with the same write.
+		if msg.DispatchFailureReason != nil {
+			create.SetDispatchFailureReason(*msg.DispatchFailureReason)
+		}
+		if msg.HoldUntil != nil {
+			create.SetHoldUntil(*msg.HoldUntil)
+		}
+		if msg.HoldLaunchID != "" {
+			create.SetHoldLaunchID(msg.HoldLaunchID)
+		}
+		if msg.HoldKind != "" {
+			create.SetHoldKind(msg.HoldKind)
+		}
+		if msg.NotReached != "" {
+			create.SetNotReached(msg.NotReached)
+		}
+		if msg.NotReachedAt != nil {
+			create.SetNotReachedAt(*msg.NotReachedAt)
+		}
+		if msg.ScheduledEventID != "" {
+			create.SetScheduledEventID(msg.ScheduledEventID)
+		}
+		if msg.TriggerFireID != "" {
+			create.SetTriggerFireID(msg.TriggerFireID)
+		}
+		if !msg.CreatedAt.IsZero() {
+			create.SetCreated(msg.CreatedAt)
+		} else {
+			create.SetCreated(activityAt)
+		}
+		return create
 	}
+
+	bumpActivityAt := activityAt
+	if msg.SkipConversationActivity {
+		bumpActivityAt = time.Time{}
+	}
+
+	var created *ent.Message
+	if hasConvID && !s.inTx {
+		// Allocate conversation_seq and insert the message in one transaction
+		// so the conversation row lock is held until commit and seq order
+		// equals commit order (ptone/scion#8136 §3.2).
+		tx, txErr := s.client.Tx(ctx)
+		if txErr != nil {
+			return markTransient(fmt.Errorf("begin create message tx: %w", txErr))
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		seq, hasSeq, bumpErr := bumpConversationSeq(ctx, tx.Client().Driver(), convUUID, bumpActivityAt)
+		if bumpErr != nil {
+			return markTransient(mapError(bumpErr))
+		}
+		created, err = buildCreate(tx.Message, seq, hasSeq).Save(ctx)
+		if err != nil {
+			return markTransient(mapError(err))
+		}
+		if commitErr := tx.Commit(); commitErr != nil {
+			return markTransient(fmt.Errorf("commit create message tx: %w", commitErr))
+		}
+	} else {
+		var (
+			seq    int64
+			hasSeq bool
+		)
+		if hasConvID {
+			var bumpErr error
+			seq, hasSeq, bumpErr = bumpConversationSeq(ctx, s.client.Driver(), convUUID, bumpActivityAt)
+			if bumpErr != nil {
+				return markTransient(mapError(bumpErr))
+			}
+		}
+		created, err = buildCreate(s.client.Message, seq, hasSeq).Save(ctx)
+		if err != nil {
+			return mapError(err)
+		}
+	}
+
 	msg.CreatedAt = created.Created
 	msg.Type = created.Type
 	msg.DispatchState = created.DispatchState
+	if created.ConversationSeq != nil {
+		msg.ConversationSeq = *created.ConversationSeq
+	}
 	if defaulted && created.DispatchState == store.MessageDispatchPending {
 		s.logDefaultedPending(msg)
 	}
 
-	// Design-in: announce the new message for LISTEN/NOTIFY subscribers.
-	// Best-effort — a publish failure must not fail the write that succeeded.
-	if s.publisher != nil {
+	// Design-in: announce the new message after commit for LISTEN/NOTIFY /
+	// feed wakeup subscribers. Best-effort — a publish failure must not fail
+	// the write that succeeded. Inside WithTx, defer publication until the
+	// enclosing transaction commits so wakeups never arrive before visibility.
+	if s.inTx {
+		if s.pendingPublish != nil {
+			cp := *msg
+			*s.pendingPublish = append(*s.pendingPublish, &cp)
+		}
+	} else if s.publisher != nil {
 		_ = s.publisher.PublishUserMessage(ctx, msg)
 	}
 	return nil
+}
+
+// lastMissingConvWarnUnix rate-limits missing-conversation warnings from
+// bumpConversationSeq to at most once per minute across the process.
+var lastMissingConvWarnUnix atomic.Int64
+
+// bumpConversationSeq atomically increments conversations.last_message_seq for
+// cid, advances conversations.last_activity_at when activityAt is non-zero and
+// newer than the stored value, and returns the new sequence number. When no
+// conversation row exists for cid (for example synthetic messages in tests that
+// do not seed a conversation), it logs a rate-limited warning and returns
+// (0, false, nil) so CreateMessage leaves conversation_seq NULL.
+func bumpConversationSeq(ctx context.Context, drv dialect.Driver, cid uuid.UUID, activityAt time.Time) (int64, bool, error) {
+	var (
+		query string
+		args  []any
+	)
+	isPostgres := drv.Dialect() == dialect.Postgres
+	if activityAt.IsZero() {
+		ph := "?"
+		if isPostgres {
+			ph = "$1"
+		}
+		query = "UPDATE " + conversation.Table +
+			" SET " + conversation.FieldLastMessageSeq + " = " + conversation.FieldLastMessageSeq + " + 1" +
+			" WHERE " + conversation.FieldID + " = " + ph +
+			" RETURNING " + conversation.FieldLastMessageSeq
+		args = []any{cid}
+	} else if isPostgres {
+		query = "UPDATE " + conversation.Table +
+			" SET " + conversation.FieldLastMessageSeq + " = " + conversation.FieldLastMessageSeq + " + 1, " +
+			conversation.FieldLastActivityAt + " = CASE WHEN " + conversation.FieldLastActivityAt + " < $1 THEN $1 ELSE " + conversation.FieldLastActivityAt + " END, " +
+			conversation.FieldArchivedAt + " = NULL" +
+			" WHERE " + conversation.FieldID + " = $2" +
+			" RETURNING " + conversation.FieldLastMessageSeq
+		args = []any{timeArg(dialect.Postgres, activityAt.UTC()), cid}
+	} else {
+		// Strip any legacy SQLite monotonic-clock suffix (" m=...") before
+		// comparing against canonical UTC text (see timeColumnExpr).
+		col := conversation.FieldLastActivityAt
+		normCol := "(CASE WHEN instr(" + col + ", ' m=') > 0 THEN substr(" + col + ", 1, instr(" + col + ", ' m=') - 1) ELSE " + col + " END)"
+		query = "UPDATE " + conversation.Table +
+			" SET " + conversation.FieldLastMessageSeq + " = " + conversation.FieldLastMessageSeq + " + 1, " +
+			col + " = CASE WHEN " + normCol + " < ? THEN ? ELSE " + col + " END, " +
+			conversation.FieldArchivedAt + " = NULL" +
+			" WHERE " + conversation.FieldID + " = ?" +
+			" RETURNING " + conversation.FieldLastMessageSeq
+		tsArg := timeArg(drv.Dialect(), activityAt)
+		args = []any{tsArg, tsArg, cid}
+	}
+	var rows entsql.Rows
+	if err := drv.Query(ctx, query, args, &rows); err != nil {
+		return 0, false, err
+	}
+	defer func() { _ = rows.Close() }()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return 0, false, err
+		}
+		now := time.Now().Unix()
+		prev := lastMissingConvWarnUnix.Load()
+		if now-prev >= 60 && lastMissingConvWarnUnix.CompareAndSwap(prev, now) {
+			slog.WarnContext(ctx, "bumpConversationSeq: conversation row not found; leaving conversation_seq NULL",
+				"conversation_id", cid.String())
+		}
+		return 0, false, nil
+	}
+	var seq int64
+	if err := rows.Scan(&seq); err != nil {
+		return 0, false, err
+	}
+	return seq, true, nil
 }
 
 // GetMessage returns a single message by ID.
@@ -424,14 +676,14 @@ func (s *MessageStore) ListMessages(ctx context.Context, filter store.MessageFil
 	if filter.Type != "" {
 		query.Where(message.TypeEQ(filter.Type))
 	}
-	if filter.ExcludeType != "" {
-		query.Where(message.TypeNEQ(filter.ExcludeType))
+	if len(filter.ExcludeTypes) > 0 {
+		query.Where(message.TypeNotIn(filter.ExcludeTypes...))
+	}
+	if filter.ExcludeFanoutCopies {
+		query.Where(message.FanoutCopyEQ(false))
 	}
 	if filter.Channel != "" {
 		query.Where(message.ChannelEQ(filter.Channel))
-	}
-	if filter.ThreadID != "" {
-		query.Where(message.ThreadIDEQ(filter.ThreadID))
 	}
 	if filter.ConversationID != "" {
 		cid, err := parseUUID(filter.ConversationID)
@@ -465,7 +717,12 @@ func (s *MessageStore) ListMessages(ctx context.Context, filter store.MessageFil
 
 	ascending := strings.EqualFold(opts.SortDir, "asc")
 
-	// Apply cursor-based keyset pagination.
+	// Apply cursor-based keyset pagination as a row-value comparison
+	// (created, id) > (?, ?) or (created, id) < (?, ?). Both SQLite (3.15+)
+	// and Postgres support row-value comparisons and use them to seek the
+	// composite (..., created, id) index directly, avoiding the walk-and-filter
+	// and post-ANALYZE MULTI-INDEX OR + TEMP B-TREE sort that the expanded
+	// OR form triggers on SQLite (ptone/scion#6590).
 	// The cursor is a self-contained base64-encoded string carrying (created, id).
 	// This avoids a DB round-trip and makes pagination resilient to message deletion.
 	if opts.Cursor != "" {
@@ -473,23 +730,20 @@ func (s *MessageStore) ListMessages(ctx context.Context, filter store.MessageFil
 		if err != nil {
 			return nil, fmt.Errorf("invalid cursor: %w", err)
 		}
+		op := " < "
 		if ascending {
-			query.Where(message.Or(
-				message.CreatedGT(cursorCreated),
-				message.And(
-					message.CreatedEQ(cursorCreated),
-					message.IDGT(cursorID),
-				),
-			))
-		} else {
-			query.Where(message.Or(
-				message.CreatedLT(cursorCreated),
-				message.And(
-					message.CreatedEQ(cursorCreated),
-					message.IDLT(cursorID),
-				),
-			))
+			op = " > "
 		}
+		query.Where(func(sel *entsql.Selector) {
+			createdCol := sel.C(message.FieldCreated)
+			idCol := sel.C(message.FieldID)
+			createdArg := timeArg(sel.Dialect(), cursorCreated)
+			sel.Where(entsql.P(func(b *entsql.Builder) {
+				b.WriteByte('(').WriteString(createdCol).WriteString(", ").WriteString(idCol).WriteByte(')').
+					WriteString(op).
+					WriteByte('(').Arg(createdArg).WriteString(", ").Arg(cursorID).WriteByte(')')
+			}))
+		})
 	}
 
 	// The keyset cursor and the ORDER BY use the raw created column so the
@@ -619,8 +873,11 @@ func (s *MessageStore) MarkAllMessagesRead(ctx context.Context, recipientID stri
 	return err
 }
 
-// SetMessageConversationID updates the conversation_id on an existing message.
-// Used by Phase 4 backfill to link legacy messages to Conversation records.
+// SetMessageConversationID updates the conversation_id on an existing message
+// and re-allocates conversation_seq in the target conversation within a single
+// transaction so conversation_seq stays monotonic without duplicate sequences
+// and commit-order guarantees hold (ptone/scion#8136).
+// Returns ErrNotFound if the message doesn't exist.
 func (s *MessageStore) SetMessageConversationID(ctx context.Context, messageID, conversationID string) error {
 	mid, err := parseUUID(messageID)
 	if err != nil {
@@ -630,15 +887,52 @@ func (s *MessageStore) SetMessageConversationID(ctx context.Context, messageID, 
 	if err != nil {
 		return err
 	}
-	n, err := s.client.Message.Update().
-		Where(message.IDEQ(mid)).
-		SetConversationID(cid).
-		Save(ctx)
-	if err != nil {
-		return mapError(err)
+
+	apply := func(mc *ent.MessageClient, drv dialect.Driver) error {
+		existing, getErr := mc.Query().
+			Where(message.IDEQ(mid)).
+			Select(message.FieldID, message.FieldConversationID, message.FieldConversationSeq).
+			Only(ctx)
+		if getErr != nil {
+			return mapError(getErr)
+		}
+		// Already in the target conversation with an allocated sequence: no-op.
+		if existing.ConversationID != nil && *existing.ConversationID == cid && existing.ConversationSeq != nil {
+			return nil
+		}
+
+		seq, hasSeq, bumpErr := bumpConversationSeq(ctx, drv, cid, time.Time{})
+		if bumpErr != nil {
+			return markTransient(mapError(bumpErr))
+		}
+
+		upd := mc.UpdateOneID(mid).SetConversationID(cid)
+		if hasSeq {
+			upd.SetConversationSeq(seq)
+		} else {
+			upd.ClearConversationSeq()
+		}
+		if _, saveErr := upd.Save(ctx); saveErr != nil {
+			return markTransient(mapError(saveErr))
+		}
+		return nil
 	}
-	if n == 0 {
-		return store.ErrNotFound
+
+	if s.inTx {
+		return apply(s.client.Message, s.client.Driver())
+	}
+
+	tx, txErr := s.client.Tx(ctx)
+	if txErr != nil {
+		return markTransient(fmt.Errorf("begin set message conversation tx: %w", txErr))
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := apply(tx.Message, tx.Client().Driver()); err != nil {
+		return err
+	}
+	if commitErr := tx.Commit(); commitErr != nil {
+		return markTransient(fmt.Errorf("commit set message conversation tx: %w", commitErr))
 	}
 	return nil
 }

@@ -17,12 +17,13 @@ package runtime
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -94,7 +95,10 @@ func TestResolveContainerID(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := resolveContainerID(agents, tt.id)
+			got, err := resolveContainerID(agents, tt.id)
+			if err != nil {
+				t.Fatalf("resolveContainerID(%q) unexpected error: %v", tt.id, err)
+			}
 			if got != tt.want {
 				t.Errorf("resolveContainerID(%q) = %q, want %q", tt.id, got, tt.want)
 			}
@@ -113,94 +117,134 @@ func TestResolveContainerID_SlugMatchesAgentName(t *testing.T) {
 		},
 	}
 
-	got := resolveContainerID(agents, "foo")
+	got, err := resolveContainerID(agents, "foo")
+	if err != nil {
+		t.Fatalf("resolveContainerID(\"foo\") unexpected error: %v", err)
+	}
 	if got != "a1b2c3d4e5f60000" {
 		t.Errorf("resolveContainerID(\"foo\") = %q, want %q", got, "a1b2c3d4e5f60000")
 	}
 }
 
-// homeDirForTest pins $HOME to a deterministic, test-isolated directory and
-// returns it, for test cases that need a value ValidateWorkspaceSource's
-// floors refuse regardless of the host running the test.
-func homeDirForTest(t *testing.T) string {
-	t.Helper()
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	return home
-}
+func TestFindContainerAgent_SharedPrefix(t *testing.T) {
+	// Two containers sharing a >=12-char prefix (common with Apple Container
+	// IDs such as "<project>--<agent>", and possible with hex container IDs).
+	longerFirst := []api.AgentInfo{
+		{ContainerID: "myproject--agent-10", Name: "agent-10"},
+		{ContainerID: "myproject--agent-1", Name: "agent-1"},
+		{ContainerID: "unique1234567890", Name: "unique"},
+	}
+	shorterFirst := []api.AgentInfo{
+		{ContainerID: "myproject--agent-1", Name: "agent-1"},
+		{ContainerID: "myproject--agent-10", Name: "agent-10"},
+		{ContainerID: "unique1234567890", Name: "unique"},
+	}
 
-func TestSyncGCSVolumesValidation(t *testing.T) {
-	encode := func(t *testing.T, volumes []gcsVolumeInfo) string {
-		t.Helper()
-		data, err := json.Marshal(volumes)
+	t.Run("exact shorter ID wins when longer appears first", func(t *testing.T) {
+		got, err := findContainerAgent(longerFirst, "myproject--agent-1")
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("unexpected error: %v", err)
 		}
-		return base64.StdEncoding.EncodeToString(data)
-	}
+		if got == nil || got.ContainerID != "myproject--agent-1" {
+			t.Errorf("got %+v, want myproject--agent-1", got)
+		}
+	})
 
-	tests := []struct {
-		name      string
-		encoded   string
-		direction SyncDirection
-		wantError string
-	}{
-		{
-			name:      "invalid base64",
-			encoded:   "%%%",
-			direction: SyncTo,
-			wantError: "failed to decode gcs volume info",
-		},
-		{
-			name:      "invalid json",
-			encoded:   base64.StdEncoding.EncodeToString([]byte("not json")),
-			direction: SyncTo,
-			wantError: "failed to parse gcs volume info",
-		},
-		{
-			name:      "direction required for sourced volume",
-			encoded:   encode(t, []gcsVolumeInfo{{Source: "/workspace", Bucket: "bucket"}}),
-			direction: SyncUnspecified,
-			wantError: "sync direction must be specified for GCS volumes",
-		},
-		{
-			name:      "empty source skipped",
-			encoded:   encode(t, []gcsVolumeInfo{{Bucket: "bucket"}}),
-			direction: SyncUnspecified,
-		},
-		{
-			name:      "empty list",
-			encoded:   encode(t, nil),
-			direction: SyncUnspecified,
-		},
-		{
-			name:      "root source rejected",
-			encoded:   encode(t, []gcsVolumeInfo{{Source: "/", Bucket: "bucket"}}),
-			direction: SyncTo,
-			wantError: "invalid GCS volume source",
-		},
-		{
-			name:      "home directory source rejected",
-			encoded:   encode(t, []gcsVolumeInfo{{Source: homeDirForTest(t), Bucket: "bucket"}}),
-			direction: SyncTo,
-			wantError: "invalid GCS volume source",
-		},
-	}
+	t.Run("exact longer ID wins when shorter appears first", func(t *testing.T) {
+		got, err := findContainerAgent(shorterFirst, "myproject--agent-10")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got == nil || got.ContainerID != "myproject--agent-10" {
+			t.Errorf("got %+v, want myproject--agent-10", got)
+		}
+	})
 
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			err := syncGCSVolumes(context.Background(), test.encoded, test.direction)
-			if test.wantError == "" {
-				if err != nil {
-					t.Fatalf("syncGCSVolumes() error = %v", err)
-				}
-				return
-			}
-			if err == nil || !strings.Contains(err.Error(), test.wantError) {
-				t.Fatalf("syncGCSVolumes() error = %v, want %q", err, test.wantError)
-			}
-		})
-	}
+	t.Run("unique forward prefix resolves", func(t *testing.T) {
+		got, err := findContainerAgent(longerFirst, "unique123456")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got == nil || got.ContainerID != "unique1234567890" {
+			t.Errorf("got %+v, want unique1234567890", got)
+		}
+	})
+
+	t.Run("ambiguous prefix returns ErrAmbiguousContainerID", func(t *testing.T) {
+		got, err := findContainerAgent(longerFirst, "myproject--agent-")
+		if !errors.Is(err, ErrAmbiguousContainerID) {
+			t.Fatalf("err = %v, want ErrAmbiguousContainerID", err)
+		}
+		if got != nil {
+			t.Errorf("got %+v, want nil", got)
+		}
+		resolved, resErr := resolveContainerID(longerFirst, "myproject--agent-")
+		if !errors.Is(resErr, ErrAmbiguousContainerID) || resolved != "" {
+			t.Errorf("resolveContainerID = (%q, %v), want (\"\", ErrAmbiguousContainerID)", resolved, resErr)
+		}
+	})
+
+	t.Run("reverse prefix is not accepted", func(t *testing.T) {
+		got, err := findContainerAgent(longerFirst, "myproject--agent-100")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got != nil {
+			t.Errorf("reverse prefix matched %+v, want nil", got)
+		}
+		// resolveContainerID falls back to raw id when unmatched.
+		resolved, resErr := resolveContainerID(longerFirst, "myproject--agent-100")
+		if resErr != nil || resolved != "myproject--agent-100" {
+			t.Errorf("resolveContainerID = (%q, %v), want (\"myproject--agent-100\", nil)", resolved, resErr)
+		}
+	})
+
+	t.Run("prefix shorter than 12 chars is not accepted", func(t *testing.T) {
+		got, err := findContainerAgent(longerFirst, "unique12345")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got != nil {
+			t.Errorf("short prefix matched %+v, want nil", got)
+		}
+	})
+
+	t.Run("exact ID beats exact name match", func(t *testing.T) {
+		// Container A's Name equals Container B's full ContainerID and appears
+		// first; querying that ID must select Container B by exact ID.
+		agents := []api.AgentInfo{
+			{ContainerID: "aaaa111122223333", Name: "bbbb444455556666"},
+			{ContainerID: "bbbb444455556666", Name: "other-agent"},
+		}
+		got, err := findContainerAgent(agents, "bbbb444455556666")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got == nil || got.ContainerID != "bbbb444455556666" {
+			t.Errorf("got %+v, want bbbb444455556666", got)
+		}
+	})
+
+	t.Run("exact name beats prefix ID match", func(t *testing.T) {
+		agents := []api.AgentInfo{
+			{ContainerID: "my-long-agent-name-extra", Name: "other"},
+			{ContainerID: "ffff000011112222", Name: "my-long-agent-name"},
+		}
+		got, err := findContainerAgent(agents, "my-long-agent-name")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if got == nil || got.ContainerID != "ffff000011112222" {
+			t.Errorf("got %+v, want ffff000011112222", got)
+		}
+	})
+
+	t.Run("empty id returns nil without error", func(t *testing.T) {
+		got, err := findContainerAgent(longerFirst, "")
+		if err != nil || got != nil {
+			t.Errorf("got (%+v, %v), want (nil, nil)", got, err)
+		}
+	})
 }
 
 func TestAppendContainerResourceArgs(t *testing.T) {
@@ -459,7 +503,7 @@ func TestBuildCommonRunArgs(t *testing.T) {
 				"-e FOO=BAR",
 				"tmux new-session -d -s scion -n agent sh -c ",
 				`'\''hello'\''`,
-				"; echo $? > /tmp/scion-harness-exit-code",
+				"; scion_hrc=$?; (umask 077; tmux capture-pane -p -J -S -40 -t \"$TMUX_PANE\" > /tmp/scion-harness-tail) 2>/dev/null; echo $scion_hrc > /tmp/scion-harness-exit-code",
 			},
 		},
 		{
@@ -474,7 +518,7 @@ func TestBuildCommonRunArgs(t *testing.T) {
 			wantIn: []string{
 				"tmux new-session -d -s scion -n agent sh -c ",
 				`'\''hello'\''`,
-				"; echo $? > /tmp/scion-harness-exit-code",
+				"; scion_hrc=$?; (umask 077; tmux capture-pane -p -J -S -40 -t \"$TMUX_PANE\" > /tmp/scion-harness-tail) 2>/dev/null; echo $scion_hrc > /tmp/scion-harness-exit-code",
 			},
 		},
 		{
@@ -744,8 +788,8 @@ func TestBuildCommonRunArgs(t *testing.T) {
 			wantIn: []string{
 				"--cap-add SYS_ADMIN",
 				"--device /dev/fuse",
-				"-e SCION_START_CMD=",
-				`exec sh -c "$SCION_START_CMD"`,
+				"-e SCION_START_CMD=/home/scion/.scion/start-cmd",
+				`exec sh "$SCION_START_CMD"`,
 				"gcsfuse",
 			},
 		},
@@ -2268,6 +2312,81 @@ func TestResolveHostNetworking(t *testing.T) {
 	}
 }
 
+func TestForceHostNetworking(t *testing.T) {
+	t.Run("unset", func(t *testing.T) {
+		t.Setenv(ForceHostNetworkEnvVar, "")
+		if ForceHostNetworking() {
+			t.Error("ForceHostNetworking() = true for empty value, want false")
+		}
+	})
+
+	tests := []struct {
+		val  string
+		want bool
+	}{
+		{"true", true},
+		{"TRUE", true},
+		{"True", true},
+		{"1", true},
+		{"yes", true},
+		{"YES", true},
+		{"y", true},
+		{"on", true},
+		{" true ", true},
+		{"false", false},
+		{"FALSE", false},
+		{"False", false},
+		{"0", false},
+		{"no", false},
+		{"NO", false},
+		{"n", false},
+		{"off", false},
+		{"", false},
+		{"   ", false},
+		{"invalid", false},
+	}
+
+	for _, tt := range tests {
+		t.Run("val="+tt.val, func(t *testing.T) {
+			t.Setenv(ForceHostNetworkEnvVar, tt.val)
+			if got := ForceHostNetworking(); got != tt.want {
+				t.Errorf("ForceHostNetworking() with %s=%q = %v, want %v", ForceHostNetworkEnvVar, tt.val, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestResolveHostNetworking_ForceHostNetworkEnvValues(t *testing.T) {
+	tests := []struct {
+		val      string
+		wantMode string
+	}{
+		{"true", "host"},
+		{"TRUE", "host"},
+		{"1", "host"},
+		{"yes", "host"},
+		{"false", ""},
+		{"FALSE", ""},
+		{"0", ""},
+		{"no", ""},
+		{"off", ""},
+		{"", ""},
+		{"invalid", ""},
+	}
+
+	for _, tt := range tests {
+		t.Run("val="+tt.val, func(t *testing.T) {
+			t.Setenv(ForceHostNetworkEnvVar, tt.val)
+			env := map[string]string{
+				"SCION_HUB_ENDPOINT": "https://hub.example.com",
+			}
+			if got := ResolveHostNetworking("docker", env); got != tt.wantMode {
+				t.Errorf("ResolveHostNetworking(docker) with %s=%q = %q, want %q", ForceHostNetworkEnvVar, tt.val, got, tt.wantMode)
+			}
+		})
+	}
+}
+
 func TestBuildCommonRunArgs_NetworkMode(t *testing.T) {
 	config := RunConfig{
 		Harness:      &harness.Generic{},
@@ -2940,5 +3059,163 @@ func TestQuotedTaskBytes(t *testing.T) {
 	}
 	if got := QuotedTaskBytes("'"); got != 13 {
 		t.Errorf("QuotedTaskBytes(\"'\") = %d, want 13", got)
+	}
+}
+
+func TestBuildCommonRunArgs_GCSFuseQuoting(t *testing.T) {
+	tests := []struct {
+		name   string
+		bucket string
+		prefix string
+		mode   string
+		target string
+	}{
+		{
+			name:   "spaces",
+			bucket: "my bucket",
+			prefix: "dir with spaces/sub",
+			mode:   "ro,file-mode=0644,dir mode",
+			target: "/mnt/my gcs dir",
+		},
+		{
+			name:   "single and double quotes",
+			bucket: `b'u"c`,
+			prefix: `p'r"e/f'i"x`,
+			mode:   `ro,'m'"o"`,
+			target: `/mnt/t'g"t`,
+		},
+		{
+			name:   "dollar and command substitution",
+			bucket: "$TEST_SENTINEL/$(echo bucket-injected)",
+			prefix: "$TEST_SENTINEL/$(echo prefix-injected)",
+			mode:   "$TEST_SENTINEL,$(echo mode-injected)",
+			target: "/mnt/$(echo target-injected)",
+		},
+		{
+			name:   "backticks",
+			bucket: "b`echo bucket-injected`",
+			prefix: "p`echo prefix-injected`",
+			mode:   "m`echo mode-injected`",
+			target: "/mnt/t`echo target-injected`",
+		},
+		{
+			name:   "newlines",
+			bucket: "bucket\ninjected",
+			prefix: "prefix\ninjected",
+			mode:   "ro\ninjected",
+			target: "/mnt/target\ninjected",
+		},
+		{
+			name:   "combined metacharacters",
+			bucket: "b'u\"c $(echo x) `echo y` $TEST_SENTINEL\nline2",
+			prefix: "p'r\"e $(echo x) `echo y` $TEST_SENTINEL\nline2",
+			mode:   "m'o\"d $(echo x) `echo y` $TEST_SENTINEL\nline2",
+			target: "/mnt/t'g\"t $(echo x) `echo y`\nline2",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := RunConfig{
+				Harness:      &harness.Generic{},
+				Name:         "test-agent",
+				UnixUsername: "scion",
+				Image:        "scion-agent:latest",
+				Task:         "hello",
+				Volumes: []api.VolumeMount{
+					{
+						Type:   "gcs",
+						Bucket: tt.bucket,
+						Prefix: tt.prefix,
+						Mode:   tt.mode,
+						Target: tt.target,
+					},
+				},
+			}
+			args, err := buildCommonRunArgs(cfg)
+			if err != nil {
+				t.Fatalf("buildCommonRunArgs failed: %v", err)
+			}
+			if len(args) < 3 || args[len(args)-3] != "sh" || args[len(args)-2] != "-c" {
+				t.Fatalf("expected trailing sh -c <cmd>, got %v", args[max(0, len(args)-3):])
+			}
+			shCmd := args[len(args)-1]
+
+			wantPrefix := fmt.Sprintf(
+				"mkdir -p %s && gcsfuse --only-dir %s -o %s --implicit-dirs %s %s && exec sh \"$SCION_START_CMD\"",
+				shellQuote(tt.target),
+				shellQuote(tt.prefix),
+				shellQuote(tt.mode),
+				shellQuote(tt.bucket),
+				shellQuote(tt.target),
+			)
+			if shCmd != wantPrefix {
+				t.Errorf("sh -c script mismatch:\ngot:  %q\nwant: %q", shCmd, wantPrefix)
+			}
+
+			if goruntime.GOOS == "windows" {
+				return
+			}
+
+			// Execute the generated sh -c command with stub mkdir and gcsfuse
+			// binaries that record their exact argv, verifying POSIX sh passes
+			// every value literally without expansion or command substitution.
+			binDir := t.TempDir()
+			mkdirDir := filepath.Join(binDir, "mkdir-args")
+			gcsfuseDir := filepath.Join(binDir, "gcsfuse-args")
+			if err := os.MkdirAll(mkdirDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(gcsfuseDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeStub := func(name, outDir string) {
+				script := fmt.Sprintf("#!/bin/sh\ni=0\nfor a in \"$@\"; do\n  i=$((i + 1))\n  printf '%%s' \"$a\" > %s/\"$i\"\ndone\n", shellQuote(outDir))
+				if err := os.WriteFile(filepath.Join(binDir, name), []byte(script), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeStub("mkdir", mkdirDir)
+			writeStub("gcsfuse", gcsfuseDir)
+
+			startCmdFile := filepath.Join(binDir, "start-cmd")
+			if err := os.WriteFile(startCmdFile, []byte("true\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			cmd := exec.Command("/bin/sh", "-c", shCmd)
+			cmd.Env = []string{
+				"PATH=" + binDir + ":/usr/bin:/bin",
+				"SCION_START_CMD=" + startCmdFile,
+				"TEST_SENTINEL=SHOULD_NOT_EXPAND",
+			}
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("sh -c failed: %v\noutput: %s", err, out)
+			}
+
+			readArgs := func(dir string) []string {
+				var got []string
+				for i := 1; ; i++ {
+					b, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("%d", i)))
+					if os.IsNotExist(err) {
+						break
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					got = append(got, string(b))
+				}
+				return got
+			}
+
+			wantMkdir := []string{"-p", tt.target}
+			if got := readArgs(mkdirDir); !slices.Equal(got, wantMkdir) {
+				t.Errorf("mkdir argv = %q, want %q", got, wantMkdir)
+			}
+			wantGcsfuse := []string{"--only-dir", tt.prefix, "-o", tt.mode, "--implicit-dirs", tt.bucket, tt.target}
+			if got := readArgs(gcsfuseDir); !slices.Equal(got, wantGcsfuse) {
+				t.Errorf("gcsfuse argv = %q, want %q", got, wantGcsfuse)
+			}
+		})
 	}
 }

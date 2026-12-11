@@ -1,8 +1,10 @@
 package hub
 
 import (
+	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 )
 
@@ -15,24 +17,39 @@ import (
 // Sec-Fetch-Site and Origin headers are compared with the request's Host (see
 // requestIsCrossSite). A request that does not match gets 403.
 //
-// Second check (a POST from a browser with a non-empty body): the body must use
-// a content type the route accepts: application/json; multipart/form-data on an
-// upload route (see isMultipartUploadRoute); or a browser policy report type on
-// the policy report route (see isPolicyReportRoute). Other requests, including
-// ones with an absent or unparseable content type, get 415. PUT, PATCH and
-// DELETE are left to the first check, since they legitimately carry file
-// bodies.
+// Second check (a POST, PUT, or PATCH from a browser with a non-empty body):
+// the body must use a content type the route accepts: application/json;
+// multipart/form-data on a POST upload route (see isMultipartUploadRoute);
+// application/octet-stream on a PUT chunked upload or artifact version-file
+// route (see isOctetStreamPutRoute); or a browser policy report type on the
+// POST policy report route (see isPolicyReportRoute). Other requests, including
+// ones with an absent or unparseable content type, get 415. DELETE is left to
+// the first check.
 //
 // Page view requests (/api/v1/portview/, as isPortViewRequest accepts them) are
 // not checked: the route authorizes by capability and serves an agent app's own
 // page requests. Any other path, including one that only decodes to that
 // prefix, is checked.
 func (s *Server) proxyModeWriteGuard(next http.Handler) http.Handler {
-	if s.authConfig.AuthMode != proxyAuthMode {
+	return proxyModeWriteGuardMiddleware(s.authConfig.AuthMode, func(r *http.Request) bool {
+		return isStateChangingAPIRequest(r) && !isPortViewRequest(r)
+	}, next)
+}
+
+// proxyModeWriteGuard applies the same proxy-mode request checks to
+// state-changing sign-in and sign-out endpoints served directly by WebServer
+// (/auth/* except /auth/test-identity/redeem, plus /api/v1/auth/test-login).
+// It runs before authentication and is a no-op outside proxy auth mode.
+func (ws *WebServer) proxyModeWriteGuard(next http.Handler) http.Handler {
+	return proxyModeWriteGuardMiddleware(ws.config.AuthMode, isStateChangingWebAuthRequest, next)
+}
+
+func proxyModeWriteGuardMiddleware(authMode string, match func(*http.Request) bool, next http.Handler) http.Handler {
+	if authMode != proxyAuthMode {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !isStateChangingAPIRequest(r) || isPortViewRequest(r) {
+		if !match(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -42,8 +59,8 @@ func (s *Server) proxyModeWriteGuard(next http.Handler) http.Handler {
 				"this request is not accepted on this endpoint", nil)
 			return
 		}
-		// Second check: the body content type (browser POSTs only).
-		if r.Method == http.MethodPost && requestHasOriginSignal(r) && !acceptableWriteBody(r) {
+		// Second check: the body content type (browser POST/PUT/PATCH).
+		if (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch) && requestHasOriginSignal(r) && !acceptableWriteBody(r) {
 			writeError(w, http.StatusUnsupportedMediaType, errCodeUnsupportedMediaType,
 				"this endpoint requires an application/json request body", nil)
 			return
@@ -76,6 +93,57 @@ var multipartUploadRoutes = []string{
 	"/api/v1/skills/*/versions",              // skill version publish (multipart)
 	"/api/v1/projects/*/workspace/files",     // project workspace file upload
 	"/api/v1/projects/*/shared-dirs/*/files", // shared-dir file upload
+}
+
+// largeUploadChunkRoutes are the PUT /api/v1 routes that receive raw
+// application/octet-stream chunk bodies for resumable large uploads
+// (ptone/scion#8654 §3.9). Each "*" matches exactly one non-empty path
+// segment. Keep in sync with the router as P2 (chat) and P3 (shared-dir) land.
+var largeUploadChunkRoutes = []string{
+	"/api/v1/chat/attachments/uploads/*",
+	"/api/v1/projects/*/workspace/uploads/*",
+	"/api/v1/projects/*/shared-dirs/*/uploads/*",
+}
+
+// isLargeUploadChunkRoute reports whether path matches one of the chunked
+// upload PUT patterns (see largeUploadChunkRoutes).
+func isLargeUploadChunkRoute(path string) bool {
+	segs := strings.Split(strings.TrimRight(path, "/"), "/")
+	for _, pattern := range largeUploadChunkRoutes {
+		if segmentsMatch(strings.Split(pattern, "/"), segs) {
+			return true
+		}
+	}
+	return false
+}
+
+// isArtifactVersionFileRoute reports whether p matches
+// /api/v1/artifacts/{id}/versions/{seq}/files/{path...} where id, seq, and at
+// least one file path segment (any depth) are non-empty. Browser artifact
+// publishing (web/src/client/artifacts.ts publishFiles) uploads version files
+// via PUT with Content-Type: application/octet-stream.
+func isArtifactVersionFileRoute(p string) bool {
+	segs := strings.Split(strings.TrimRight(p, "/"), "/")
+	// ["", "api", "v1", "artifacts", id, "versions", seq, "files", file...]
+	if len(segs) < 9 {
+		return false
+	}
+	if segs[0] != "" || segs[1] != "api" || segs[2] != "v1" || segs[3] != "artifacts" ||
+		segs[4] == "" || segs[5] != "versions" || segs[6] == "" || segs[7] != "files" {
+		return false
+	}
+	for _, s := range segs[8:] {
+		if s == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// isOctetStreamPutRoute reports whether p is an /api/v1 PUT route that
+// legitimately accepts an application/octet-stream body from a browser.
+func isOctetStreamPutRoute(p string) bool {
+	return isLargeUploadChunkRoute(p) || isArtifactVersionFileRoute(p)
 }
 
 // isMultipartUploadRoute reports whether path matches one of the upload-route
@@ -111,18 +179,51 @@ func segmentsMatch(pattern, segs []string) bool {
 	return true
 }
 
-// isStateChangingAPIRequest reports whether r targets an /api/v1 route with a
-// state-changing method.
-func isStateChangingAPIRequest(r *http.Request) bool {
-	if !strings.HasPrefix(r.URL.Path, "/api/v1/") {
-		return false
-	}
-	switch r.Method {
+// isStateChangingMethod reports whether method is one of the state-changing
+// HTTP methods checked by proxyModeWriteGuard.
+func isStateChangingMethod(method string) bool {
+	switch method {
 	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
 		return true
 	default:
 		return false
 	}
+}
+
+// isStateChangingAPIRequest reports whether r targets an /api/v1 route with a
+// state-changing method. Both the raw and cleaned paths are checked so
+// percent-encoded dot segments that ServeMux still routes under /api/v1/ cannot
+// climb out of the prefix via path.Clean.
+func isStateChangingAPIRequest(r *http.Request) bool {
+	if !isStateChangingMethod(r.Method) {
+		return false
+	}
+	p := r.URL.Path
+	return strings.HasPrefix(p, "/api/v1/") || strings.HasPrefix(path.Clean(p), "/api/v1/")
+}
+
+// isStateChangingWebAuthRequest reports whether r targets a WebServer sign-in
+// or sign-out endpoint (/auth/* or /api/v1/auth/test-login) with a
+// state-changing method. Both the raw and cleaned paths are checked so
+// percent-encoded dot segments cannot climb out of the /auth/ prefix via
+// path.Clean.
+//
+// /auth/test-identity/redeem is excluded (exact raw path match only):
+// handleTestIdentityRedeem already enforces POST, application/json, and origin
+// checks itself, and in proxy mode verifies the driver assertion before writing
+// an audited origin_refused row carrying the verified assertion email. Running
+// the generic guard ahead of it would pre-empt that audit record.
+func isStateChangingWebAuthRequest(r *http.Request) bool {
+	if !isStateChangingMethod(r.Method) {
+		return false
+	}
+	p := r.URL.Path
+	if p == "/auth/test-identity/redeem" {
+		return false
+	}
+	c := path.Clean(p)
+	return strings.HasPrefix(p, "/auth/") || p == "/api/v1/auth/test-login" ||
+		strings.HasPrefix(c, "/auth/") || c == "/api/v1/auth/test-login"
 }
 
 // requestHasOriginSignal reports whether r carries the Sec-Fetch-Site or Origin
@@ -132,11 +233,12 @@ func requestHasOriginSignal(r *http.Request) bool {
 	return r.Header.Get("Sec-Fetch-Site") != "" || r.Header.Get("Origin") != ""
 }
 
-// acceptableWriteBody reports whether a POST request's body content type is
-// allowed: application/json, multipart/form-data on an upload route, or a
-// browser policy report type on the policy report route. A request with no
-// body is allowed. An absent, empty or unparseable content type on a request
-// that has a body is refused.
+// acceptableWriteBody reports whether a POST, PUT, or PATCH request's body
+// content type is allowed: application/json, multipart/form-data on a POST
+// upload route, application/octet-stream on a PUT large-upload chunk route, or
+// a browser policy report type on the POST policy report route. A request with
+// no body is allowed. An absent, empty or unparseable content type on a
+// request that has a body is refused.
 func acceptableWriteBody(r *http.Request) bool {
 	if r.ContentLength == 0 {
 		return true // no body to classify
@@ -149,9 +251,11 @@ func acceptableWriteBody(r *http.Request) bool {
 	case "application/json":
 		return true
 	case "multipart/form-data":
-		return isMultipartUploadRoute(r.URL.Path)
+		return r.Method == http.MethodPost && isMultipartUploadRoute(r.URL.Path)
+	case "application/octet-stream":
+		return r.Method == http.MethodPut && isOctetStreamPutRoute(r.URL.Path)
 	case policyReportMediaType, legacyPolicyReportMediaType:
-		return isPolicyReportRoute(r.URL.Path)
+		return r.Method == http.MethodPost && isPolicyReportRoute(r.URL.Path)
 	default:
 		return false
 	}
@@ -220,8 +324,11 @@ func requestIsCrossSite(r *http.Request) bool {
 // originMatchesHost reports whether the Origin header value names the same host
 // as the request's Host header. "null", an empty value and a malformed Origin
 // do not match. Only the host is compared, not the scheme, because a
-// TLS-terminating proxy changes the request scheme. X-Forwarded-Host is not
-// read, so the front proxy must pass the public Host header through.
+// TLS-terminating proxy changes the request scheme. An explicit default port
+// for the Origin's scheme (443 for https, 80 for http) is treated the same as
+// no port, including on bracketed IPv6 hosts; non-default ports must match.
+// X-Forwarded-Host is not read, so the front proxy must pass the public Host
+// header through.
 func originMatchesHost(origin, host string) bool {
 	if origin == "" || host == "" || strings.EqualFold(origin, "null") {
 		return false
@@ -230,5 +337,63 @@ func originMatchesHost(origin, host string) bool {
 	if err != nil || u.Host == "" {
 		return false
 	}
-	return strings.EqualFold(u.Host, host)
+	originHost, originPort, ok := splitHostAndPort(u.Host)
+	if !ok {
+		return false
+	}
+	reqHost, reqPort, ok := splitHostAndPort(host)
+	if !ok {
+		return false
+	}
+	if defaultPort := defaultPortForScheme(u.Scheme); defaultPort != "" {
+		if originPort == defaultPort {
+			originPort = ""
+		}
+		if reqPort == defaultPort {
+			reqPort = ""
+		}
+	}
+	return strings.EqualFold(originHost, reqHost) && originPort == reqPort
+}
+
+func defaultPortForScheme(scheme string) string {
+	switch strings.ToLower(scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
+}
+
+// splitHostAndPort splits a Host header or URL authority (host or host:port,
+// including bracketed IPv6 literals such as "[::1]" or "[::1]:443") into its
+// unbracketed host and optional port.
+func splitHostAndPort(hostport string) (host, port string, ok bool) {
+	if hostport == "" {
+		return "", "", false
+	}
+	if strings.HasPrefix(hostport, "[") {
+		if strings.HasSuffix(hostport, "]") {
+			h := hostport[1 : len(hostport)-1]
+			if h == "" || strings.ContainsAny(h, "[]") {
+				return "", "", false
+			}
+			return h, "", true
+		}
+		h, p, err := net.SplitHostPort(hostport)
+		if err != nil || h == "" || p == "" {
+			return "", "", false
+		}
+		return h, p, true
+	}
+	if strings.Contains(hostport, ":") {
+		h, p, err := net.SplitHostPort(hostport)
+		if err != nil || h == "" || p == "" {
+			return "", "", false
+		}
+		return h, p, true
+	}
+	return hostport, "", true
 }

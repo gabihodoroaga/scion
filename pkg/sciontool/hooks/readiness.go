@@ -110,15 +110,16 @@ var readinessEvents = map[string]bool{
 	EventToolStart:        true,
 	EventToolEnd:          true,
 	EventAgentEnd:         true,
+	EventAgentError:       true,
 	EventNotification:     true,
 	EventResponseComplete: true,
 }
 
 // IsReadinessEvent reports whether a normalized event marks the harness as
 // ready for input. A session-start counts only when it is a new session
-// (ClassifySessionStart): clear and compact restart a session inside a
-// harness that was already running, so they say nothing about a new run
-// being ready.
+// (ClassifySessionStart): clear, compact, and reload (SessionInPlace) restart
+// a session inside a harness that was already running, so they say nothing
+// about a new run being ready.
 func IsReadinessEvent(ev *Event) bool {
 	if ev == nil || !readinessEvents[ev.Name] {
 		return false

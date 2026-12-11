@@ -78,6 +78,15 @@ const (
 	// the requested and mapped Kubernetes ServiceAccounts.
 	BrokerErrCodeIdentityKSAMismatch = "identity_ksa_mismatch"
 
+	// BrokerErrCodeIdentityKSAConflict marks a dispatch in GCP identity mode
+	// "assign" on the Kubernetes runtime where opt-in broker KSA creation
+	// found an existing Kubernetes ServiceAccount at the conventional
+	// <gsa-account-id> name whose iam.gke.io/gcp-service-account annotation
+	// does not match the target GCP service account (400). The existing KSA
+	// is never modified; the details name it and the namespace so the Hub can
+	// tell the operator how to resolve the collision (ptone/scion#7966).
+	BrokerErrCodeIdentityKSAConflict = "identity_ksa_conflict"
+
 	// BrokerErrCodePriorStartInProgress marks a create refused because an
 	// earlier start of the same agent name on the broker was still
 	// finishing its failure cleanup when the broker's supersede wait ended
@@ -116,6 +125,13 @@ const (
 	// BrokerErrDetailReason from its details to show the cause and the fix.
 	BrokerErrCodeLocalWorktreeRefused = "local_worktree_refused"
 
+	// BrokerErrCodeUnsupportedCapability marks a create, start or restart
+	// refused (412) because the resolved runtime does not support a required
+	// capability such as the project's workspace sharing mode (for example
+	// worktree-per-agent on Cloud Run). Nothing was provisioned or started;
+	// the hub relays the 412 refusal unchanged.
+	BrokerErrCodeUnsupportedCapability = "unsupported_capability"
+
 	// BrokerErrCodeRetainedFilesRefused marks a PurgeRetainedQueryParam
 	// delete that removed nothing because the files are not, or may not
 	// be, the retained files of a soft-deleted agent (409): a runtime entry
@@ -146,6 +162,45 @@ const (
 	// directory on the broker exists without that move's marker: the files
 	// were not created by the move (409). The message names no host path.
 	BrokerErrCodeMoveMarkerMismatch = "move_marker_mismatch"
+
+	// BrokerErrCodeCapturePending marks a CaptureHoldQueryParam delete that
+	// kept the agent's files intact because the pre_delete harvest left
+	// harvestable trajectory bytes or deliverable usage events after a
+	// transient failure (409, Tokenomics P6.2, ptone/scion#9254). The Hub
+	// holds the delete and retries with backoff until the harvest succeeds
+	// or a privileged force delete overrides it.
+	BrokerErrCodeCapturePending = "capture_pending"
+
+	// BrokerErrCodeMoveBundleJobConflict marks a move-bundle export or import
+	// POST refused (409) because a job for a different reincarnation ID is
+	// currently running for the same agent, or a start/restart refused (409,
+	// with Retry-After) while a move-bundle job is running for that agent.
+	BrokerErrCodeMoveBundleJobConflict = "move_bundle_job_conflict"
+
+	// BrokerErrCodeMoveBundleAlreadyImported marks a move-bundle import POST
+	// refused (409) because the agent directory already carries the imported
+	// marker for this reincarnation ID.
+	BrokerErrCodeMoveBundleAlreadyImported = "move_bundle_already_imported"
+
+	// BrokerErrCodeMoveBundleUnsupported marks a move-bundle signed-URL
+	// request refused (409) because hub object storage cannot issue HTTP(S)
+	// signed URLs, or a broker export refused (409) on a non-durable runtime.
+	BrokerErrCodeMoveBundleUnsupported = "move_bundle_unsupported"
+
+	// BrokerErrCodeMoveBundleHomeRecordMissing marks a move-bundle export
+	// refused (409) because the broker-owned start record
+	// (.scion-move-bundle-home.json) is missing or invalid; the agent must be
+	// restarted once to record its resolved home and secret exclusions.
+	BrokerErrCodeMoveBundleHomeRecordMissing = "move_bundle_home_record_missing"
+
+	// BrokerErrDetailHomeReset is the error detail key every error answer
+	// to a create request with resetHome carries, whatever its status
+	// (ptone/scion#7757): BrokerHomeResetIntact when the broker did not
+	// move the agent's home aside, BrokerHomeResetApplied when it did. The
+	// hub treats an answer without it (a proxy page, a timeout) as a reset.
+	BrokerErrDetailHomeReset = "homeReset"
+	BrokerHomeResetIntact    = "intact"
+	BrokerHomeResetApplied   = "applied"
 
 	// BrokerErrCodeReloadUnconfirmed marks a reset-auth that wrote the new
 	// credential into the agent container but could not deliver the reload
@@ -191,21 +246,32 @@ const (
 	// BrokerRuntimeCauseUnauthorized: the runtime's own credentials were
 	// refused (expired or invalid).
 	BrokerRuntimeCauseUnauthorized = "runtime_unauthorized"
+	// BrokerRuntimeCauseGCPPermissionDenied: a broker-side GCP/GCS API call
+	// failed with HTTP 403 Permission Denied (ptone/scion#3935). Fixed code
+	// only — never includes bucket, object, project, or service account details.
+	BrokerRuntimeCauseGCPPermissionDenied = "gcp_permission_denied"
+
+	// BrokerRuntimeCauseFileOwnershipMismatch: agent or project file deletion
+	// failed with EACCES because files inside the agent directory are owned by
+	// a different host UID than the runtime broker process (ptone/scion#10032).
+	// Matched directly by pkg/hub/agent_delete_engine.go (not in
+	// IsBrokerRuntimeCause, which is the launch-report cause allowlist).
+	BrokerRuntimeCauseFileOwnershipMismatch = "file_ownership_mismatch"
 )
 
 // IsBrokerRuntimeCause reports whether code is one of the
 // BrokerRuntimeCause values.
 func IsBrokerRuntimeCause(code string) bool {
 	switch code {
-	case BrokerRuntimeCauseForbidden, BrokerRuntimeCauseUnauthorized:
+	case BrokerRuntimeCauseForbidden, BrokerRuntimeCauseUnauthorized, BrokerRuntimeCauseGCPPermissionDenied:
 		return true
 	}
 	return false
 }
 
-// Detail keys of a broker identity_not_mapped or identity_ksa_mismatch
-// error. The broker writes them and the hub reads them to build its own
-// message.
+// Detail keys of a broker identity_not_mapped, identity_ksa_mismatch, or
+// identity_ksa_conflict error. The broker writes them and the hub reads them
+// to build its own message.
 const (
 	BrokerErrDetailServiceAccount = "serviceAccount"
 	BrokerErrDetailProfile        = "profile"
@@ -213,11 +279,14 @@ const (
 	BrokerErrDetailBroker         = "broker"
 	BrokerErrDetailRequestedKSA   = "requestedKubernetesServiceAccount"
 	BrokerErrDetailMappedKSA      = "mappedKubernetesServiceAccount"
+	BrokerErrDetailConflictingKSA = "conflictingKubernetesServiceAccount"
 
 	// BrokerErrDetailKSASource says where the Kubernetes ServiceAccount
 	// named by BrokerErrDetailMappedKSA came from: BrokerKSASourceMapped
-	// (kubernetes_service_account_mappings) or BrokerKSASourceDiscovered
-	// (the iam.gke.io/gcp-service-account annotation). Absent means mapped.
+	// (kubernetes_service_account_mappings), BrokerKSASourceDiscovered
+	// (the iam.gke.io/gcp-service-account annotation), or
+	// BrokerKSASourceCreated (created or reused by opt-in broker KSA
+	// creation). Absent means mapped.
 	BrokerErrDetailKSASource = "kubernetesServiceAccountSource"
 
 	// BrokerErrDetailDiscovery is the result of looking for a Kubernetes
@@ -227,12 +296,25 @@ const (
 	// namespace that was searched.
 	BrokerErrDetailDiscovery = "kubernetesServiceAccountDiscovery"
 	BrokerErrDetailNamespace = "namespace"
+
+	// BrokerErrDetailMissingPermission names the Kubernetes RBAC permission
+	// that failed with 403 Forbidden during opt-in KSA creation on an
+	// identity_not_mapped refusal (ptone/scion#7966): one of the
+	// BrokerKSAPermission values.
+	BrokerErrDetailMissingPermission = "missingPermission"
 )
 
 // Values of BrokerErrDetailKSASource.
 const (
 	BrokerKSASourceMapped     = "mapped"
 	BrokerKSASourceDiscovered = "discovered"
+	BrokerKSASourceCreated    = "created"
+)
+
+// Values of BrokerErrDetailMissingPermission.
+const (
+	BrokerKSAPermissionCreate = "create serviceaccounts"
+	BrokerKSAPermissionGet    = "get serviceaccounts"
 )
 
 // BrokerSASourceCloudRunAllowlist is the Source of a service account report

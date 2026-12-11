@@ -22,6 +22,7 @@ import (
 	"log/slog"
 	"net/http"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
@@ -29,30 +30,42 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
-// loadUserPreferences reads a user's preferences live from the store (no
-// caching), for /auth/me on both the web server and the Hub API: a PATCH
-// from another tab, device or client is visible on the very next load. A nil
-// store or a store.ErrNotFound degrades to nil preferences rather than
-// failing the request (the caller's response then falls back to the session
-// or token fields alone, and the UI treats the display timezone as Auto).
-// Any other store error also degrades, but is logged, so a broken store does
-// not silently masquerade as "no preferences set".
-func loadUserPreferences(ctx context.Context, st store.Store, uid string) *store.UserPreferences {
+// userProfileSnapshot holds the live user profile fields read from the store
+// for /auth/me and HTML shell hydration.
+type userProfileSnapshot struct {
+	DisplayName string
+	Preferences *store.UserPreferences
+	SCIMManaged bool
+}
+
+// loadUserProfile reads a user's display name, preferences, and SCIM-managed
+// flag live from the store (no caching), for /auth/me on both the web server
+// and the Hub API as well as HTML shell prefetch: a PATCH from another tab,
+// device or client is visible on the very next load. A nil store or a
+// store.ErrNotFound degrades cleanly (ok=false) rather than failing the
+// request (the caller's response then falls back to the session or token
+// fields alone). Any other store error also degrades, but is logged, so a
+// broken store does not silently masquerade as missing data.
+func loadUserProfile(ctx context.Context, st store.Store, uid string) (userProfileSnapshot, bool) {
 	if st == nil || uid == "" {
-		return nil
+		return userProfileSnapshot{}, false
 	}
 	dbUser, err := st.GetUser(ctx, uid)
 	if err != nil {
 		if !errors.Is(err, store.ErrNotFound) {
-			slog.WarnContext(ctx, "loadUserPreferences: store error reading user; degrading to no preferences",
+			slog.WarnContext(ctx, "loadUserProfile: store error reading user; degrading to session/token fields",
 				"user_id", uid, "error", err)
 		}
-		return nil
+		return userProfileSnapshot{}, false
 	}
 	if dbUser == nil {
-		return nil
+		return userProfileSnapshot{}, false
 	}
-	return dbUser.Preferences
+	return userProfileSnapshot{
+		DisplayName: dbUser.DisplayName,
+		Preferences: dbUser.Preferences,
+		SCIMManaged: dbUser.SCIMManaged,
+	}, true
 }
 
 type ListUsersResponse struct {
@@ -75,6 +88,10 @@ func (s *Server) handleUsers(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) listUsers(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	if GetAgentIdentityFromContext(ctx) != nil {
+		Forbidden(w)
+		return
+	}
 	query := r.URL.Query()
 
 	// A user access token lists users only with user.list at the hub
@@ -102,6 +119,7 @@ func (s *Server) listUsers(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Compute per-item capabilities (users have no scope-level create action)
+	scimEnabled := s.isSCIMProvisioningEnabled()
 	identity := GetIdentityFromContext(ctx)
 	users := make([]UserWithCapabilities, 0, len(result.Items))
 	if identity != nil {
@@ -117,11 +135,20 @@ func (s *Server) listUsers(w http.ResponseWriter, r *http.Request) {
 			if !capabilityAllows(caps[i], ActionRead) {
 				continue
 			}
-			users = append(users, UserWithCapabilities{User: result.Items[i], Cap: caps[i]})
+			users = append(users, UserWithCapabilities{
+				User:                  result.Items[i],
+				SCIMManaged:           scimEnabled && result.Items[i].SCIMManaged,
+				SCIMReactivateBlocked: s.isSCIMUserReactivateBlocked(ctx, &result.Items[i], scimEnabled),
+				Cap:                   caps[i],
+			})
 		}
 	} else {
 		for i := range result.Items {
-			users = append(users, UserWithCapabilities{User: result.Items[i]})
+			users = append(users, UserWithCapabilities{
+				User:                  result.Items[i],
+				SCIMManaged:           scimEnabled && result.Items[i].SCIMManaged,
+				SCIMReactivateBlocked: s.isSCIMUserReactivateBlocked(ctx, &result.Items[i], scimEnabled),
+			})
 		}
 	}
 
@@ -179,7 +206,17 @@ func (s *Server) handleUserByID(w http.ResponseWriter, r *http.Request) {
 			s.getUserDeletion(w, r, id)
 		})(w, r)
 		return
+	case "usage":
+		s.handleUserUsage(w, r, id)
+		return
+	case "usage/budgets":
+		s.handleUserUsageBudgets(w, r, id)
+		return
 	default:
+		if budgetID, ok := parseUsageBudgetOverrideSubpath(action); ok {
+			s.handleUserUsageBudgetOverride(w, r, id, budgetID)
+			return
+		}
 		NotFound(w, "User resource")
 		return
 	}
@@ -209,6 +246,9 @@ func (s *Server) revokeUserSessions(w http.ResponseWriter, r *http.Request, id s
 		return
 	}
 
+	if u, err := s.store.GetUser(r.Context(), id); err == nil && u != nil && u.Email != "" {
+		s.InvalidateProxyUserCache(u.Email)
+	}
 	s.publishConduitAuthzChanged(conduitAuthzMatch{UserID: id})
 	slog.Info("Admin revoked all sessions for user",
 		"user_id", id,
@@ -224,6 +264,10 @@ func (s *Server) revokeUserSessions(w http.ResponseWriter, r *http.Request, id s
 // refused token gets the same 403 whether or not user id exists.
 func (s *Server) getUser(w http.ResponseWriter, r *http.Request, id string) {
 	ctx := r.Context()
+	if GetAgentIdentityFromContext(ctx) != nil {
+		Forbidden(w)
+		return
+	}
 	token, isToken := GetIdentityFromContext(ctx).(*ScopedUserIdentity)
 	if isToken {
 		decision := s.authzService.Decide(ctx, AuthzRequest{
@@ -245,7 +289,12 @@ func (s *Server) getUser(w http.ResponseWriter, r *http.Request, id string) {
 		return
 	}
 
-	resp := UserWithCapabilities{User: *user}
+	scimEnabled := s.isSCIMProvisioningEnabled()
+	resp := UserWithCapabilities{
+		User:                  *user,
+		SCIMManaged:           scimEnabled && user.SCIMManaged,
+		SCIMReactivateBlocked: s.isSCIMUserReactivateBlocked(ctx, user, scimEnabled),
+	}
 	if identity := GetIdentityFromContext(ctx); identity != nil {
 		// A token's capabilities are computed on the hub-scoped user record,
 		// other callers' on the user record. The token branch builds the
@@ -298,13 +347,6 @@ func stripPreferencesForViewer(ctx context.Context, u *store.User, cap *Capabili
 // requireSessionCredentialFor (session_only_gate.go), which reports the
 // session-only reason.
 // ---------------------------------------------------------------------------
-
-// allowedMutationCredentials is the closed set of credential kinds permitted
-// for user mutation endpoints.
-var allowedMutationCredentials = map[CredentialKind]bool{
-	CredentialKindInteractive: true,
-	CredentialKindDev:         true,
-}
 
 // updateUserSessionOnlyReason is the session-only reason of PATCH
 // /api/v1/users/{id}: INTERACTIVE_STATE when the path names the caller's
@@ -466,6 +508,8 @@ type userPreferencesPatch struct {
 	DefaultProfile  *string
 	Theme           *string
 	Timezone        *string
+
+	PreselectRecommendedChoices *bool
 }
 
 // decodeStringPref unmarshals one preferences sub-field's raw JSON value
@@ -478,6 +522,18 @@ func decodeStringPref(key string, rv json.RawMessage) (string, error) {
 	var v string
 	if err := json.Unmarshal(rv, &v); err != nil {
 		return "", fmt.Errorf("invalid preferences.%s: %w", key, err)
+	}
+	return v, nil
+}
+
+// decodeBoolPref unmarshals one boolean preferences sub-field for the
+// per-key preferences PATCH merge. A JSON null decodes to false, which
+// clears the preference like decodeStringPref's ""; a non-boolean JSON value
+// is a decode error, which the caller reports as a 400.
+func decodeBoolPref(key string, rv json.RawMessage) (bool, error) {
+	var v bool
+	if err := json.Unmarshal(rv, &v); err != nil {
+		return false, fmt.Errorf("invalid preferences.%s: %w", key, err)
 	}
 	return v, nil
 }
@@ -627,6 +683,14 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request, id string) {
 					}
 					patch.Timezone = &v
 					hasFields = true
+				case "preselectRecommendedChoices":
+					v, err := decodeBoolPref(key, rv)
+					if err != nil {
+						BadRequest(w, err.Error())
+						return
+					}
+					patch.PreselectRecommendedChoices = &v
+					hasFields = true
 				default:
 					// Unknown preferences keys are silently ignored (200, no
 					// change). This keeps older hubs and newer clients
@@ -694,6 +758,7 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request, id string) {
 		needsCrossUserUpdate = true
 	}
 
+	beforeEmail := user.Email
 	// The record the field permissions are checked on: a token's selectors
 	// name the hub-level user record; a session keeps the user record.
 	userTarget := Resource{Type: "user", ID: user.ID}
@@ -779,17 +844,38 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request, id string) {
 	// Invited users have no real role yet: the stored role is a placeholder and
 	// the role is assigned at first sign-in (see determineUserRole). Reject role
 	// changes so an admin cannot set a role that activation would silently
-	// overwrite. Suspending an invited user remains allowed; activation is rejected below.
+	// overwrite.
 	if needsPromote && user.Status == store.UserStatusInvited {
 		writeError(w, http.StatusConflict, ErrCodeConflict, errRoleOnInvitedUser.Error(), nil)
 		return
 	}
-	// Likewise, activating an invited user directly would leave the placeholder
-	// role in place and skip the invited->active branch at first sign-in, so
-	// the hub default would never be applied. Suspending remains allowed.
-	if activatesInvitedUser(updates.Status, user.Status) {
-		writeError(w, http.StatusConflict, ErrCodeConflict, errActivateInvitedUser.Error(), nil)
+	// Reject any status change on an invited user: activating directly would
+	// skip determineUserRole at first sign-in, and suspending would move the row
+	// off UserStatusInvited so invited-user guards stop applying and a later
+	// reactivation skips first sign-in. Revoking a pending invite deletes the user.
+	if statusErr := rejectInvitedStatusChange(updates.Status, user.Status); statusErr != nil {
+		writeError(w, http.StatusConflict, ErrCodeConflict, statusErr.Error(), nil)
 		return
+	}
+	if scimErr := s.checkSCIMManagedUserMutation(ctx, s.store, user, updates.DisplayName, updates.Status); scimErr != nil {
+		if errors.Is(scimErr, errSCIMManagedUserDisplayName) || errors.Is(scimErr, errSCIMManagedUserReactivate) {
+			writeError(w, http.StatusConflict, ErrCodeConflict, scimErr.Error(), map[string]interface{}{"reason": "scim_managed"})
+		} else {
+			writeError(w, http.StatusInternalServerError, ErrCodeInternalError, "user update failed: "+scimErr.Error(), nil)
+		}
+		return
+	}
+
+	if updates.DisplayName != nil {
+		normalized, normErr := NormalizeUserDisplayName(*updates.DisplayName)
+		if normErr != nil {
+			writeError(w, http.StatusBadRequest, ErrCodeValidationError, normErr.Error(), map[string]interface{}{
+				"field":  "displayName",
+				"reason": displayNameValidationReason(normErr),
+			})
+			return
+		}
+		*updates.DisplayName = normalized
 	}
 
 	// ── Execute ALL mutations in a single atomic transaction (R4-C1) ──
@@ -798,10 +884,13 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request, id string) {
 	auditActor := s.buildAuditActorFromContext(ctx)
 
 	// suspended is set when the transaction changes the status to
-	// suspended.
+	// suspended. displayNameChanged is set when the transaction changes
+	// the display name to a different value.
 	suspended := false
+	displayNameChanged := false
 	err = s.store.WithTx(ctx, func(tx store.Store) error {
 		suspended = false
+		displayNameChanged = false
 		// Re-read user inside the transaction for consistency.
 		txUser, err := tx.GetUser(ctx, id)
 		if err != nil {
@@ -812,13 +901,17 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request, id string) {
 		// truthful audit records and change detection (R4-fix: not stale pre-tx).
 		beforeRole := txUser.Role
 		beforeStatus := txUser.Status
+		beforeDisplayName := txUser.DisplayName
 
 		// Re-check the invited guard against the transactional read.
 		if needsPromote && beforeStatus == store.UserStatusInvited {
 			return errRoleOnInvitedUser
 		}
-		if activatesInvitedUser(updates.Status, beforeStatus) {
-			return errActivateInvitedUser
+		if statusErr := rejectInvitedStatusChange(updates.Status, beforeStatus); statusErr != nil {
+			return statusErr
+		}
+		if scimErr := s.checkSCIMManagedUserMutation(ctx, tx, txUser, updates.DisplayName, updates.Status); scimErr != nil {
+			return scimErr
 		}
 
 		// Suspension must not leave a scope with no active constraint
@@ -846,8 +939,9 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request, id string) {
 		}
 
 		// Profile metadata.
-		if updates.DisplayName != nil {
+		if updates.DisplayName != nil && *updates.DisplayName != beforeDisplayName {
 			txUser.DisplayName = *updates.DisplayName
+			displayNameChanged = true
 		}
 		if prefsPatch != nil {
 			if txUser.Preferences == nil {
@@ -865,10 +959,15 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request, id string) {
 			if prefsPatch.Timezone != nil {
 				txUser.Preferences.Timezone = *prefsPatch.Timezone
 			}
+			if prefsPatch.PreselectRecommendedChoices != nil {
+				txUser.Preferences.PreselectRecommendedChoices = *prefsPatch.PreselectRecommendedChoices
+			}
 		}
 
 		// Persist all User record changes in the same transaction.
-		if needsSuspend || needsUpdate || needsPromote {
+		// A no-op displayName PATCH (normalized value equals beforeDisplayName)
+		// writes nothing, audits nothing, and invalidates nothing.
+		if needsSuspend || needsPromote || displayNameChanged || prefsPatch != nil {
 			if err := tx.UpdateUser(ctx, txUser); err != nil {
 				return fmt.Errorf("persist user changes: %w", err)
 			}
@@ -904,6 +1003,7 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request, id string) {
 		if needsSuspend && beforeStatus != txUser.Status {
 			suspended = txUser.Status == store.UserStatusSuspended
 			mutationType := "user_suspend"
+			// Kept inline: classifies the admin suspend/reactivate audit mutation label, not an access-control check.
 			if txUser.Status == "active" {
 				mutationType = "user_reactivate"
 			}
@@ -918,6 +1018,23 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request, id string) {
 			auditActor.ApplyActor(record)
 			if err := tx.CreateMutationAudit(ctx, record); err != nil {
 				return fmt.Errorf("audit status change: %w", err)
+			}
+		}
+
+		if displayNameChanged {
+			beforeJSON, _ := json.Marshal(map[string]string{"displayName": truncateDisplayNameRunes(beforeDisplayName, UserDisplayNameMaxRunes)})
+			afterJSON, _ := json.Marshal(map[string]string{"displayName": txUser.DisplayName})
+			record := &store.MutationAuditRecord{
+				MutationType:  "user.display_name.update",
+				TargetType:    "user",
+				TargetID:      txUser.ID,
+				BeforeSummary: string(beforeJSON),
+				AfterSummary:  string(afterJSON),
+				Timestamp:     time.Now(),
+			}
+			auditActor.ApplyActor(record)
+			if err := tx.CreateMutationAudit(ctx, record); err != nil {
+				return fmt.Errorf("audit display name change: %w", err)
 			}
 		}
 
@@ -937,7 +1054,9 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request, id string) {
 			writeUserDeletionInProgress(w, userDeletionInProgressFor(ctx, s.store, user.ID))
 			return
 		}
-		if errors.Is(err, errLastSuperAdmin) || errors.Is(err, errSelfDemotion) || errors.Is(err, errRoleOnInvitedUser) || errors.Is(err, errActivateInvitedUser) || errors.Is(err, errRoleOnTestFixture) {
+		if errors.Is(err, errSCIMManagedUserDisplayName) || errors.Is(err, errSCIMManagedUserReactivate) {
+			writeError(w, http.StatusConflict, ErrCodeConflict, err.Error(), map[string]interface{}{"reason": "scim_managed"})
+		} else if errors.Is(err, errLastSuperAdmin) || errors.Is(err, errSelfDemotion) || errors.Is(err, errRoleOnInvitedUser) || errors.Is(err, errActivateInvitedUser) || errors.Is(err, errSuspendInvitedUser) || errors.Is(err, errRoleOnTestFixture) {
 			writeError(w, http.StatusConflict, ErrCodeConflict, err.Error(), nil)
 		} else if errors.Is(err, errBindingStateDrift) {
 			writeBindingStateDrift(w, err)
@@ -950,6 +1069,9 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request, id string) {
 
 	if needsPromote || needsSuspend {
 		s.publishConduitAuthzChanged(conduitAuthzMatch{UserID: user.ID})
+	}
+	if needsPromote || needsSuspend || suspended || displayNameChanged || !strings.EqualFold(beforeEmail, user.Email) {
+		s.InvalidateProxyUserCache(beforeEmail, user.Email)
 	}
 	// A suspended issuer's agent delegation grants end, best effort:
 	// exchange and use already deny them (.design/agent-delegation.md
@@ -973,7 +1095,12 @@ func (s *Server) updateUser(w http.ResponseWriter, r *http.Request, id string) {
 	}
 	stripPreferencesForViewer(ctx, user, cap)
 
-	writeJSON(w, http.StatusOK, user)
+	scimEnabled := s.isSCIMProvisioningEnabled()
+	writeJSON(w, http.StatusOK, UserWithCapabilities{
+		User:                  *user,
+		SCIMManaged:           scimEnabled && user.SCIMManaged,
+		SCIMReactivateBlocked: s.isSCIMUserReactivateBlocked(ctx, user, scimEnabled),
+	})
 }
 
 // buildAuditActorFromContext extracts actor identity and credential metadata
@@ -1064,6 +1191,11 @@ func (s *Server) checkUserPromotePermission(
 				"super-admin role definition not found", nil)
 			return err
 		}
+		if superAdminRD == nil {
+			writeError(w, http.StatusInternalServerError, ErrCodeInternalError,
+				"super-admin role definition not found", nil)
+			return errors.New("super-admin role definition not found")
+		}
 		canDel := s.authzService.CanDelegate(ctx, actor, GrantDescriptor{
 			Type:             GrantTypeRoleBinding,
 			RoleDefinitionID: superAdminRD.ID,
@@ -1105,10 +1237,96 @@ var errRoleOnInvitedUser = errors.New("role is assigned when the user first sign
 // invited user.
 var errActivateInvitedUser = errors.New("invited users are activated at first sign-in")
 
-// activatesInvitedUser reports whether a PATCH status would move an invited
-// user straight to active, bypassing first sign-in.
-func activatesInvitedUser(newStatus *string, currentStatus string) bool {
-	return newStatus != nil && *newStatus == store.UserStatusActive && currentStatus == store.UserStatusInvited
+// errSuspendInvitedUser is returned when PATCH sets status=suspended on an
+// invited user.
+var errSuspendInvitedUser = errors.New("invited users cannot be suspended; remove the pending invite instead")
+
+// rejectInvitedStatusChange returns a conflict sentinel when a PATCH status
+// targets an invited user. Any transition out of UserStatusInvited via PATCH
+// (either straight to active or via suspended -> active) would bypass first
+// sign-in and the invited-user guards.
+func rejectInvitedStatusChange(newStatus *string, currentStatus string) error {
+	if newStatus == nil || currentStatus != store.UserStatusInvited {
+		return nil
+	}
+	if *newStatus == store.UserStatusSuspended {
+		return errSuspendInvitedUser
+	}
+	return errActivateInvitedUser
+}
+
+var (
+	errSCIMManagedUserDisplayName = errors.New("displayName is managed by SCIM and cannot be edited locally")
+	errSCIMManagedUserReactivate  = errors.New("SCIM-managed users cannot be reactivated locally; reactivate the user in your identity provider")
+)
+
+// isAdminEmail reports whether email matches an entry in server.admin_emails
+// (case-insensitively, ignoring surrounding whitespace).
+func (s *Server) isAdminEmail(email string) bool {
+	norm := strings.ToLower(strings.TrimSpace(email))
+	if norm == "" {
+		return false
+	}
+	for _, ae := range s.AdminEmails() {
+		if strings.EqualFold(strings.TrimSpace(ae), norm) {
+			return true
+		}
+	}
+	return false
+}
+
+// isSCIMPrivilegedUser reports whether u is considered privileged by SCIM
+// (matching scimserver/users.go:isPrivilegedUser): Role=="admin", configured in
+// server.admin_emails, or holding a direct system-scope role binding.
+func (s *Server) isSCIMPrivilegedUser(ctx context.Context, st store.Store, u *store.User) (bool, error) {
+	if u.Role == store.UserRoleAdmin || s.isAdminEmail(u.Email) {
+		return true, nil
+	}
+	return userHoldsSystemRoleBinding(ctx, st, u)
+}
+
+// isSCIMUserReactivateBlocked reports whether local reactivation of u via
+// PATCH /api/v1/users/{id} would be rejected with 409 scim_managed. It
+// short-circuits with zero extra store lookups unless SCIM is enabled and u is
+// a suspended, SCIM-managed user. On store errors it fails open (returns false)
+// so interactive super-admins are never falsely locked out in the UI; the PATCH
+// handler still enforces checkSCIMManagedUserMutation authoritatively.
+func (s *Server) isSCIMUserReactivateBlocked(ctx context.Context, u *store.User, scimEnabled bool) bool {
+	if !scimEnabled || u == nil || !u.SCIMManaged || u.Status != store.UserStatusSuspended {
+		return false
+	}
+	privileged, err := s.isSCIMPrivilegedUser(ctx, s.store, u)
+	if err != nil || privileged {
+		return false
+	}
+	return true
+}
+
+// checkSCIMManagedUserMutation blocks local edits to IdP-owned fields
+// (displayName and reactivation from suspended) on SCIM-managed users while
+// SCIM provisioning is enabled, preserving Scion-local RBAC role updates, user
+// preferences, and break-glass admin suspension. Privileged target users are
+// exempt from the local reactivation block because SCIM unconditionally refuses
+// to reactivate them (403 Forbidden), so interactive super-admins must remain
+// able to reactivate them locally.
+func (s *Server) checkSCIMManagedUserMutation(ctx context.Context, st store.Store, target *store.User, newDisplayName, newStatus *string) error {
+	if !s.isSCIMProvisioningEnabled() || !target.SCIMManaged {
+		return nil
+	}
+	if newDisplayName != nil && *newDisplayName != target.DisplayName {
+		return errSCIMManagedUserDisplayName
+	}
+	// Kept inline: classifies the admin reactivate target status, not an access-control check.
+	if newStatus != nil && *newStatus == store.UserStatusActive && target.Status != store.UserStatusActive {
+		privileged, err := s.isSCIMPrivilegedUser(ctx, st, target)
+		if err != nil {
+			return fmt.Errorf("check target privileged status: %w", err)
+		}
+		if !privileged {
+			return errSCIMManagedUserReactivate
+		}
+	}
+	return nil
 }
 
 // bindingMutationKind describes what happened to super-admin bindings during
@@ -1232,6 +1450,7 @@ func (s *Server) executeRoleTransition(
 	if err := syncHubRoleGrants(ctx, tx, user.ID, newRole, store.AdminAPICreatedBy); err != nil {
 		return bindingMutationNone, fmt.Errorf("sync hub role grants: %w", err)
 	}
+	s.InvalidatePooledGroupCacheForUser(user.ID)
 
 	user.Role = newRole
 	return mutation, nil
@@ -1361,6 +1580,7 @@ func (s *Server) checkLastSuperAdminTx(
 		// admin-kind identity's authority expires with it.
 		// Only a positively human row counts: an unrecognized kind never
 		// counts as a surviving super-admin (fail closed).
+		// Kept inline: counts surviving active human admins for the last-super-admin guard rather than checking a caller's request standing.
 		if u.Status == "active" && u.IsHumanKind() {
 			activeAdminCount++
 		}
@@ -1516,6 +1736,7 @@ func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request, id string) {
 	}
 
 	s.afterUserDeleted(ctx, id)
+	s.InvalidateProxyUserCache(user.Email)
 
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -1834,10 +2055,11 @@ func (s *Server) afterUserDeleted(ctx context.Context, userID string) {
 	// grant never blocks the delete, and exchange and use deny a missing
 	// issuer (.design/agent-delegation.md §16.3).
 	s.revokeAgentDelegationGrantsBestEffort(ctx, store.AgentDelegationGrantFilter{IssuerUserID: userID}, revokeReasonIssuerDeleted)
-	// The user's schedules would be refused at every fire: pause them with
-	// creator_deleted (they never block the delete). The evaluator
-	// backstop pauses any left active.
+	// The user's schedules and triggers would be refused at every fire: pause
+	// them with creator_deleted (they never block the delete). The evaluator
+	// backstop and trigger fire-time standing check cover any left active.
 	s.pauseSchedulesAuthoredByUser(ctx, userID)
+	s.pauseTriggersAuthoredByUser(ctx, userID)
 }
 
 // lastOwnerProjectRef identifies a project that deleting a user would leave

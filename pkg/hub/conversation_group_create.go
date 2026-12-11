@@ -46,6 +46,8 @@ func (e *apiError) write(w http.ResponseWriter) {
 	writeError(w, e.status, e.code, e.message, e.details)
 }
 
+const threadNameInvalidCharsMessage = "name contains invalid characters: must start with an ASCII letter or digit, contain only ASCII letters, digits, spaces, underscores, and hyphens, and be 100 characters or fewer"
+
 // validateThreadName trims and validates a thread/topic name. Rules (shared
 // with handleCreateThread, handlers_chat_v2.go): non-empty after trimming,
 // at most 100 runes, and matching threadNameRegexp. Returns the trimmed name.
@@ -62,7 +64,7 @@ func validateThreadName(raw string) (string, error) {
 		return "", errors.New("name must be 100 characters or fewer")
 	}
 	if !threadNameRegexp.MatchString(name) {
-		return "", errors.New("name contains invalid characters")
+		return "", errors.New(threadNameInvalidCharsMessage)
 	}
 	return name, nil
 }
@@ -183,9 +185,8 @@ func (s *Server) createNativeGroupConversation(ctx context.Context, p createGrou
 	}
 
 	// Read back the conversation CreateTopic minted atomically alongside the
-	// topic. A not-found here means the SQLite hasConversationsTable() gate
-	// was false, which cannot happen on a hub where the conversation API
-	// itself works (design §3.4) — treat it as an internal error.
+	// topic. A not-found here cannot happen because CreateTopic mints the
+	// conversation in the same transaction — treat it as an internal error.
 	conv, err := s.store.GetConversation(ctx, topic.ConversationID)
 	if err != nil {
 		slog.ErrorContext(ctx, "createGroupConversation: read-back of newly created conversation failed",
@@ -244,10 +245,22 @@ func (s *Server) setGroupDefaultAgent(ctx context.Context, conv *store.Conversat
 		return err
 	}
 
+	var oldDefaultAgentID string
+	if conv.DefaultAgentID != nil {
+		oldDefaultAgentID = *conv.DefaultAgentID
+	}
+	var projectID string
+	if conv.ProjectID != nil {
+		projectID = *conv.ProjectID
+	}
+
 	var newDefaultAgentID *string
+	var newID, newSlug string
 	if agent != nil {
 		id := agent.ID
 		newDefaultAgentID = &id
+		newID = agent.ID
+		newSlug = agent.Slug
 	}
 
 	if topic == nil {
@@ -256,6 +269,15 @@ func (s *Server) setGroupDefaultAgent(ctx context.Context, conv *store.Conversat
 		conv.DefaultAgentID = newDefaultAgentID
 		if err := s.store.UpdateConversation(ctx, conv); err != nil {
 			return fmt.Errorf("setGroupDefaultAgent: update conversation: %w", err)
+		}
+		if oldDefaultAgentID != newID {
+			s.auditConversationDefaultAgentChange(ctx, conversationDefaultAgentAuditParams{
+				ConversationID:    conv.ID,
+				ProjectID:         projectID,
+				OldDefaultAgentID: oldDefaultAgentID,
+				NewDefaultAgent:   newSlug,
+				NewDefaultAgentID: newID,
+			})
 		}
 		return nil
 	}
@@ -267,21 +289,32 @@ func (s *Server) setGroupDefaultAgent(ctx context.Context, conv *store.Conversat
 		return errors.New("setGroupDefaultAgent: webchat store unavailable")
 	}
 
+	oldDefaultAgent := topic.DefaultAgent
+	if topic.ProjectID != "" {
+		projectID = topic.ProjectID
+	}
+
 	// The projection value is the agent slug — the form the UI shows and
 	// the web send path resolves first (design doc §3.1); the owner value
 	// is always the UUID. Both go through one TopicUpdate so UpdateTopic
 	// converges them in the same transaction.
-	slug, id := "", ""
-	if agent != nil {
-		slug, id = agent.Slug, agent.ID
-	}
 	if err := wcs.UpdateTopic(ctx, topic.ID, TopicUpdate{
-		DefaultAgent:   &slug,
-		DefaultAgentID: &id,
+		DefaultAgent:   &newSlug,
+		DefaultAgentID: &newID,
 	}); err != nil {
 		return fmt.Errorf("setGroupDefaultAgent: update topic: %w", err)
 	}
 	conv.DefaultAgentID = newDefaultAgentID
+
+	s.auditConversationDefaultAgentChange(ctx, conversationDefaultAgentAuditParams{
+		ConversationID:    conv.ID,
+		TopicID:           topic.ID,
+		ProjectID:         projectID,
+		OldDefaultAgent:   oldDefaultAgent,
+		OldDefaultAgentID: oldDefaultAgentID,
+		NewDefaultAgent:   newSlug,
+		NewDefaultAgentID: newID,
+	})
 
 	updated, err := wcs.GetTopic(ctx, topic.ID)
 	if err != nil {
@@ -310,10 +343,11 @@ func (s *Server) setGroupDefaultAgent(ctx context.Context, conv *store.Conversat
 // agents that were actually dispatched into the conversation, not every
 // agent merely named (e.g. an @-mention denied by authorization, or a
 // human-mention notification target).
-func (s *Server) ensureGroupParticipants(ctx context.Context, conversationID string, agents []*store.Agent) {
+func (s *Server) ensureGroupParticipants(ctx context.Context, conversationID string, agents []*store.Agent) []string {
 	if conversationID == "" {
-		return
+		return nil
 	}
+	var ackIDs []string
 	for _, agent := range agents {
 		if agent == nil || agent.ID == "" {
 			continue
@@ -326,8 +360,11 @@ func (s *Server) ensureGroupParticipants(ctx context.Context, conversationID str
 		}); err != nil {
 			slog.WarnContext(ctx, "ensureGroupParticipants: ensure participant failed",
 				"conversationID", conversationID, "agentID", agent.ID, "error", err)
+		} else {
+			ackIDs = append(ackIDs, agent.ID)
 		}
 	}
+	return ackIDs
 }
 
 // ensureGroupUserParticipant records the human user who posted into a group
@@ -380,16 +417,16 @@ func (s *Server) ensureGroupUserParticipant(ctx context.Context, conversationID,
 // guard in ensureGroupParticipants; it's kept as a fast path so callers
 // that pass "" for a direct conversation skip building the one-element
 // agents slice.
-func (s *Server) registerGroupPrimary(ctx context.Context, groupConversationID string, agent *store.Agent) {
+func (s *Server) registerGroupPrimary(ctx context.Context, groupConversationID string, agent *store.Agent) bool {
 	if groupConversationID == "" {
-		return
+		return false
 	}
 	// The sender (the request's identity) must be allowed to add the
 	// agent under its message mode (group_message_mode.go).
 	if ok, reason := s.groupAgentJoinAllowed(ctx, GetIdentityFromContext(ctx), agent); !ok {
 		s.messageLog.Info("primary not registered as group participant: message mode",
 			"conversation_id", groupConversationID, "agent_id", agent.ID, "reason", reason)
-		return
+		return false
 	}
-	s.ensureGroupParticipants(ctx, groupConversationID, []*store.Agent{agent})
+	return len(s.ensureGroupParticipants(ctx, groupConversationID, []*store.Agent{agent})) > 0
 }

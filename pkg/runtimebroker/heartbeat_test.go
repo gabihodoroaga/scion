@@ -21,11 +21,13 @@ import (
 	"log/slog"
 	"net/http"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent"
+	"github.com/GoogleCloudPlatform/scion/pkg/agentcontrol"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/apiclient"
 	"github.com/GoogleCloudPlatform/scion/pkg/hubclient"
@@ -42,6 +44,7 @@ type mockRuntimeBrokerService struct {
 	heartbeatResp *hubclient.BrokerHeartbeatResponse
 
 	messageFailureReports []*hubclient.MessageFailuresReport
+	messageFailureResp    *hubclient.MessageFailuresResponse
 
 	// launchReports records every ReportAgentLaunch call, in order.
 	launchReports []*mockLaunchReportCall
@@ -115,11 +118,19 @@ func (m *mockRuntimeBrokerService) Heartbeat(ctx context.Context, brokerID strin
 	return m.heartbeatResp, nil
 }
 
-func (m *mockRuntimeBrokerService) ReportMessageFailures(ctx context.Context, brokerID string, req *hubclient.MessageFailuresReport) error {
+func (m *mockRuntimeBrokerService) ReportMessageFailures(ctx context.Context, brokerID string, req *hubclient.MessageFailuresReport) (*hubclient.MessageFailuresResponse, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.messageFailureReports = append(m.messageFailureReports, req)
-	return nil
+	if m.messageFailureResp != nil {
+		cp := *m.messageFailureResp
+		return &cp, nil
+	}
+	return &hubclient.MessageFailuresResponse{Marked: len(req.Failures)}, nil
+}
+
+func (m *mockRuntimeBrokerService) DeliverMessage(ctx context.Context, brokerID, agentID string, req *agentcontrol.DeliverRequest) (int, agentcontrol.DeliverResponse, error) {
+	return http.StatusNotFound, agentcontrol.DeliverResponse{}, nil
 }
 
 func (m *mockRuntimeBrokerService) WorkspaceDownload(ctx context.Context, brokerID, agentID string, req *api.WorkspaceDownloadRequest) (*api.WorkspaceDownloadResponse, error) {
@@ -473,6 +484,38 @@ func TestHeartbeatService_ReportsRunIDLabel(t *testing.T) {
 	}
 	if v, ok := got["unlabelled"]; !ok || v != "" {
 		t.Errorf("unlabelled entry RunID = %q (reported %v), want empty", v, ok)
+	}
+}
+
+// TestHeartbeatService_ReportsAgentID: each entry carries its Hub agent ID,
+// from AgentInfo.ID or else the agent_id label, and none when neither is
+// known or the value is not a UUID, such as a legacy container's name label
+// (ptone/scion#7930).
+func TestHeartbeatService_ReportsAgentID(t *testing.T) {
+	id1, id2 := "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+	client := &mockRuntimeBrokerService{}
+	manager := &heartbeatMockManager{
+		agents: []api.AgentInfo{
+			{Name: "by-id", ProjectID: "project-1", Phase: "running", ID: id1, Labels: map[string]string{api.LabelAgentID: id2}},
+			{Name: "by-label", ProjectID: "project-1", Phase: "running", Labels: map[string]string{api.LabelAgentID: id2}},
+			{Name: "legacy", ProjectID: "project-1", Phase: "running", Labels: map[string]string{api.LabelAgentID: "legacy"}},
+			{Name: "upper", ProjectID: "project-1", Phase: "running", Labels: map[string]string{api.LabelAgentID: "{" + strings.ToUpper(id2) + "}"}},
+			{Name: "unknown", ProjectID: "project-1", Phase: "running"},
+		},
+	}
+	svc := NewHeartbeatService(client, "test-host", time.Hour, manager, nil, slog.Default())
+	if err := svc.ForceHeartbeat(context.Background()); err != nil {
+		t.Fatalf("ForceHeartbeat failed: %v", err)
+	}
+	got := map[string]string{}
+	for _, p := range client.getHeartbeatCalls()[0].Heartbeat.Projects {
+		for _, a := range p.Agents {
+			got[a.Slug] = a.AgentID
+		}
+	}
+	want := map[string]string{"by-id": id1, "by-label": id2, "legacy": "", "upper": id2, "unknown": ""}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("agent IDs = %v, want %v", got, want)
 	}
 }
 
@@ -1110,5 +1153,84 @@ func TestHeartbeatService_ManagerReturnsEmptyList(t *testing.T) {
 	}
 	if len(heartbeat.Projects) != 0 {
 		t.Errorf("Expected 0 projects when manager returns empty list, got %d", len(heartbeat.Projects))
+	}
+}
+
+func TestHeartbeatService_DetailMessageFiltering(t *testing.T) {
+	const staleRefusal = "agent start refused: workspace policy check failed"
+	const authLost = "AUTH_LOST: Hub token expired and could not be refreshed"
+
+	cases := []struct {
+		name        string
+		agent       api.AgentInfo
+		wantMessage string
+	}{
+		{
+			name: "running idle suppresses stale detail.message",
+			agent: api.AgentInfo{
+				Name: "a1", Project: "p1", Phase: "running", Activity: "idle",
+				Detail: &api.AgentDetail{Message: staleRefusal},
+			},
+			wantMessage: "",
+		},
+		{
+			name: "running working suppresses stale detail.message",
+			agent: api.AgentInfo{
+				Name: "a2", Project: "p1", Phase: "running", Activity: "working",
+				Detail: &api.AgentDetail{Message: staleRefusal},
+			},
+			wantMessage: "",
+		},
+		{
+			name: "running harness_error preserves detail.message",
+			agent: api.AgentInfo{
+				Name: "a3", Project: "p1", Phase: "running", Activity: "harness_error",
+				Detail: &api.AgentDetail{Message: "model API error 500"},
+			},
+			wantMessage: "model API error 500",
+		},
+		{
+			name: "running AUTH_LOST preserves detail.message",
+			agent: api.AgentInfo{
+				Name: "a4", Project: "p1", Phase: "running", Activity: "idle",
+				Detail: &api.AgentDetail{Message: authLost},
+			},
+			wantMessage: authLost,
+		},
+		{
+			name: "error phase preserves detail.message",
+			agent: api.AgentInfo{
+				Name: "a5", Project: "p1", Phase: "error",
+				Detail: &api.AgentDetail{Message: staleRefusal},
+			},
+			wantMessage: staleRefusal,
+		},
+		{
+			name: "stopped phase preserves detail.message",
+			agent: api.AgentInfo{
+				Name: "a6", Project: "p1", Phase: "stopped", Activity: "limits_exceeded",
+				Detail: &api.AgentDetail{Message: "limits exceeded"},
+			},
+			wantMessage: "limits exceeded",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &mockRuntimeBrokerService{}
+			mgr := &heartbeatMockManager{agents: []api.AgentInfo{tc.agent}}
+			svc := NewHeartbeatService(client, "broker-1", time.Hour, mgr, nil, slog.Default())
+			if err := svc.ForceHeartbeat(context.Background()); err != nil {
+				t.Fatalf("ForceHeartbeat failed: %v", err)
+			}
+			calls := client.getHeartbeatCalls()
+			if len(calls) != 1 || len(calls[0].Heartbeat.Projects) != 1 || len(calls[0].Heartbeat.Projects[0].Agents) != 1 {
+				t.Fatalf("unexpected heartbeat shape: %+v", calls)
+			}
+			got := calls[0].Heartbeat.Projects[0].Agents[0].Message
+			if got != tc.wantMessage {
+				t.Errorf("heartbeat Message = %q, want %q", got, tc.wantMessage)
+			}
+		})
 	}
 }

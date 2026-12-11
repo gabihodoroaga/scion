@@ -163,6 +163,20 @@ func TestAgentSecretRead_SharingSourceMustBeActive(t *testing.T) {
 	if live || kind != "user" || reason != ReasonSourceInactive {
 		t.Fatalf("expected an inactive user source, got live=%v kind=%s reason=%s", live, kind, reason)
 	}
+
+	// Control: an active user source is live.
+	live, kind, reason, err = f.Server.progenySourceLive(ctx, secret.SecretMeta{CreatedBy: f.UserID})
+	require.NoError(t, err)
+	if !live || kind != "user" || reason != ReasonAllowed {
+		t.Fatalf("expected an active user source, got live=%v kind=%s reason=%s", live, kind, reason)
+	}
+
+	// Control: a live agent whose root user is active is live.
+	live, kind, reason, err = f.Server.progenySourceLive(ctx, secret.SecretMeta{CreatedBy: f.AgentID})
+	require.NoError(t, err)
+	if !live || kind != "agent" || reason != ReasonAllowed {
+		t.Fatalf("expected a live agent source with active root, got live=%v kind=%s reason=%s", live, kind, reason)
+	}
 }
 
 // TestAgentSecretRead_SharingSourceEmptyCreatedByDenies pins that an empty
@@ -203,15 +217,14 @@ func TestAgentSecretRead_AgentAuthoredRowRefusedByChain_DeletedSource(t *testing
 		Phase: string(state.PhaseRunning), StateVersion: 1, Ancestry: []string{f.UserID, creatorAgentID},
 		Created: time.Now(), Updated: time.Now(),
 	}))
-	grandchildToken, err := f.Server.agentTokenService.GenerateAgentToken(grandchildID, f.ProjectID, []AgentTokenScope{ScopeProjectSecretRead}, []string{f.UserID, creatorAgentID})
-	require.NoError(t, err)
+	grandchildToken := f.Server.generateRecordedAgentToken(t, grandchildID, f.ProjectID, []AgentTokenScope{ScopeProjectSecretRead}, []string{f.UserID, creatorAgentID})
 	// A recorded chain U -> source agent -> grandchild, so the refusal is
 	// the source's, not the unrecorded-chain refusal.
 	uf := &userScopeCeilingFixture{materialFixture: f}
 	uf.recordEdge(t, store.DelegationPrincipalUser, f.UserID, creatorAgentID, store.EffectCeiling{Kind: store.EffectCeilingPrincipal}, nil)
 	uf.recordEdge(t, store.DelegationPrincipalAgent, creatorAgentID, grandchildID, store.EffectCeiling{Kind: store.EffectCeilingPrincipal}, nil)
 
-	_, _, err = f.Server.secretBackend.Set(ctx, &secret.SetSecretInput{
+	_, _, err := f.Server.secretBackend.Set(ctx, &secret.SetSecretInput{
 		Name: "SOURCE_DELETED_KEY", Value: "v", SecretType: store.SecretTypeEnvironment, Target: "SOURCE_DELETED_KEY",
 		Scope: store.ScopeUser, ScopeID: f.UserID, AllowProgeny: true, CreatedBy: creatorAgentID, UpdatedBy: creatorAgentID,
 	})
@@ -219,8 +232,7 @@ func TestAgentSecretRead_AgentAuthoredRowRefusedByChain_DeletedSource(t *testing
 
 	creator, err := f.Store.GetAgent(ctx, creatorAgentID)
 	require.NoError(t, err)
-	creator.DeletedAt = time.Now()
-	require.NoError(t, f.Store.UpdateAgent(ctx, creator))
+	markAgentSoftDeletedAt(t, ctx, f.Store, creator.ID, time.Now())
 
 	rec := doRequestWithAgentToken(t, f.Server, http.MethodGet, "/api/v1/agents/"+grandchildID+"/secrets/SOURCE_DELETED_KEY?scope=user", nil, grandchildToken)
 	if rec.Code != http.StatusNotFound {
@@ -253,15 +265,14 @@ func TestAgentSecretRead_AgentAuthoredRowRefusedByChain_SuspendedSourceRoot(t *t
 		Phase: string(state.PhaseRunning), StateVersion: 1, Ancestry: []string{f.UserID, creatorAgentID},
 		Created: time.Now(), Updated: time.Now(),
 	}))
-	grandchildToken, err := f.Server.agentTokenService.GenerateAgentToken(grandchildID, f.ProjectID, []AgentTokenScope{ScopeProjectSecretRead}, []string{f.UserID, creatorAgentID})
-	require.NoError(t, err)
+	grandchildToken := f.Server.generateRecordedAgentToken(t, grandchildID, f.ProjectID, []AgentTokenScope{ScopeProjectSecretRead}, []string{f.UserID, creatorAgentID})
 	// A recorded chain U -> source agent -> grandchild, so the refusal is
 	// the source's, not the unrecorded-chain refusal.
 	uf := &userScopeCeilingFixture{materialFixture: f}
 	uf.recordEdge(t, store.DelegationPrincipalUser, f.UserID, creatorAgentID, store.EffectCeiling{Kind: store.EffectCeilingPrincipal}, nil)
 	uf.recordEdge(t, store.DelegationPrincipalAgent, creatorAgentID, grandchildID, store.EffectCeiling{Kind: store.EffectCeilingPrincipal}, nil)
 
-	_, _, err = f.Server.secretBackend.Set(ctx, &secret.SetSecretInput{
+	_, _, err := f.Server.secretBackend.Set(ctx, &secret.SetSecretInput{
 		Name: "SOURCE_ROOT_SUSPENDED_KEY", Value: "v", SecretType: store.SecretTypeEnvironment, Target: "SOURCE_ROOT_SUSPENDED_KEY",
 		Scope: store.ScopeUser, ScopeID: f.UserID, AllowProgeny: true, CreatedBy: creatorAgentID, UpdatedBy: creatorAgentID,
 	})
@@ -297,10 +308,10 @@ func assertSourceAgentRefusal(t *testing.T, uf *userScopeCeilingFixture, agentID
 // backend_error, distinct from a definite not-found.
 func TestAgentSecretRead_SharingSourceLookupErrorDenies(t *testing.T) {
 	f := newMaterialFixture(t, "source-lookup-error")
-	f.Server.store = &materialFailingStore{
+	f.Server.store = (&materialFailingStore{
 		Store:      f.Store,
 		getUserErr: errors.New("injected source lookup failure"),
-	}
+	}).asStore()
 
 	live, _, reason, err := f.Server.progenySourceLive(context.Background(), secret.SecretMeta{CreatedBy: tid("whoever")})
 	if live || err == nil || reason != ReasonBackendError {

@@ -22,7 +22,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -52,9 +51,6 @@ func TestNew_WiresPlatformAuthSAToBothGuards(t *testing.T) {
 
 	s, err := newTestStore(t, ":memory:")
 	if err != nil {
-		if strings.Contains(err.Error(), "sqlite driver not registered") {
-			t.Skip("Skipping test because sqlite driver is not registered")
-		}
 		t.Fatalf("failed to create test store: %v", err)
 	}
 
@@ -252,15 +248,14 @@ func TestUnifiedAuthMiddleware_AgentToken_SkipsUserProvisioning(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create agent token service: %v", err)
 	}
-	agentToken, err := agentTokenSvc.GenerateAgentToken("agent-1", "project-1", []AgentTokenScope{ScopeAgentStatusUpdate}, nil)
-	if err != nil {
-		t.Fatalf("failed to generate agent token: %v", err)
-	}
+	credStore := newMemAgentCredentialStore()
+	agentToken := generateRecordedAgentToken(t, agentTokenSvc, credStore, "agent-1", "project-1", []AgentTokenScope{ScopeAgentStatusUpdate}, nil)
 
 	provisionerCalled := false
 	cfg := AuthConfig{
 		Mode:               "production",
 		AgentTokenSvc:      agentTokenSvc,
+		CredentialStore:    credStore,
 		ProxyAuthenticator: &fakeProxyAuthenticator{info: &ProxyUserInfo{Email: testPlatformAuthSA}},
 		ProxyUserProvisioner: func(ctx context.Context, info *ProxyUserInfo) (UserIdentity, error) {
 			provisionerCalled = true

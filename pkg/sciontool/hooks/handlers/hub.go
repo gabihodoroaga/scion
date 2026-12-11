@@ -124,6 +124,13 @@ func (h *HubHandler) Handle(event *hooks.Event) error {
 			err = h.client.ReportState(ctx, state.PhaseRunning, state.ActivityWorking, "Session restarted ("+source+")")
 			break
 		}
+		// Promptless start: StatusHandler ran first and kept initializing so
+		// sciontool init's readiness watcher can transition initializing ->
+		// idle once harness readiness settles. Do not report working here.
+		if readLocalActivity() == string(state.ActivityInitializing) {
+			log.Debug("Hub: Skipping working on session start (local activity still initializing)")
+			return nil
+		}
 		// New session - report running phase with working activity (clears any sticky)
 		log.Debug("Hub: Reporting running/working (session start)")
 		err = h.client.ReportState(ctx, state.PhaseRunning, state.ActivityWorking, "Session started")
@@ -221,21 +228,45 @@ func (h *HubHandler) Handle(event *hooks.Event) error {
 			Message:  message,
 		})
 
-	case hooks.EventToolEnd, hooks.EventAgentEnd, hooks.EventModelEnd:
-		// Check if local activity is sticky before sending working. The
+	case hooks.EventToolEnd, hooks.EventAgentEnd, hooks.EventModelEnd, hooks.EventAgentError:
+		// The parent's turn ended on a harness-reported error. The
+		// StatusHandler has recorded harness_error locally unless it kept
+		// completed, limits_exceeded or crashed; the Hub follows it.
+		if isTurnEndError(event) {
+			act, reason := turnEndError(event)
+			if readLocalActivity() != string(act) {
+				log.Debug("Hub: Skipping %s (local status held)", act)
+				return nil
+			}
+			log.Debug("Hub: Reporting %s", act)
+			err = h.client.UpdateStatus(ctx, HarnessFailureStatusUpdate(act, reason))
+			break
+		}
+		// A sub-agent's failed turn is not the parent's and changes
+		// nothing the Hub shows.
+		if event.Name == hooks.EventAgentError {
+			return nil
+		}
+		// Check if local activity is sticky before sending. The
 		// StatusHandler runs first in the same hook process, so a
 		// waiting_for_input that a Notification set has already been
 		// replaced locally on tool-end/agent-end; this mirrors that result.
+		activity := state.ActivityWorking
+		message := "Ready"
+		if event.Name == hooks.EventToolEnd && !isSubagentEvent(event) {
+			activity = state.ActivityThinking
+			message = "Processing"
+		}
 		if h.isLocalActivitySticky() {
-			log.Debug("Hub: Skipping working (local activity is sticky)")
+			log.Debug("Hub: Skipping %s (local activity is sticky)", activity)
 			return nil
 		}
-		log.Debug("Hub: Reporting working (step completed)")
-		as := state.AgentState{Phase: state.PhaseRunning, Activity: state.ActivityWorking}
+		log.Debug("Hub: Reporting %s (step completed)", activity)
+		as := state.AgentState{Phase: state.PhaseRunning, Activity: activity}
 		err = h.client.UpdateStatus(ctx, hub.StatusUpdate{
-			Activity: state.ActivityWorking,
+			Activity: activity,
 			Status:   as.DisplayStatus(),
-			Message:  "Ready",
+			Message:  message,
 		})
 
 	case hooks.EventSubagentEnd:
@@ -303,6 +334,23 @@ func (h *HubHandler) Handle(event *hooks.Event) error {
 		})
 
 	case hooks.EventSessionEnd:
+		// Ignore session-end events from non-primary sessions (auxiliary
+		// startup/helper sessions, sub-agents, or in-place clear/compact
+		// restarts). StatusHandler runs first in the same hook process and
+		// only transitions agent-info.json to phase=stopped for a confirmed
+		// primary session (or a session-id-less lifecycle hook); HubHandler
+		// follows that decision (ptone/scion#10502).
+		if isInPlaceSessionEnd(event) || isSubagentEvent(event) {
+			log.Debug("Hub: Skipping stopped (non-primary session end)")
+			return nil
+		}
+		if event.Data.SessionID != "" {
+			info := readLocalAgentInfo()
+			if len(info) > 0 && stringField(info, "phase") != string(state.PhaseStopped) {
+				log.Debug("Hub: Skipping stopped (non-primary session end)")
+				return nil
+			}
+		}
 		// Session ended
 		log.Debug("Hub: Reporting stopped (session end)")
 		as := state.AgentState{Phase: state.PhaseStopped}
@@ -357,7 +405,7 @@ func (h *HubHandler) isLocalActivitySticky() bool {
 // message, which a later waiting_for_input must not replace.
 func (h *HubHandler) isLocalWaitAgentSet() bool {
 	info := readLocalAgentInfo()
-	return isAgentSetWaiting(info) || (isNotificationWaiting(info) && parentWaitOf(info) == parentWaitAgent)
+	return isAgentSetWaiting(info) || (isNotificationWaiting(info) && isParentAgentWait(parentWaitOf(info)))
 }
 
 // isLocalSubagentEndRelease reports whether the local agent-info.json holds

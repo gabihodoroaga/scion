@@ -100,10 +100,11 @@ func testResolveHostname() string {
 
 // mockSMClient implements SMClient for testing.
 type mockSMClient struct {
-	mu       sync.Mutex
-	secrets  map[string]*smpb.Secret // keyed by full name
-	versions map[string][]byte       // keyed by full name, latest value
-	closed   bool
+	mu            sync.Mutex
+	secrets       map[string]*smpb.Secret // keyed by full name
+	versions      map[string][]byte       // keyed by full name, latest value
+	accessedNames []string                // full secret names passed to AccessSecretVersion (without /versions/*)
+	closed        bool
 }
 
 func newMockSMClient() *mockSMClient {
@@ -158,6 +159,7 @@ func (m *mockSMClient) AccessSecretVersion(_ context.Context, req *smpb.AccessSe
 			break
 		}
 	}
+	m.accessedNames = append(m.accessedNames, name)
 
 	data, exists := m.versions[name]
 	if !exists {
@@ -505,7 +507,7 @@ func TestGCPBackend_GetMeta(t *testing.T) {
 	_, _, err := backend.Set(ctx, &SetSecretInput{
 		Name:        "META_KEY",
 		Value:       "secret-value",
-		SecretType:  TypeVariable,
+		SecretType:  TypeOnDemand,
 		Target:      "config",
 		Scope:       ScopeProject,
 		ScopeID:     "project-1",
@@ -522,8 +524,8 @@ func TestGCPBackend_GetMeta(t *testing.T) {
 	if meta.Name != "META_KEY" {
 		t.Errorf("expected name %q, got %q", "META_KEY", meta.Name)
 	}
-	if meta.SecretType != TypeVariable {
-		t.Errorf("expected type %q, got %q", TypeVariable, meta.SecretType)
+	if meta.SecretType != TypeOnDemand {
+		t.Errorf("expected type %q, got %q", TypeOnDemand, meta.SecretType)
 	}
 }
 
@@ -2883,16 +2885,20 @@ func TestSPREV6_RerunAfterConflictIsSilentNoOp(t *testing.T) {
 	}
 }
 
-// TestSPREV6_MetaEditDuringCopyIsFalsePositiveConflict pins a known,
-// documented limitation, tracked in ptone/scion#2254 (fixing it needs a
-// code-behavior change, deliberately not made here): a metadata-only edit
-// (UpdateSecretMeta) racing with a copy/resync bumps Version without
-// touching SecretRef, which the CAS can't distinguish from an
-// authority-relevant ref change. It is reported as ErrConflictingWrite even
-// though the ref never moved and a plain retry would have converged safely.
+// TestSPREV6_MetaEditDuringCopyIsFalsePositiveConflict verifies ptone/scion#2254
+// item 5: a metadata-only edit (UpdateSecretMeta) racing with a copy/resync
+// bumps Version without moving SecretRef to the prefixed ref. After the CAS
+// misses, planOrRepairRefAttempt re-reads the record, sees SecretRef is still
+// not the prefixed ref, and retries cleanly instead of reporting a false-positive
+// ErrConflictingWrite.
 func TestSPREV6_MetaEditDuringCopyIsFalsePositiveConflict(t *testing.T) {
-	backend, mock, _, prefixedName, _ := sprev6Seed(t)
+	backend, mock, _, prefixedName, prefixedRef := sprev6Seed(t)
 	ctx := context.Background()
+	rec := &recordingHandler{}
+	origLogger := slog.Default()
+	slog.SetDefault(slog.New(rec))
+	defer slog.SetDefault(origLogger)
+
 	hooked := &addHookSMClient{mockSMClient: mock, match: prefixedName}
 	hooked.hook = func() {
 		d := "edited"
@@ -2901,9 +2907,29 @@ func TestSPREV6_MetaEditDuringCopyIsFalsePositiveConflict(t *testing.T) {
 		}
 	}
 	hb := NewGCPBackendWithClient(backend.store, hooked, backend.projectID, backend.hubID)
-	_, err := hb.RepairRefToPrefixed(ctx, "API_KEY", ScopeUser, "user-1")
-	if !errors.Is(err, ErrConflictingWrite) {
-		t.Errorf("expected the known false-positive CONFLICT for a metadata-only edit (ref unchanged, only Version bumped), got err=%v", err)
+	action, err := hb.RepairRefToPrefixed(ctx, "API_KEY", ScopeUser, "user-1")
+	if err != nil {
+		t.Fatalf("expected metadata-only edit race to retry and converge without CONFLICT, got action=%q err=%v", action, err)
+	}
+	if action != RefRepairRepaired {
+		t.Errorf("expected action=%q on retry after copy landed, got %q", RefRepairRepaired, action)
+	}
+	if rec.hasWarnContaining("lost a race") {
+		t.Error("expected no lost-race WARN log for a non-ref-moving metadata edit")
+	}
+	stored, gerr := backend.store.GetSecret(ctx, "API_KEY", ScopeUser, "user-1")
+	if gerr != nil {
+		t.Fatal(gerr)
+	}
+	if stored.SecretRef != prefixedRef {
+		t.Errorf("expected SecretRef=%q, got %q", prefixedRef, stored.SecretRef)
+	}
+	if stored.Description != "edited" {
+		t.Errorf("expected metadata edit to be preserved, got Description=%q", stored.Description)
+	}
+	sv, verr := backend.Get(ctx, "API_KEY", ScopeUser, "user-1")
+	if verr != nil || sv.Value != "v1" {
+		t.Errorf("expected served value %q, got %q err=%v", "v1", sv.Value, verr)
 	}
 }
 
@@ -3012,17 +3038,12 @@ func TestSPREV6_DeleteLegacyTOCTOUWithOldBinaryWriter(t *testing.T) {
 // to round 6's claims.
 // =============================================================================
 
-// TestR7_Item6_NoStoredRefPermissionDenied pins round-6 item 6 (tracked in
-// ptone/scion#2254, not fixed here): a DB record with no stored ref at all
-// (ref=="", or a ref in some other scheme entirely) is classified
-// differently by the copy step than by --delete-legacy when the computed
-// legacy name is PermissionDenied. The copy step (via
-// planOrRepairRefAttempt's no-stored-ref PermissionDenied arm) treats it as
-// absent, matching the no-DB-record path; canDeleteLegacyName
-// treats the identical signal as fatal, since RefPointsAtPrefixed only
-// reports whether a DB row exists, not whether it has a stored ref. Both
-// fail closed -- nothing is written or deleted -- so this is a
-// classification disagreement, not a safety gap.
+// TestR7_Item6_NoStoredRefPermissionDenied verifies ptone/scion#2254 item 6:
+// a DB record with no stored gcpsm: ref at all (ref=="" or a ref in another
+// scheme) is classified consistently between the copy/resync step and
+// --delete-legacy when the computed legacy name returns PermissionDenied.
+// Both treat it as absent (non-fatal skip) and fail closed (nothing written or
+// deleted).
 func TestR7_Item6_NoStoredRefPermissionDenied(t *testing.T) {
 	for _, ref := range []string{"", "vault:somewhere/else"} {
 		t.Run(fmt.Sprintf("ref=%q", ref), func(t *testing.T) {
@@ -3041,13 +3062,13 @@ func TestR7_Item6_NoStoredRefPermissionDenied(t *testing.T) {
 				t.Errorf("copy step: expected store.ErrNotFound (skip, matching the no-DB-record path), got %v", rerr)
 			}
 
-			_, perr := deny.PlanLegacyDeletion(ctx, "K", ScopeUser, "u1")
+			canDelete, perr := deny.PlanLegacyDeletion(ctx, "K", ScopeUser, "u1")
 			deleted, derr := deny.DeleteLegacySecretName(ctx, "K", ScopeUser, "u1")
-			if perr == nil || derr == nil {
-				t.Errorf("delete step: expected fatal errors (the known classification mismatch), got plan=%v delete=%v", perr, derr)
+			if perr != nil || derr != nil {
+				t.Errorf("delete step: expected non-fatal skip matching copy step, got plan=%v delete=%v", perr, derr)
 			}
-			if deleted {
-				t.Error("delete step: expected deleted=false alongside the fatal error")
+			if canDelete || deleted {
+				t.Errorf("delete step: expected canDelete=false deleted=false, got canDelete=%v deleted=%v", canDelete, deleted)
 			}
 
 			// Fail-closed: nothing was written or deleted either way.
@@ -3065,20 +3086,20 @@ func TestR7_Item6_NoStoredRefPermissionDenied(t *testing.T) {
 	}
 }
 
-// TestR7_Item5_OldBinaryRotationFalsePositive_RerunConverges pins round-6
-// item 5's old-binary-rotation variant (tracked in ptone/scion#2254): an
-// old-binary rotation through the legacy name during a copy attempt bumps
-// Version without moving SecretRef, causing a false-positive
-// ErrConflictingWrite. This test confirms it is data-safe (the correct,
-// rotated value is already served) and that a single re-run converges --
-// contrary to a blanket "a re-run reports nothing to do", which is only
-// true for a genuine conflict (see the CONFLICT guidance in --help).
+// TestR7_Item5_OldBinaryRotationFalsePositive_RerunConverges verifies
+// ptone/scion#2254 item 5's old-binary-rotation variant: an old-binary
+// rotation through the legacy name during a copy attempt bumps Version without
+// moving SecretRef to the prefixed ref. planOrRepairRefAttempt re-reads the
+// record, sees SecretRef is still non-prefixed, and retries in the same call
+// to resync the rotated value instead of returning a false-positive
+// ErrConflictingWrite.
 func TestR7_Item5_OldBinaryRotationFalsePositive_RerunConverges(t *testing.T) {
 	backend, mock := createTestGCPBackend(t)
 	ctx := context.Background()
 	legacyName := backend.legacyGCPSecretName("API_KEY", ScopeUser, "user-1")
 	legacyFull := fmt.Sprintf("projects/%s/secrets/%s", backend.projectID, legacyName)
 	prefixedName := backend.gcpSecretName("API_KEY", ScopeUser, "user-1")
+	prefixedRef := "gcpsm:" + fmt.Sprintf("projects/%s/secrets/%s", backend.projectID, prefixedName)
 	seedMockSecret(t, mock, backend.projectID, legacyName, "v1")
 	if err := backend.store.CreateSecret(ctx, &store.Secret{ID: tid("r7-5"), Key: "API_KEY", Scope: ScopeUser, ScopeID: "user-1", SecretRef: "gcpsm:" + legacyFull}); err != nil {
 		t.Fatal(err)
@@ -3094,31 +3115,39 @@ func TestR7_Item5_OldBinaryRotationFalsePositive_RerunConverges(t *testing.T) {
 	}
 	hb := NewGCPBackendWithClient(backend.store, hooked, backend.projectID, backend.hubID)
 
-	if _, err := hb.RepairRefToPrefixed(ctx, "API_KEY", ScopeUser, "user-1"); !errors.Is(err, ErrConflictingWrite) {
-		t.Fatalf("expected the known false-positive CONFLICT, got %v", err)
+	action, err := hb.RepairRefToPrefixed(ctx, "API_KEY", ScopeUser, "user-1")
+	if err != nil {
+		t.Fatalf("expected old-binary rotation race to retry and resync without CONFLICT, got action=%q err=%v", action, err)
+	}
+	if action != RefRepairResynced {
+		t.Errorf("expected action=%q after resyncing rotated value, got %q", RefRepairResynced, action)
 	}
 	sv, err := backend.Get(ctx, "API_KEY", ScopeUser, "user-1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if sv.Value != "v2-old" {
-		t.Errorf("data-unsafe: expected the rotated value to already be served, got %q", sv.Value)
+		t.Errorf("data-unsafe: expected the rotated value to be served, got %q", sv.Value)
+	}
+	rec, err := backend.store.GetSecret(ctx, "API_KEY", ScopeUser, "user-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.SecretRef != prefixedRef {
+		t.Errorf("expected SecretRef=%q, got %q", prefixedRef, rec.SecretRef)
 	}
 
-	action, err := backend.RepairRefToPrefixed(ctx, "API_KEY", ScopeUser, "user-1")
-	sv, gerr := backend.Get(ctx, "API_KEY", ScopeUser, "user-1")
-	if gerr != nil {
-		t.Fatal(gerr)
-	}
-	if action == "" || err != nil || sv.Value != "v2-old" {
-		t.Errorf("expected a single re-run to converge (unlike a true conflict), got action=%q err=%v served=%q", action, err, sv.Value)
+	// A follow-up call is now a clean no-op.
+	action, err = backend.RepairRefToPrefixed(ctx, "API_KEY", ScopeUser, "user-1")
+	if action != "" || err != nil {
+		t.Errorf("expected follow-up call to be a no-op, got action=%q err=%v", action, err)
 	}
 }
 
-// TestR7_Item5_MetaEdit_RerunConverges is the metadata-edit variant of the
-// item-5 false positive: after the false-positive CONFLICT, a re-run
-// converges (reports a real action, and the correct value is served) rather
-// than silently no-op'ing the way a true conflict's re-run does.
+// TestR7_Item5_MetaEdit_RerunConverges verifies the metadata-edit variant of
+// ptone/scion#2254 item 5: the first RepairRefToPrefixed call retries and
+// converges cleanly without ErrConflictingWrite, and a follow-up call is a
+// no-op.
 func TestR7_Item5_MetaEdit_RerunConverges(t *testing.T) {
 	backend, mock, _, prefixedName, _ := sprev6Seed(t)
 	ctx := context.Background()
@@ -3130,18 +3159,284 @@ func TestR7_Item5_MetaEdit_RerunConverges(t *testing.T) {
 		}
 	}
 	hb := NewGCPBackendWithClient(backend.store, hooked, backend.projectID, backend.hubID)
-	if _, err := hb.RepairRefToPrefixed(ctx, "API_KEY", ScopeUser, "user-1"); !errors.Is(err, ErrConflictingWrite) {
-		t.Fatalf("expected the known false-positive CONFLICT, got %v", err)
+	action, err := hb.RepairRefToPrefixed(ctx, "API_KEY", ScopeUser, "user-1")
+	if err != nil || action != RefRepairRepaired {
+		t.Fatalf("expected first call to converge with action=%q err=nil, got action=%q err=%v", RefRepairRepaired, action, err)
 	}
 
-	action, err := backend.RepairRefToPrefixed(ctx, "API_KEY", ScopeUser, "user-1")
+	action, err = backend.RepairRefToPrefixed(ctx, "API_KEY", ScopeUser, "user-1")
 	sv, gerr := backend.Get(ctx, "API_KEY", ScopeUser, "user-1")
 	if gerr != nil {
 		t.Fatal(gerr)
 	}
-	if action == "" || err != nil || sv.Value != "v1" {
-		t.Errorf("expected a single re-run to converge (unlike a true conflict), got action=%q err=%v served=%q", action, err, sv.Value)
+	if action != "" || err != nil || sv.Value != "v1" {
+		t.Errorf("expected follow-up call to be a no-op with served=%q, got action=%q err=%v served=%q", "v1", action, err, sv.Value)
 	}
+}
+
+// TestGCPBackend_RepairRef_ConcurrentDeleteDuringCopyIsConflict verifies that
+// if the DB record is concurrently deleted after planOrRepairRefAttempt already
+// wrote a version to the prefixed name, it fails closed with
+// ErrConflictingWrite rather than silently succeeding.
+func TestGCPBackend_RepairRef_ConcurrentDeleteDuringCopyIsConflict(t *testing.T) {
+	backend, mock, _, prefixedName, _ := sprev6Seed(t)
+	ctx := context.Background()
+	hooked := &addHookSMClient{mockSMClient: mock, match: prefixedName}
+	hooked.hook = func() {
+		if err := backend.store.DeleteSecret(ctx, "API_KEY", ScopeUser, "user-1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hb := NewGCPBackendWithClient(backend.store, hooked, backend.projectID, backend.hubID)
+	action, err := hb.RepairRefToPrefixed(ctx, "API_KEY", ScopeUser, "user-1")
+	if !errors.Is(err, ErrConflictingWrite) {
+		t.Fatalf("expected ErrConflictingWrite when record disappears after prefixed write, got action=%q err=%v", action, err)
+	}
+}
+
+// repairRefHookStore wraps a store.SecretStore to trigger deterministic
+// interleavings on specific GetSecret or UpdateSecretRefIfMatches calls.
+type repairRefHookStore struct {
+	store.SecretStore
+	mu           sync.Mutex
+	getCalls     int
+	casCalls     int
+	beforeGet    map[int]func()
+	beforeUpdate map[int]func()
+}
+
+func (s *repairRefHookStore) GetSecret(ctx context.Context, key, scope, scopeID string) (*store.Secret, error) {
+	s.mu.Lock()
+	s.getCalls++
+	n := s.getCalls
+	fn := s.beforeGet[n]
+	s.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+	return s.SecretStore.GetSecret(ctx, key, scope, scopeID)
+}
+
+func (s *repairRefHookStore) UpdateSecretRefIfMatches(ctx context.Context, key, scope, scopeID string, cond store.SecretRefCondition, newRef string) (bool, error) {
+	s.mu.Lock()
+	s.casCalls++
+	n := s.casCalls
+	fn := s.beforeUpdate[n]
+	s.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+	return s.SecretStore.UpdateSecretRefIfMatches(ctx, key, scope, scopeID, cond, newRef)
+}
+
+// TestGCPBackend_RepairRef_WrotePrefixedCarriedAcrossRetries verifies that once
+// an earlier attempt in planOrRepairRef has written a version to the prefixed
+// name, later retry attempts still fail closed with ErrConflictingWrite if the
+// record's SecretRef moves to the prefixed name or the record disappears.
+func TestGCPBackend_RepairRef_WrotePrefixedCarriedAcrossRetries(t *testing.T) {
+	t.Run("prefixed ref observed on retry initial read", func(t *testing.T) {
+		backend, mock, _, prefixedName, _ := sprev6Seed(t)
+		ctx := context.Background()
+
+		// Attempt 1 writes prefixedName, then a metadata edit causes a CAS miss
+		// and retry (GetSecret #1 initial, #2 recheck, #3 CAS-miss re-read).
+		// Right before attempt 2's initial GetSecret (#4), a concurrent Set
+		// moves SecretRef to prefixedRef.
+		hookedSM := &addHookSMClient{mockSMClient: mock, match: prefixedName}
+		hookedSM.hook = func() {
+			d := "meta-bump"
+			if _, err := backend.store.UpdateSecretMeta(ctx, "API_KEY", ScopeUser, "user-1", &store.SecretMetaUpdate{Description: &d}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		hookedStore := &repairRefHookStore{
+			SecretStore: backend.store,
+			beforeGet: map[int]func(){
+				4: func() {
+					if _, _, err := backend.Set(ctx, &SetSecretInput{
+						Name: "API_KEY", Value: "v2", Scope: ScopeUser, ScopeID: "user-1",
+					}); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+		}
+		hb := NewGCPBackendWithClient(hookedStore, hookedSM, backend.projectID, backend.hubID)
+		action, err := hb.RepairRefToPrefixed(ctx, "API_KEY", ScopeUser, "user-1")
+		if !errors.Is(err, ErrConflictingWrite) {
+			t.Fatalf("expected ErrConflictingWrite when retry observes prefixedRef after earlier write, got action=%q err=%v", action, err)
+		}
+	})
+
+	t.Run("record deleted before retry initial read", func(t *testing.T) {
+		backend, mock, _, prefixedName, _ := sprev6Seed(t)
+		ctx := context.Background()
+
+		hookedSM := &addHookSMClient{mockSMClient: mock, match: prefixedName}
+		hookedSM.hook = func() {
+			d := "meta-bump"
+			if _, err := backend.store.UpdateSecretMeta(ctx, "API_KEY", ScopeUser, "user-1", &store.SecretMetaUpdate{Description: &d}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		hookedStore := &repairRefHookStore{
+			SecretStore: backend.store,
+			beforeGet: map[int]func(){
+				4: func() {
+					if err := backend.store.DeleteSecret(ctx, "API_KEY", ScopeUser, "user-1"); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+		}
+		hb := NewGCPBackendWithClient(hookedStore, hookedSM, backend.projectID, backend.hubID)
+		action, err := hb.RepairRefToPrefixed(ctx, "API_KEY", ScopeUser, "user-1")
+		if !errors.Is(err, ErrConflictingWrite) {
+			t.Fatalf("expected ErrConflictingWrite when record disappears before retry initial read, got action=%q err=%v", action, err)
+		}
+	})
+
+	t.Run("record deleted before retry pre-write recheck", func(t *testing.T) {
+		backend, mock, _, prefixedName, _ := sprev6Seed(t)
+		ctx := context.Background()
+
+		hookedSM := &addHookSMClient{mockSMClient: mock, match: prefixedName}
+		hookedSM.hook = func() {
+			d := "meta-bump"
+			if _, err := backend.store.UpdateSecretMeta(ctx, "API_KEY", ScopeUser, "user-1", &store.SecretMetaUpdate{Description: &d}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		hookedStore := &repairRefHookStore{
+			SecretStore: backend.store,
+			beforeGet: map[int]func(){
+				5: func() {
+					if err := backend.store.DeleteSecret(ctx, "API_KEY", ScopeUser, "user-1"); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+		}
+		hb := NewGCPBackendWithClient(hookedStore, hookedSM, backend.projectID, backend.hubID)
+		action, err := hb.RepairRefToPrefixed(ctx, "API_KEY", ScopeUser, "user-1")
+		if !errors.Is(err, ErrConflictingWrite) {
+			t.Fatalf("expected ErrConflictingWrite when record disappears before retry recheck, got action=%q err=%v", action, err)
+		}
+	})
+
+	t.Run("CAS miss on repaired retry after earlier prefixed write", func(t *testing.T) {
+		backend, mock, _, prefixedName, _ := sprev6Seed(t)
+		ctx := context.Background()
+
+		hookedSM := &addHookSMClient{mockSMClient: mock, match: prefixedName}
+		hookedSM.hook = func() {
+			d := "meta-bump"
+			if _, err := backend.store.UpdateSecretMeta(ctx, "API_KEY", ScopeUser, "user-1", &store.SecretMetaUpdate{Description: &d}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Attempt 2 selects action=RefRepairRepaired because attempt 1 already
+		// wrote v1 to prefixedName. Right before attempt 2's CAS (#2), a
+		// concurrent Set moves SecretRef to prefixedRef.
+		hookedStore := &repairRefHookStore{
+			SecretStore: backend.store,
+			beforeUpdate: map[int]func(){
+				2: func() {
+					if _, _, err := backend.Set(ctx, &SetSecretInput{
+						Name: "API_KEY", Value: "v2", Scope: ScopeUser, ScopeID: "user-1",
+					}); err != nil {
+						t.Fatal(err)
+					}
+				},
+			},
+		}
+		hb := NewGCPBackendWithClient(hookedStore, hookedSM, backend.projectID, backend.hubID)
+		action, err := hb.RepairRefToPrefixed(ctx, "API_KEY", ScopeUser, "user-1")
+		if !errors.Is(err, ErrConflictingWrite) {
+			t.Fatalf("expected ErrConflictingWrite when repaired retry loses CAS to prefixedRef after earlier write, got action=%q err=%v", action, err)
+		}
+	})
+}
+
+// TestGCPBackend_RepairRef_DeleteAndRecreateNewIDDuringCopyIsConflict verifies
+// that if the DB record is deleted and re-created under a new row ID with a
+// non-prefixed ref after a prefixed write, the CAS-miss re-read fails closed
+// with ErrConflictingWrite instead of retrying against the new row.
+func TestGCPBackend_RepairRef_DeleteAndRecreateNewIDDuringCopyIsConflict(t *testing.T) {
+	backend, mock, _, prefixedName, _ := sprev6Seed(t)
+	ctx := context.Background()
+	newRowID := tid("sprev6-recreated")
+	hooked := &addHookSMClient{mockSMClient: mock, match: prefixedName}
+	hooked.hook = func() {
+		if err := backend.store.DeleteSecret(ctx, "API_KEY", ScopeUser, "user-1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := backend.store.CreateSecret(ctx, &store.Secret{
+			ID: newRowID, Key: "API_KEY", Scope: ScopeUser, ScopeID: "user-1", SecretRef: "",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hb := NewGCPBackendWithClient(backend.store, hooked, backend.projectID, backend.hubID)
+	action, err := hb.RepairRefToPrefixed(ctx, "API_KEY", ScopeUser, "user-1")
+	if !errors.Is(err, ErrConflictingWrite) {
+		t.Fatalf("expected ErrConflictingWrite when row identity changes after prefixed write, got action=%q err=%v", action, err)
+	}
+	got, gerr := backend.store.GetSecret(ctx, "API_KEY", ScopeUser, "user-1")
+	if gerr != nil {
+		t.Fatal(gerr)
+	}
+	if got.ID != newRowID || got.SecretRef != "" {
+		t.Fatalf("expected recreated row to remain untouched (ID=%q SecretRef=%q), got ID=%q SecretRef=%q", newRowID, "", got.ID, got.SecretRef)
+	}
+}
+
+// TestGCPBackend_CanDeleteLegacy_StoredRefAndReadableLegacyGuards confirms the
+// safety boundaries around ptone/scion#2254 item 6:
+//  1. A stored gcpsm: legacy ref with PermissionDenied on the legacy name
+//     remains fatal (not softened).
+//  2. A no-stored-ref DB record with a readable legacy secret still refuses
+//     deletion until its ref is repaired.
+func TestGCPBackend_CanDeleteLegacy_StoredRefAndReadableLegacyGuards(t *testing.T) {
+	t.Run("stored legacy ref with PermissionDenied remains fatal", func(t *testing.T) {
+		backend, mock := createTestGCPBackend(t)
+		ctx := context.Background()
+		legacyName := backend.legacyGCPSecretName("K", ScopeUser, "u1")
+		legacyFull := fmt.Sprintf("projects/%s/secrets/%s", backend.projectID, legacyName)
+		seedMockSecret(t, mock, backend.projectID, legacyName, "v")
+		if err := backend.store.CreateSecret(ctx, &store.Secret{
+			ID: tid("item6-stored"), Key: "K", Scope: ScopeUser, ScopeID: "u1",
+			SecretRef: "gcpsm:" + legacyFull,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		deny := NewGCPBackendWithClient(backend.store, &denyAccessSMClient{mock, legacyFull}, backend.projectID, backend.hubID)
+		if canDel, err := deny.PlanLegacyDeletion(ctx, "K", ScopeUser, "u1"); err == nil || canDel {
+			t.Errorf("PlanLegacyDeletion: expected fatal error for stored legacy ref with PermissionDenied, got canDel=%v err=%v", canDel, err)
+		}
+		if deleted, err := deny.DeleteLegacySecretName(ctx, "K", ScopeUser, "u1"); err == nil || deleted {
+			t.Errorf("DeleteLegacySecretName: expected fatal error for stored legacy ref with PermissionDenied, got deleted=%v err=%v", deleted, err)
+		}
+	})
+
+	t.Run("no-stored-ref record with readable legacy secret refuses deletion", func(t *testing.T) {
+		backend, mock := createTestGCPBackend(t)
+		ctx := context.Background()
+		legacyName := backend.legacyGCPSecretName("K", ScopeUser, "u1")
+		seedMockSecret(t, mock, backend.projectID, legacyName, "v")
+		if err := backend.store.CreateSecret(ctx, &store.Secret{
+			ID: tid("item6-readable"), Key: "K", Scope: ScopeUser, ScopeID: "u1",
+			SecretRef: "", EncryptedValue: "ev",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if canDel, err := backend.PlanLegacyDeletion(ctx, "K", ScopeUser, "u1"); err == nil || canDel {
+			t.Errorf("PlanLegacyDeletion: expected refusal when legacy secret is readable and DB ref is unrepaired, got canDel=%v err=%v", canDel, err)
+		}
+		if deleted, err := backend.DeleteLegacySecretName(ctx, "K", ScopeUser, "u1"); err == nil || deleted {
+			t.Errorf("DeleteLegacySecretName: expected refusal when legacy secret is readable and DB ref is unrepaired, got deleted=%v err=%v", deleted, err)
+		}
+	})
 }
 
 // TestGCPBackend_Set_ReferenceOnlyKeepsInternalBackup pins the
@@ -3386,6 +3681,648 @@ func TestSecretFetch_RefMatchesResolve(t *testing.T) {
 			if res.Ref != resolved[0].SecretRef || res.Ref != ref {
 				t.Errorf("ref %q: FetchValues Ref = %q, Resolve SecretRef = %q", ref, res.Ref, resolved[0].SecretRef)
 			}
+		}
+	})
+}
+
+// nilPayloadSMClient wraps mockSMClient and returns an AccessSecretVersionResponse
+// with a nil Payload (or a nil response when nilResponse is true) for matching
+// secret versions that exist in the underlying mock.
+type nilPayloadSMClient struct {
+	*mockSMClient
+	matchPrefix string
+	nilResponse bool
+}
+
+func (m *nilPayloadSMClient) AccessSecretVersion(ctx context.Context, req *smpb.AccessSecretVersionRequest) (*smpb.AccessSecretVersionResponse, error) {
+	resp, err := m.mockSMClient.AccessSecretVersion(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if m.matchPrefix != "" && !strings.HasPrefix(req.Name, m.matchPrefix) {
+		return resp, nil
+	}
+	if m.nilResponse {
+		return nil, nil
+	}
+	return &smpb.AccessSecretVersionResponse{Name: req.Name, Payload: nil}, nil
+}
+
+func TestGCPBackend_NilSecretPayload(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("accessLatestVersionByPath", func(t *testing.T) {
+		base, mock := createTestGCPBackend(t)
+		smName := base.gcpSecretName("API_KEY", ScopeUser, "user-1")
+		seedMockSecret(t, mock, base.projectID, smName, "FAKE-secret-value")
+
+		backend := NewGCPBackendWithClient(base.store, &nilPayloadSMClient{mockSMClient: mock}, base.projectID, base.hubID)
+		val, err := backend.accessLatestVersionByPath(ctx, base.smSecretPath(smName))
+		if err == nil {
+			t.Fatalf("accessLatestVersionByPath() = %q, nil; want an error on nil payload", val)
+		}
+		if !strings.Contains(err.Error(), "nil payload") {
+			t.Errorf("error = %q, want mention of nil payload", err.Error())
+		}
+		if val != "" {
+			t.Errorf("val = %q, want empty string on error", val)
+		}
+	})
+
+	t.Run("accessLatestVersionByPath_nil_response", func(t *testing.T) {
+		base, mock := createTestGCPBackend(t)
+		smName := base.gcpSecretName("API_KEY", ScopeUser, "user-1")
+		seedMockSecret(t, mock, base.projectID, smName, "FAKE-secret-value")
+
+		backend := NewGCPBackendWithClient(base.store, &nilPayloadSMClient{mockSMClient: mock, nilResponse: true}, base.projectID, base.hubID)
+		val, err := backend.accessLatestVersionByPath(ctx, base.smSecretPath(smName))
+		if err == nil {
+			t.Fatalf("accessLatestVersionByPath() = %q, nil; want an error on nil response", val)
+		}
+		if !strings.Contains(err.Error(), "nil payload") {
+			t.Errorf("error = %q, want mention of nil payload", err.Error())
+		}
+		if val != "" {
+			t.Errorf("val = %q, want empty string on error", val)
+		}
+	})
+
+	t.Run("accessLatestVersionByPath_empty_data_allowed", func(t *testing.T) {
+		backend, mock := createTestGCPBackend(t)
+		smName := backend.gcpSecretName("EMPTY_KEY", ScopeUser, "user-1")
+		seedMockSecret(t, mock, backend.projectID, smName, "")
+
+		val, err := backend.accessLatestVersionByPath(ctx, backend.smSecretPath(smName))
+		if err != nil {
+			t.Fatalf("accessLatestVersionByPath() unexpected error for non-nil empty payload: %v", err)
+		}
+		if val != "" {
+			t.Errorf("val = %q, want empty string", val)
+		}
+	})
+
+	t.Run("accessSecretByComputedName_prefixed", func(t *testing.T) {
+		base, mock := createTestGCPBackend(t)
+		prefixedName := base.gcpSecretName("API_KEY", ScopeUser, "user-1")
+		legacyName := base.legacyGCPSecretName("API_KEY", ScopeUser, "user-1")
+		seedMockSecret(t, mock, base.projectID, prefixedName, "FAKE-prefixed")
+		seedMockSecret(t, mock, base.projectID, legacyName, "FAKE-legacy")
+
+		prefixedFull := base.smSecretPath(prefixedName)
+		backend := NewGCPBackendWithClient(base.store, &nilPayloadSMClient{mockSMClient: mock, matchPrefix: prefixedFull}, base.projectID, base.hubID)
+
+		val, smName, err := backend.accessSecretByComputedName(ctx, "API_KEY", ScopeUser, "user-1")
+		if err == nil {
+			t.Fatalf("accessSecretByComputedName() = (%q, %q, nil); want an error rather than legacy fallback or empty value", val, smName)
+		}
+		if status.Code(err) == codes.NotFound || errors.Is(err, store.ErrNotFound) {
+			t.Errorf("error = %v, must not be treated as NotFound", err)
+		}
+		if !strings.Contains(err.Error(), "nil payload") {
+			t.Errorf("error = %q, want mention of nil payload", err.Error())
+		}
+		if val != "" || smName != "" {
+			t.Errorf("got (%q, %q), want empty strings on error", val, smName)
+		}
+	})
+
+	t.Run("accessSecretByComputedName_legacy_fallback", func(t *testing.T) {
+		base, mock := createTestGCPBackend(t)
+		legacyName := base.legacyGCPSecretName("API_KEY", ScopeUser, "user-1")
+		seedMockSecret(t, mock, base.projectID, legacyName, "FAKE-legacy")
+
+		backend := NewGCPBackendWithClient(base.store, &nilPayloadSMClient{mockSMClient: mock}, base.projectID, base.hubID)
+		val, smName, err := backend.accessSecretByComputedName(ctx, "API_KEY", ScopeUser, "user-1")
+		if err == nil {
+			t.Fatalf("accessSecretByComputedName() = (%q, %q, nil); want an error on legacy nil payload", val, smName)
+		}
+		if status.Code(err) == codes.NotFound || errors.Is(err, store.ErrNotFound) {
+			t.Errorf("error = %v, must surface nil payload error rather than prefixed NotFound", err)
+		}
+		if !strings.Contains(err.Error(), "nil payload") {
+			t.Errorf("error = %q, want mention of nil payload", err.Error())
+		}
+		if val != "" || smName != "" {
+			t.Errorf("got (%q, %q), want empty strings on error", val, smName)
+		}
+	})
+
+	t.Run("Get_stored_ref", func(t *testing.T) {
+		base, mock := createTestGCPBackend(t)
+		if _, _, err := base.Set(ctx, &SetSecretInput{
+			Name: "API_KEY", Value: "FAKE-secret-value", SecretType: TypeEnvironment,
+			Scope: ScopeUser, ScopeID: "user-1",
+		}); err != nil {
+			t.Fatalf("Set failed: %v", err)
+		}
+
+		backend := NewGCPBackendWithClient(base.store, &nilPayloadSMClient{mockSMClient: mock}, base.projectID, base.hubID)
+		sv, err := backend.Get(ctx, "API_KEY", ScopeUser, "user-1")
+		if err == nil {
+			t.Fatalf("Get() = %+v, nil; want an error on nil payload", sv)
+		}
+		if errors.Is(err, store.ErrNotFound) {
+			t.Errorf("Get() error = %v, must not be store.ErrNotFound", err)
+		}
+		if !strings.Contains(err.Error(), "nil payload") {
+			t.Errorf("Get() error = %q, want mention of nil payload", err.Error())
+		}
+		if strings.Contains(err.Error(), "FAKE-secret-value") {
+			t.Fatal("error leaked secret value")
+		}
+	})
+
+	t.Run("Get_computed_name_legacy", func(t *testing.T) {
+		base, mock := createTestGCPBackend(t)
+		legacyName := base.legacyGCPSecretName("SIGNING_KEY", store.ScopeHub, base.hubID)
+		seedMockSecret(t, mock, base.projectID, legacyName, "FAKE-signing-key")
+
+		backend := NewGCPBackendWithClient(base.store, &nilPayloadSMClient{mockSMClient: mock}, base.projectID, base.hubID)
+		sv, err := backend.Get(ctx, "SIGNING_KEY", store.ScopeHub, base.hubID)
+		if err == nil {
+			t.Fatalf("Get() = %+v, nil; want an error on nil payload", sv)
+		}
+		if errors.Is(err, store.ErrNotFound) {
+			t.Errorf("Get() error = %v, must not be store.ErrNotFound", err)
+		}
+		if !strings.Contains(err.Error(), "nil payload") {
+			t.Errorf("Get() error = %q, want mention of nil payload", err.Error())
+		}
+	})
+
+	t.Run("FetchValues_stored_ref_and_computed_name", func(t *testing.T) {
+		base, mock := createTestGCPBackend(t)
+		_, storedMeta, err := base.Set(ctx, &SetSecretInput{
+			Name: "STORED_REF_KEY", Value: "FAKE-v1", SecretType: TypeEnvironment,
+			Scope: ScopeUser, ScopeID: "user-1",
+		})
+		if err != nil {
+			t.Fatalf("Set failed: %v", err)
+		}
+		if err := base.store.CreateSecret(ctx, &store.Secret{
+			ID: tid("nil-payload-computed"), Key: "COMPUTED_KEY",
+			SecretType: store.SecretTypeEnvironment, Target: "COMPUTED_KEY",
+			Scope: ScopeUser, ScopeID: "user-1",
+		}); err != nil {
+			t.Fatalf("CreateSecret failed: %v", err)
+		}
+		seedMockSecret(t, mock, base.projectID, base.gcpSecretName("COMPUTED_KEY", ScopeUser, "user-1"), "FAKE-v2")
+		computedMeta, err := base.GetMeta(ctx, "COMPUTED_KEY", ScopeUser, "user-1")
+		if err != nil {
+			t.Fatalf("GetMeta failed: %v", err)
+		}
+
+		backend := NewGCPBackendWithClient(base.store, &nilPayloadSMClient{mockSMClient: mock}, base.projectID, base.hubID)
+		results, err := backend.FetchValues(ctx, []SecretMeta{*storedMeta, *computedMeta})
+		if err != nil {
+			t.Fatalf("FetchValues outer error = %v, want nil", err)
+		}
+		for _, meta := range []*SecretMeta{storedMeta, computedMeta} {
+			res := results[meta.ID]
+			if !errors.Is(res.Err, ErrValueAccess) {
+				t.Errorf("%s: res.Err = %v, want ErrValueAccess", meta.Name, res.Err)
+			}
+			if res.Err == nil || !strings.Contains(res.Err.Error(), "nil payload") {
+				t.Errorf("%s: res.Err = %v, want mention of nil payload", meta.Name, res.Err)
+			}
+			if res.Value != "" || res.Ref != "" {
+				t.Errorf("%s: failed item carries value=%q ref=%q, want both empty", meta.Name, res.Value, res.Ref)
+			}
+		}
+	})
+
+	t.Run("Resolve_fails_on_nil_payload", func(t *testing.T) {
+		base, mock := createTestGCPBackend(t)
+		if _, _, err := base.Set(ctx, &SetSecretInput{
+			Name: "API_KEY", Value: "FAKE-secret-value", SecretType: TypeEnvironment,
+			Scope: ScopeUser, ScopeID: "user-1",
+		}); err != nil {
+			t.Fatalf("Set failed: %v", err)
+		}
+
+		backend := NewGCPBackendWithClient(base.store, &nilPayloadSMClient{mockSMClient: mock}, base.projectID, base.hubID)
+		resolved, err := backend.Resolve(ctx, "user-1", "", "", nil)
+		if !errors.Is(err, ErrValueAccess) {
+			t.Fatalf("Resolve() error = %v, want ErrValueAccess", err)
+		}
+		if !strings.Contains(err.Error(), "nil payload") {
+			t.Fatalf("Resolve() error = %q, want mention of nil payload", err.Error())
+		}
+		if resolved != nil {
+			t.Fatalf("Resolve() = %+v, want nil on nil payload error", resolved)
+		}
+	})
+}
+
+// accessErrSMClient returns a configured error from AccessSecretVersion for
+// any request whose Name starts with a matching key in errs.
+type accessErrSMClient struct {
+	*mockSMClient
+	errs map[string]error
+}
+
+func (m *accessErrSMClient) AccessSecretVersion(ctx context.Context, req *smpb.AccessSecretVersionRequest) (*smpb.AccessSecretVersionResponse, error) {
+	for prefix, err := range m.errs {
+		if strings.HasPrefix(req.Name, prefix) {
+			return nil, err
+		}
+	}
+	return m.mockSMClient.AccessSecretVersion(ctx, req)
+}
+
+func TestGCPBackend_Resolve_AccessErrors(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("access_denied_fails_closed", func(t *testing.T) {
+		base, mock := createTestGCPBackend(t)
+		_, _, err := base.Set(ctx, &SetSecretInput{
+			Name: "GOOD_SECRET", Value: "FAKE-good-value", SecretType: TypeEnvironment,
+			Scope: ScopeProject, ScopeID: "project-1",
+		})
+		if err != nil {
+			t.Fatalf("Set GOOD_SECRET failed: %v", err)
+		}
+		_, deniedMeta, err := base.Set(ctx, &SetSecretInput{
+			Name: "DENIED_SECRET", Value: "FAKE-denied-value", SecretType: TypeEnvironment,
+			Scope: ScopeProject, ScopeID: "project-1",
+		})
+		if err != nil {
+			t.Fatalf("Set DENIED_SECRET failed: %v", err)
+		}
+
+		deniedPath, ok := extractGCPSMPath(deniedMeta.SecretRef)
+		if !ok {
+			t.Fatalf("expected gcpsm ref, got %q", deniedMeta.SecretRef)
+		}
+		client := &accessErrSMClient{
+			mockSMClient: mock,
+			errs: map[string]error{
+				deniedPath: status.Error(codes.PermissionDenied, "iam permission denied"),
+			},
+		}
+		backend := NewGCPBackendWithClient(base.store, client, base.projectID, base.hubID)
+
+		resolved, err := backend.Resolve(ctx, "", "project-1", "", nil)
+		if !errors.Is(err, ErrValueAccess) {
+			t.Fatalf("Resolve() error = %v, want ErrValueAccess", err)
+		}
+		var permErr *PermissionError
+		if !errors.As(err, &permErr) {
+			t.Fatalf("Resolve() error = %v, want *PermissionError", err)
+		}
+		if resolved != nil {
+			t.Fatalf("Resolve() = %+v, want nil on permission denied", resolved)
+		}
+		if !strings.Contains(err.Error(), "project/DENIED_SECRET") {
+			t.Errorf("Resolve() error = %q, want scope/key project/DENIED_SECRET", err.Error())
+		}
+		if strings.Contains(err.Error(), "FAKE-denied-value") || strings.Contains(err.Error(), "FAKE-good-value") {
+			t.Errorf("Resolve() error leaked secret value: %q", err.Error())
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		code codes.Code
+	}{
+		{"transient_unavailable", codes.Unavailable},
+		{"transient_deadline_exceeded", codes.DeadlineExceeded},
+	} {
+		t.Run(tc.name+"_fails_closed", func(t *testing.T) {
+			base, mock := createTestGCPBackend(t)
+			_, _, err := base.Set(ctx, &SetSecretInput{
+				Name: "GOOD_SECRET", Value: "FAKE-good-value", SecretType: TypeEnvironment,
+				Scope: ScopeProject, ScopeID: "project-1",
+			})
+			if err != nil {
+				t.Fatalf("Set GOOD_SECRET failed: %v", err)
+			}
+			_, flakyMeta, err := base.Set(ctx, &SetSecretInput{
+				Name: "FLAKY_SECRET", Value: "FAKE-flaky-value", SecretType: TypeEnvironment,
+				Scope: ScopeProject, ScopeID: "project-1",
+			})
+			if err != nil {
+				t.Fatalf("Set FLAKY_SECRET failed: %v", err)
+			}
+
+			flakyPath, _ := extractGCPSMPath(flakyMeta.SecretRef)
+			client := &accessErrSMClient{
+				mockSMClient: mock,
+				errs: map[string]error{
+					flakyPath: status.Errorf(tc.code, "transient error: %s", tc.code),
+				},
+			}
+			backend := NewGCPBackendWithClient(base.store, client, base.projectID, base.hubID)
+
+			resolved, err := backend.Resolve(ctx, "", "project-1", "", nil)
+			if !errors.Is(err, ErrValueAccess) {
+				t.Fatalf("Resolve() error = %v, want ErrValueAccess", err)
+			}
+			var permErr *PermissionError
+			if errors.As(err, &permErr) {
+				t.Fatalf("Resolve() transient error must not match *PermissionError: %v", err)
+			}
+			if st, ok := status.FromError(err); !ok || st.Code() != tc.code {
+				t.Errorf("status.FromError(err) = (%v, %v), want code %s", st, ok, tc.code)
+			}
+			if resolved != nil {
+				t.Fatalf("Resolve() = %+v, want nil on transient error", resolved)
+			}
+			if !strings.Contains(err.Error(), "project/FLAKY_SECRET") {
+				t.Errorf("Resolve() error = %q, want scope/key project/FLAKY_SECRET", err.Error())
+			}
+		})
+	}
+
+	t.Run("not_found_stays_soft", func(t *testing.T) {
+		base, mock := createTestGCPBackend(t)
+		_, _, err := base.Set(ctx, &SetSecretInput{
+			Name: "PRESENT_SECRET", Value: "FAKE-present-value", SecretType: TypeEnvironment,
+			Scope: ScopeProject, ScopeID: "project-1",
+		})
+		if err != nil {
+			t.Fatalf("Set PRESENT_SECRET failed: %v", err)
+		}
+		_, missingMeta, err := base.Set(ctx, &SetSecretInput{
+			Name: "GONE_SECRET", Value: "FAKE-gone-value", SecretType: TypeEnvironment,
+			Scope: ScopeProject, ScopeID: "project-1",
+		})
+		if err != nil {
+			t.Fatalf("Set GONE_SECRET failed: %v", err)
+		}
+
+		// Simulate out-of-band or concurrent deletion in Secret Manager while DB metadata remains.
+		missingPath, _ := extractGCPSMPath(missingMeta.SecretRef)
+		if err := mock.DeleteSecret(ctx, &smpb.DeleteSecretRequest{Name: missingPath}); err != nil {
+			t.Fatalf("DeleteSecret failed: %v", err)
+		}
+
+		resolved, err := base.Resolve(ctx, "", "project-1", "", nil)
+		if err != nil {
+			t.Fatalf("Resolve() error = %v, want nil (NotFound stays soft)", err)
+		}
+		if len(resolved) != 1 || resolved[0].Name != "PRESENT_SECRET" || resolved[0].Value != "FAKE-present-value" {
+			t.Fatalf("Resolve() = %+v, want only PRESENT_SECRET", resolved)
+		}
+	})
+
+	t.Run("progeny_access_errors", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			smErr    error
+			wantErr  bool
+			wantPerm bool
+		}{
+			{"permission_denied", status.Error(codes.PermissionDenied, "denied"), true, true},
+			{"unavailable", status.Error(codes.Unavailable, "backend down"), true, false},
+			{"not_found", status.Error(codes.NotFound, "gone"), false, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				base, mock := createTestGCPBackend(t)
+				_, _, err := base.Set(ctx, &SetSecretInput{
+					Name: "PROJECT_KEY", Value: "FAKE-project-val", SecretType: TypeEnvironment,
+					Scope: ScopeProject, ScopeID: "project-1",
+				})
+				if err != nil {
+					t.Fatalf("Set PROJECT_KEY failed: %v", err)
+				}
+				_, progenyMeta, err := base.Set(ctx, &SetSecretInput{
+					Name: "PROGENY_KEY", Value: "FAKE-progeny-val", SecretType: TypeEnvironment,
+					Scope: ScopeUser, ScopeID: "ancestor-user",
+					AllowProgeny: true, CreatedBy: "ancestor-user",
+				})
+				if err != nil {
+					t.Fatalf("Set PROGENY_KEY failed: %v", err)
+				}
+
+				progenyPath, _ := extractGCPSMPath(progenyMeta.SecretRef)
+				client := &accessErrSMClient{
+					mockSMClient: mock,
+					errs:         map[string]error{progenyPath: tc.smErr},
+				}
+				backend := NewGCPBackendWithClient(base.store, client, base.projectID, base.hubID)
+				opts := &ResolveOpts{
+					AgentAncestry: []string{"ancestor-user"},
+					AuthzCheck:    func(SecretMeta) bool { return true },
+				}
+
+				resolved, err := backend.Resolve(ctx, "", "project-1", "", opts)
+				if tc.wantErr {
+					if !errors.Is(err, ErrValueAccess) {
+						t.Fatalf("Resolve() error = %v, want ErrValueAccess", err)
+					}
+					var permErr *PermissionError
+					if got := errors.As(err, &permErr); got != tc.wantPerm {
+						t.Fatalf("errors.As(*PermissionError) = %v, want %v (err %v)", got, tc.wantPerm, err)
+					}
+					if resolved != nil {
+						t.Fatalf("Resolve() = %+v, want nil on error", resolved)
+					}
+				} else {
+					if err != nil {
+						t.Fatalf("Resolve() error = %v, want nil", err)
+					}
+					if len(resolved) != 1 || resolved[0].Name != "PROJECT_KEY" {
+						t.Fatalf("Resolve() = %+v, want only PROJECT_KEY", resolved)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("computed_name_without_stored_ref", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			useLegacyErr bool
+			smErr        error
+			wantErr      bool
+			wantPerm     bool
+			wantCode     codes.Code
+		}{
+			{"permission_denied", false, status.Error(codes.PermissionDenied, "denied"), true, true, codes.PermissionDenied},
+			{"unavailable", false, status.Error(codes.Unavailable, "backend down"), true, false, codes.Unavailable},
+			{"not_found", false, status.Error(codes.NotFound, "gone"), false, false, codes.OK},
+			{"legacy_name_permission_denied", true, status.Error(codes.PermissionDenied, "legacy denied"), true, true, codes.PermissionDenied},
+			{"legacy_name_unavailable", true, status.Error(codes.Unavailable, "legacy backend down"), true, false, codes.Unavailable},
+			{"legacy_name_not_found", true, status.Error(codes.NotFound, "legacy gone"), false, false, codes.OK},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				base, mock := createTestGCPBackend(t)
+				_, _, err := base.Set(ctx, &SetSecretInput{
+					Name: "GOOD_KEY", Value: "FAKE-good", SecretType: TypeEnvironment,
+					Scope: ScopeProject, ScopeID: "project-1",
+				})
+				if err != nil {
+					t.Fatalf("Set GOOD_KEY failed: %v", err)
+				}
+				// Insert a DB row with no SecretRef to exercise the computed-name path.
+				if err := base.store.CreateSecret(ctx, &store.Secret{
+					ID: tid("computed-err-" + tc.name), Key: "LEGACY_KEY",
+					SecretType: store.SecretTypeEnvironment, Target: "LEGACY_KEY",
+					Scope: ScopeProject, ScopeID: "project-1",
+				}); err != nil {
+					t.Fatalf("CreateSecret failed: %v", err)
+				}
+
+				targetPath := base.smSecretPath(base.gcpSecretName("LEGACY_KEY", ScopeProject, "project-1"))
+				if tc.useLegacyErr {
+					// Prefixed name is absent in mock SM (returns NotFound), so
+					// accessSecretByComputedName falls back to the legacy name.
+					targetPath = base.smSecretPath(base.legacyGCPSecretName("LEGACY_KEY", ScopeProject, "project-1"))
+				}
+				client := &accessErrSMClient{
+					mockSMClient: mock,
+					errs:         map[string]error{targetPath: tc.smErr},
+				}
+				backend := NewGCPBackendWithClient(base.store, client, base.projectID, base.hubID)
+
+				resolved, err := backend.Resolve(ctx, "", "project-1", "", nil)
+				if tc.wantErr {
+					if !errors.Is(err, ErrValueAccess) {
+						t.Fatalf("Resolve() error = %v, want ErrValueAccess", err)
+					}
+					var permErr *PermissionError
+					if got := errors.As(err, &permErr); got != tc.wantPerm {
+						t.Fatalf("errors.As(*PermissionError) = %v, want %v (err %v)", got, tc.wantPerm, err)
+					}
+					if st, ok := status.FromError(err); !ok || st.Code() != tc.wantCode {
+						t.Errorf("status.FromError(err) = (%v, %v), want code %s", st, ok, tc.wantCode)
+					}
+					if resolved != nil {
+						t.Fatalf("Resolve() = %+v, want nil on error", resolved)
+					}
+				} else {
+					if err != nil {
+						t.Fatalf("Resolve() error = %v, want nil", err)
+					}
+					if len(resolved) != 1 || resolved[0].Name != "GOOD_KEY" {
+						t.Fatalf("Resolve() = %+v, want only GOOD_KEY", resolved)
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestGCPBackend_Get_LegacyLookupPermissionDenied(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("no_db_record_legacy_permission_denied_returns_not_found", func(t *testing.T) {
+		base, mock := createTestGCPBackend(t)
+		legacyPath := base.smSecretPath(base.legacyGCPSecretName("OPT_PLUGIN_SECRET", ScopeHub, base.hubID))
+		client := &accessErrSMClient{
+			mockSMClient: mock,
+			errs: map[string]error{
+				legacyPath: status.Error(codes.PermissionDenied, "iam permission denied on legacy name"),
+			},
+		}
+		backend := NewGCPBackendWithClient(base.store, client, base.projectID, base.hubID)
+
+		sv, err := backend.Get(ctx, "OPT_PLUGIN_SECRET", ScopeHub, base.hubID)
+		if !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("Get() error = %v (%T), want store.ErrNotFound", err, err)
+		}
+		if sv != nil {
+			t.Fatalf("Get() = %+v, want nil", sv)
+		}
+	})
+
+	t.Run("no_db_record_prefixed_permission_denied_returns_permission_error", func(t *testing.T) {
+		base, mock := createTestGCPBackend(t)
+		prefixedPath := base.smSecretPath(base.gcpSecretName("OPT_PLUGIN_SECRET", ScopeHub, base.hubID))
+		client := &accessErrSMClient{
+			mockSMClient: mock,
+			errs: map[string]error{
+				prefixedPath: status.Error(codes.PermissionDenied, "iam permission denied on prefixed name"),
+			},
+		}
+		backend := NewGCPBackendWithClient(base.store, client, base.projectID, base.hubID)
+
+		sv, err := backend.Get(ctx, "OPT_PLUGIN_SECRET", ScopeHub, base.hubID)
+		if errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("Get() error = store.ErrNotFound, want *PermissionError")
+		}
+		var permErr *PermissionError
+		if !errors.As(err, &permErr) {
+			t.Fatalf("Get() error = %v (%T), want *PermissionError", err, err)
+		}
+		if sv != nil {
+			t.Fatalf("Get() = %+v, want nil", sv)
+		}
+	})
+
+	t.Run("no_db_record_legacy_unavailable_returns_error", func(t *testing.T) {
+		base, mock := createTestGCPBackend(t)
+		legacyPath := base.smSecretPath(base.legacyGCPSecretName("OPT_PLUGIN_SECRET", ScopeHub, base.hubID))
+		client := &accessErrSMClient{
+			mockSMClient: mock,
+			errs: map[string]error{
+				legacyPath: status.Error(codes.Unavailable, "secret manager unavailable"),
+			},
+		}
+		backend := NewGCPBackendWithClient(base.store, client, base.projectID, base.hubID)
+
+		sv, err := backend.Get(ctx, "OPT_PLUGIN_SECRET", ScopeHub, base.hubID)
+		if err == nil || errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("Get() error = %v, want Unavailable error", err)
+		}
+		var permErr *PermissionError
+		if errors.As(err, &permErr) {
+			t.Fatalf("Get() transient error must not match *PermissionError: %v", err)
+		}
+		if st, ok := status.FromError(err); !ok || st.Code() != codes.Unavailable {
+			t.Errorf("status.FromError(err) = (%v, %v), want code %s", st, ok, codes.Unavailable)
+		}
+		if sv != nil {
+			t.Fatalf("Get() = %+v, want nil", sv)
+		}
+	})
+
+	t.Run("db_record_without_ref_legacy_permission_denied_fails_closed", func(t *testing.T) {
+		base, mock := createTestGCPBackend(t)
+		if err := base.store.CreateSecret(ctx, &store.Secret{
+			ID:         tid("db-row-no-ref-legacy-denied"),
+			Key:        "LEGACY_SECRET",
+			SecretType: store.SecretTypeEnvironment,
+			Target:     "LEGACY_SECRET",
+			Scope:      ScopeProject,
+			ScopeID:    "project-1",
+		}); err != nil {
+			t.Fatalf("CreateSecret failed: %v", err)
+		}
+
+		legacyPath := base.smSecretPath(base.legacyGCPSecretName("LEGACY_SECRET", ScopeProject, "project-1"))
+		client := &accessErrSMClient{
+			mockSMClient: mock,
+			errs: map[string]error{
+				legacyPath: status.Error(codes.PermissionDenied, "iam permission denied on legacy name"),
+			},
+		}
+		backend := NewGCPBackendWithClient(base.store, client, base.projectID, base.hubID)
+
+		// Get with an existing DB record and no ref must still return *PermissionError.
+		sv, err := backend.Get(ctx, "LEGACY_SECRET", ScopeProject, "project-1")
+		if errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("Get() error = store.ErrNotFound, want *PermissionError")
+		}
+		var permErr *PermissionError
+		if !errors.As(err, &permErr) {
+			t.Fatalf("Get() error = %v (%T), want *PermissionError", err, err)
+		}
+		if sv != nil {
+			t.Fatalf("Get() = %+v, want nil", sv)
+		}
+
+		// Resolve on the same record must also continue to fail closed.
+		resolved, err := backend.Resolve(ctx, "", "project-1", "", nil)
+		if !errors.Is(err, ErrValueAccess) {
+			t.Fatalf("Resolve() error = %v, want ErrValueAccess", err)
+		}
+		if !errors.As(err, &permErr) {
+			t.Fatalf("Resolve() error = %v, want *PermissionError", err)
+		}
+		if resolved != nil {
+			t.Fatalf("Resolve() = %+v, want nil", resolved)
 		}
 	})
 }

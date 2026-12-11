@@ -37,8 +37,10 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/config/opsettings"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/testutil"
 )
 
 const (
@@ -159,7 +161,7 @@ func omcStartDelivery(t *testing.T, d *HTTPAgentDispatcher, s store.Store, agent
 		assert.Equal(t, out.sharedSecret, userSecret(selected, sdAlwaysKey, sdAlwaysValue), "launch selection (%s) delivers %s as resolveSecrets does", purpose, sdAlwaysKey)
 		assert.Equal(t, out.privateSecret, userSecret(selected, sdPrivateKey, sdPrivateValue), "launch selection (%s) delivers %s as resolveSecrets does", purpose, sdPrivateKey)
 
-		selEnv, _, err := d.selectDeliveryEnv(ctx, newDeliverySelector(d.authzService, agent, purpose), agent)
+		selEnv, _, err := d.selectDeliveryEnv(ctx, newDeliverySelector(d.authzService, agent, purpose), agent, nil)
 		require.NoError(t, err)
 		assert.Equal(t, out.sharedEnv, selEnv[omcSharedEnvKey] == omcSharedEnvValue, "launch selection (%s) delivers %s as resolveEnvFromStorage does", purpose, omcSharedEnvKey)
 		assert.Equal(t, out.privateEnv, selEnv[omcPrivateEnvKey] == omcPrivateEnvValue, "launch selection (%s) delivers %s as resolveEnvFromStorage does", purpose, omcPrivateEnvKey)
@@ -443,8 +445,8 @@ func TestOwnerMaterialChain_FailClosed(t *testing.T) {
 		f.recordEdge(t, store.DelegationPrincipalAgent, parent, id, store.EffectCeiling{Kind: store.EffectCeilingPrincipal}, nil)
 		agent, err := f.Store.GetAgent(context.Background(), id)
 		require.NoError(t, err)
-		v := f.Server.authzService.ownerChainVerdict(context.Background(), agent)
-		assert.Equal(t, ownerChainVerdict{outcome: ownerChainWithhold, reason: ownerChainReasonUnrecordedAbove}, v)
+		v := f.Server.authzService.OwnerChainVerdict(context.Background(), agent)
+		assert.Equal(t, newOwnerChainVerdict(ownerChainWithhold, "", ownerChainReasonUnrecordedAbove), v)
 		got := omcStartDelivery(t, f.disp, f.Store, id)
 		assert.False(t, got.privateSecret || got.privateEnv || got.privateSecretEnv)
 	})
@@ -464,17 +466,17 @@ func TestOwnerMaterialChain_FailClosed(t *testing.T) {
 		f.recordEdge(t, store.DelegationPrincipalAgent, a, b, store.EffectCeiling{Kind: store.EffectCeilingPrincipal}, nil)
 		agent, err := f.Store.GetAgent(context.Background(), a)
 		require.NoError(t, err)
-		v := f.Server.authzService.ownerChainVerdict(context.Background(), agent)
-		assert.Equal(t, ownerChainVerdict{outcome: ownerChainWithhold, reason: ownerChainReasonInvalid}, v)
+		v := f.Server.authzService.OwnerChainVerdict(context.Background(), agent)
+		assert.Equal(t, newOwnerChainVerdict(ownerChainWithhold, "", ownerChainReasonInvalid), v)
 	})
 	t.Run("lookup fault", func(t *testing.T) {
 		f := newOMCFixture(t, "omc-fault")
 		id, _ := f.direct(t, "fault", true)
 		agent, err := f.Store.GetAgent(context.Background(), id)
 		require.NoError(t, err)
-		a := &AuthzService{store: omcEdgeFaultStore{Store: f.Store}}
-		v := a.ownerChainVerdict(context.Background(), agent)
-		assert.Equal(t, ownerChainVerdict{outcome: ownerChainWithhold, reason: ownerChainReasonLookupError}, v)
+		a := NewAuthzService(omcEdgeFaultStore{Store: f.Store}, nil)
+		v := a.OwnerChainVerdict(context.Background(), agent)
+		assert.Equal(t, newOwnerChainVerdict(ownerChainWithhold, "", ownerChainReasonLookupError), v)
 	})
 }
 
@@ -545,10 +547,11 @@ func TestOwnerMaterialChain_AmbiguousEdgesLegacy(t *testing.T) {
 	id, _ := f.direct(t, "ambig", false)
 	agent, err := f.Store.GetAgent(context.Background(), id)
 	require.NoError(t, err)
-	f.Server.authzService.store = omcEdgesOverrideStore{Store: f.Server.authzService.store, agentID: id, edges: omcTwoEdges(f, f.UserID, id, "omc-dup")}
+	f.Server.setTestAuthzStore(omcEdgesOverrideStore{Store: f.Server.authzService.Store(), agentID: id, edges: omcTwoEdges(f, f.UserID, id, "omc-dup")})
+	f.disp.SetAuthzService(f.Server.authzService)
 
-	v := f.Server.authzService.ownerChainVerdict(context.Background(), agent)
-	assert.Equal(t, ownerChainVerdict{outcome: ownerChainLegacy, reason: ownerChainCohortAmbiguousEdges}, v)
+	v := f.Server.authzService.OwnerChainVerdict(context.Background(), agent)
+	assert.Equal(t, newOwnerChainVerdict(ownerChainLegacy, "", ownerChainCohortAmbiguousEdges), v)
 
 	privateSecret, privateEnv, log := omcCreateDelivery(t, f, id)
 	assert.False(t, privateSecret, "withheld")
@@ -573,12 +576,13 @@ func TestOwnerMaterialChain_AmbiguousEdgesAboveAgent(t *testing.T) {
 	parent := omcAgentWith(t, f, "ambig-above-parent", []string{f.UserID}, f.UserID)
 	id, _ := f.direct(t, "ambig-above", false)
 	f.recordEdge(t, store.DelegationPrincipalAgent, parent, id, store.EffectCeiling{Kind: store.EffectCeilingPrincipal}, nil)
-	f.Server.authzService.store = omcEdgesOverrideStore{Store: f.Server.authzService.store, agentID: parent, edges: omcTwoEdges(f, f.UserID, parent, "omc-dup-above")}
+	f.Server.setTestAuthzStore(omcEdgesOverrideStore{Store: f.Server.authzService.Store(), agentID: parent, edges: omcTwoEdges(f, f.UserID, parent, "omc-dup-above")})
+	f.disp.SetAuthzService(f.Server.authzService)
 
 	agent, err := f.Store.GetAgent(context.Background(), id)
 	require.NoError(t, err)
-	v := f.Server.authzService.ownerChainVerdict(context.Background(), agent)
-	assert.Equal(t, ownerChainVerdict{outcome: ownerChainWithhold, reason: ownerChainReasonUnrecordedAbove}, v)
+	v := f.Server.authzService.OwnerChainVerdict(context.Background(), agent)
+	assert.Equal(t, newOwnerChainVerdict(ownerChainWithhold, "", ownerChainReasonUnrecordedAbove), v)
 
 	privateSecret, privateEnv, log := omcCreateDelivery(t, f, id)
 	assert.False(t, privateSecret)
@@ -600,7 +604,8 @@ func TestOwnerMaterialChain_AmbiguousEdgesAboveAgent(t *testing.T) {
 func TestOwnerMaterialChain_LookupFaultEndToEnd(t *testing.T) {
 	f := newOMCFixture(t, "omc-fault-e2e")
 	id, _ := f.direct(t, "fault-e2e", true)
-	f.Server.authzService.store = omcEdgeFaultStore{Store: f.Server.authzService.store}
+	f.Server.setTestAuthzStore(omcEdgeFaultStore{Store: f.Server.authzService.Store()})
+	f.disp.SetAuthzService(f.Server.authzService)
 
 	privateSecret, privateEnv, log := omcCreateDelivery(t, f, id)
 	assert.False(t, privateSecret)
@@ -621,19 +626,19 @@ func TestOwnerMaterialChain_VerdictOncePerDispatch(t *testing.T) {
 	agent, err := f.Store.GetAgent(context.Background(), id)
 	require.NoError(t, err)
 	counter := &omcEdgeCountingStore{Store: f.Store}
-	a := &AuthzService{store: counter}
+	a := NewAuthzService(counter, nil)
 
 	ctx := withOwnerChainMemo(context.Background())
 	assert.Equal(t, ctx, withOwnerChainMemo(ctx), "a nested dispatch keeps the memo")
-	first := a.ownerChainVerdictFor(ctx, agent)
+	first := a.OwnerChainVerdictFor(ctx, agent)
 	n := counter.calls
 	require.Positive(t, n)
 	for i := 0; i < 3; i++ {
-		assert.Equal(t, first, a.ownerChainVerdictFor(ctx, agent))
+		assert.Equal(t, first, a.OwnerChainVerdictFor(ctx, agent))
 	}
 	assert.Equal(t, n, counter.calls, "the verdict is reused within the dispatch")
 
-	a.ownerChainVerdictFor(context.Background(), agent)
+	a.OwnerChainVerdictFor(context.Background(), agent)
 	assert.Greater(t, counter.calls, n, "without a memo the chain is followed again")
 }
 
@@ -803,9 +808,9 @@ func omcAssertCaptureSeesWarn(t *testing.T, ctx context.Context, capture *bytes.
 func TestOwnerRowDecision(t *testing.T) {
 	const u, b = "user-u", "user-b"
 	ends := func(id string) ownerChainVerdict {
-		return ownerChainVerdict{outcome: ownerChainEndsAtUser, terminalUserID: id}
+		return newOwnerChainVerdict(ownerChainEndsAtUser, id, "")
 	}
-	legacy := ownerChainVerdict{outcome: ownerChainLegacy, reason: legacyDeliveryCohortNoEdge}
+	legacy := newOwnerChainVerdict(ownerChainLegacy, "", legacyDeliveryCohortNoEdge)
 	for _, c := range []struct {
 		name         string
 		v            ownerChainVerdict
@@ -822,7 +827,7 @@ func TestOwnerRowDecision(t *testing.T) {
 		{"empty owner", ends(u), []string{u}, "", false, false, ownerChainReasonRootNotOwner},
 		{"legacy", legacy, []string{u}, u, true, true, legacyDeliveryCohortNoEdge},
 		{"legacy, root is another user", legacy, []string{b}, u, false, false, ownerChainReasonRootNotOwner},
-		{"withhold", ownerChainVerdict{outcome: ownerChainWithhold, reason: ownerChainReasonLookupError}, []string{u}, u, false, false, ownerChainReasonLookupError},
+		{"withhold", newOwnerChainVerdict(ownerChainWithhold, "", ownerChainReasonLookupError), []string{u}, u, false, false, ownerChainReasonLookupError},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			deliver, isLegacy, reason := ownerRowDecision(c.v, c.ancestry, c.owner)
@@ -883,7 +888,7 @@ func TestOwnerMaterialChain_WithheldObservable(t *testing.T) {
 	sel := newDeliverySelector(f.disp.authzService, agent, PurposeRestart)
 	_, _, err = f.disp.selectDeliverySecrets(context.Background(), sel, agent)
 	require.NoError(t, err)
-	_, _, err = f.disp.selectDeliveryEnv(context.Background(), newDeliverySelector(f.disp.authzService, agent, PurposeRestart), agent)
+	_, _, err = f.disp.selectDeliveryEnv(context.Background(), newDeliverySelector(f.disp.authzService, agent, PurposeRestart), agent, nil)
 	require.NoError(t, err)
 
 	recs := omcRecords(t, buf.String(), omcWithheldMsg)
@@ -1154,12 +1159,12 @@ func TestOwnerMaterialChain_StartResumeRestartClassifications(t *testing.T) {
 			for _, sent := range omcStartResumeRestart(t, f, id) {
 				require.NotNil(t, sent.cls, "%s sends classifications", sent.name)
 				for k := range sent.cls {
-					assert.Contains(t, sent.env, k, "%s classifies %s only if it sends it", sent.name, k)
+					testutil.AssertEnvMapContainsKey(t, sent.env, k, "%s classifies %s only if it sends it", sent.name, k)
 				}
 				for _, k := range ownerKeys {
 					w, ok := c.wantByKey[k]
 					if !ok {
-						assert.NotContains(t, sent.env, k, "%s does not send %s", sent.name, k)
+						testutil.AssertEnvMapNotContainsKey(t, sent.env, k, "%s does not send %s", sent.name, k)
 						assert.NotContains(t, sent.cls, k, "%s does not classify %s", sent.name, k)
 						continue
 					}
@@ -1270,8 +1275,8 @@ func TestOwnerMaterialChain_VerdictOncePerEntryPoint(t *testing.T) {
 			mu.Unlock()
 		}
 	}
-	ownerChainVerdictObserver.Store(&observe)
-	t.Cleanup(func() { ownerChainVerdictObserver.Store(nil) })
+	authz.OwnerChainVerdictObserver.Store(&observe)
+	t.Cleanup(func() { authz.OwnerChainVerdictObserver.Store(nil) })
 	take := func() int {
 		mu.Lock()
 		defer mu.Unlock()
@@ -1337,7 +1342,7 @@ func TestOwnerMaterialChain_EndedRequestDecidesOnMerits(t *testing.T) {
 	run := func(ctx context.Context, purpose MaterialPurpose) delivered {
 		secrets, _, err := f.disp.selectDeliverySecrets(ctx, newDeliverySelector(f.disp.authzService, agent, purpose), agent)
 		require.NoError(t, err)
-		env, _, err := f.disp.selectDeliveryEnv(ctx, newDeliverySelector(f.disp.authzService, agent, purpose), agent)
+		env, _, err := f.disp.selectDeliveryEnv(ctx, newDeliverySelector(f.disp.authzService, agent, purpose), agent, nil)
 		require.NoError(t, err)
 		_, privateSecretEnv := env[omcPrivateSecretEnvKey]
 		return delivered{
@@ -1359,10 +1364,281 @@ func TestOwnerMaterialChain_EndedRequestDecidesOnMerits(t *testing.T) {
 
 		m, ok := ended.Value(ownerChainMemoKey{}).(*ownerChainMemo)
 		require.True(t, ok, "the dispatch memo is on the ended context")
-		m.mu.Lock()
-		v, filled := m.verdicts[agent.ID]
-		m.mu.Unlock()
+		v, filled := m.Verdict(agent.ID)
 		require.True(t, filled, "(%s) the selection filled the dispatch memo", purpose)
-		assert.NotEqual(t, ownerChainReasonLookupError, v.reason, "(%s) the memo holds the verdict computed in full, not a lookup fault", purpose)
+		assert.NotEqual(t, ownerChainReasonLookupError, v.Reason(), "(%s) the memo holds the verdict computed in full, not a lookup fault", purpose)
 	}
+}
+
+// omcJSONRecords returns all JSON log records matching level and msg.
+func omcJSONRecords(t *testing.T, raw, level, msg string) []map[string]any {
+	t.Helper()
+	var out []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+		var rec map[string]any
+		if line == "" || json.Unmarshal([]byte(line), &rec) != nil {
+			continue
+		}
+		if rec["level"] == level && rec["msg"] == msg {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+// TestOwnerMaterialChain_WebCreateUserSecretAuthDetection verifies ptone/scion#8293:
+//   - a web create with no explicit auth method and a matching user-scope secret
+//     owned by the creating user does NOT fall back to no-auth, dispatches with
+//     credentials/as-needed keys, and logs availableAsNeededCount in
+//     buildCreateRequest without exposing secret values;
+//   - another user's user-scope secret (unshared or shared) does NOT satisfy
+//     create-time auth detection for the creating user;
+//   - existing persisted agents keep the owner material chain check unchanged
+//     (unrecorded or re-delegated chains withhold, and GetAgent store faults
+//     fail closed instead of looking like a new agent).
+func TestOwnerMaterialChain_WebCreateUserSecretAuthDetection(t *testing.T) {
+	const (
+		authKey       = "OMC_WEB_CREATE_API_KEY"
+		creatorValue  = "omc-creator-secret-value-never-log"
+		otherValue    = "omc-other-secret-value-never-log"
+		harnessConfig = "claude-web-create-hc"
+	)
+
+	newSetup := func(t *testing.T, name string) (*sdFixture, *store.User, *store.User, *mockRuntimeBrokerClient, *bytes.Buffer, *api.HarnessAuthMetadata) {
+		t.Helper()
+		ctx := context.Background()
+		f := newSDFixture(t, name)
+
+		creatorID := tid("omc-web-creator-" + name)
+		createDCUser(t, f.Store, creatorID, "creator-"+name+"@test.com", f.ProjectID, store.ProjectRoleOwner)
+		creator, err := f.Store.GetUser(ctx, creatorID)
+		require.NoError(t, err)
+
+		otherID := tid("omc-web-other-" + name)
+		createDCUser(t, f.Store, otherID, "other-"+name+"@test.com", f.ProjectID, store.ProjectRoleOwner)
+		other, err := f.Store.GetUser(ctx, otherID)
+		require.NoError(t, err)
+
+		brokerID := tid("omc-web-broker-" + name)
+		require.NoError(t, f.Store.CreateRuntimeBroker(ctx, &store.RuntimeBroker{
+			ID: brokerID, Name: "omc-web-broker-" + name, Slug: "omc-web-broker-" + name,
+			Endpoint: "http://localhost:9800", Status: store.BrokerStatusOnline, AutoProvide: true,
+		}))
+		require.NoError(t, f.Store.AddProjectProvider(ctx, &store.ProjectProvider{
+			ProjectID: f.ProjectID, BrokerID: brokerID, BrokerName: "omc-web-broker-" + name,
+			LocalPath: "/home/user/projects/omc/.scion", Status: store.BrokerStatusOnline,
+		}))
+
+		authMeta := &api.HarnessAuthMetadata{
+			Types: map[string]api.HarnessAuthTypeMetadata{
+				"api-key": {
+					RequiredEnv: []api.HarnessAuthEnvRequirement{{AnyOf: []string{authKey}}},
+				},
+			},
+		}
+		require.NoError(t, f.Store.CreateHarnessConfig(ctx, &store.HarnessConfig{
+			ID: tid("omc-web-hc-" + name), Name: harnessConfig, Slug: harnessConfig,
+			Harness: "claude", Scope: store.HarnessConfigScopeGlobal, Status: store.HarnessConfigStatusActive,
+			Config: &store.HarnessConfigData{
+				Harness:        "claude",
+				NoAuthBehavior: "drop-to-shell",
+				AuthMeta:       authMeta,
+			},
+		}))
+
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		client := &mockRuntimeBrokerClient{}
+		d := NewHTTPAgentDispatcherWithClient(f.Store, client, true, logger)
+		d.SetTokenGenerator(runTokenGenerator{svc: f.Server.agentTokenService})
+		d.SetSecretBackend(f.Server.secretBackend)
+		d.SetAuthzService(f.Server.authzService)
+		f.Server.SetDispatcher(d)
+
+		return f, creator, other, client, &logBuf, authMeta
+	}
+
+	t.Run("matching own as_needed user secret keeps auth and logs as-needed count", func(t *testing.T) {
+		f, creator, _, client, logBuf, _ := newSetup(t, "own-asneeded")
+		_, _, err := f.Server.secretBackend.Set(context.Background(), &secret.SetSecretInput{
+			Name: authKey, Value: creatorValue, SecretType: store.SecretTypeEnvironment, Target: authKey,
+			Scope: store.ScopeUser, ScopeID: creator.ID, InjectionMode: store.InjectionModeAsNeeded,
+			AllowProgeny: false, CreatedBy: creator.ID, UpdatedBy: creator.ID,
+		})
+		require.NoError(t, err)
+
+		rec := doRequestAsUser(t, f.Server, creator, http.MethodPost, "/api/v1/projects/"+f.ProjectID+"/agents", CreateAgentRequest{
+			Name:          "web-own-asneeded",
+			HarnessConfig: harnessConfig,
+		})
+		require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+
+		var resp CreateAgentResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.NotNil(t, resp.Agent)
+		require.NotNil(t, resp.Agent.AppliedConfig)
+		assert.False(t, resp.Agent.AppliedConfig.NoAuth, "matching user secret must prevent auto no-auth fallback")
+		assert.Empty(t, resp.Agent.AppliedConfig.HarnessAuth, "harness auth stays auto for broker selection rather than none")
+
+		require.NotNil(t, client.lastCreateReq)
+		assert.False(t, client.lastCreateReq.NoAuth)
+		assert.Contains(t, client.lastCreateReq.AvailableAsNeededKeys, authKey)
+
+		rawLog := logBuf.String()
+		assert.NotContains(t, rawLog, creatorValue, "secret value must never be logged")
+		infoRecs := omcJSONRecords(t, rawLog, "INFO", "buildCreateRequest complete")
+		require.Len(t, infoRecs, 1, "log: %s", rawLog)
+		assert.EqualValues(t, 0, infoRecs[0]["resolvedSecretsCount"])
+		assert.EqualValues(t, 1, infoRecs[0]["availableAsNeededCount"], "as-needed count appears in buildCreateRequest complete log")
+
+		debugRecs := omcJSONRecords(t, rawLog, "DEBUG", "buildCreateRequest: env resolution summary")
+		require.Len(t, debugRecs, 1, "log: %s", rawLog)
+		assert.EqualValues(t, 0, debugRecs[0]["resolvedSecretsCount"])
+		assert.EqualValues(t, 1, debugRecs[0]["availableAsNeededCount"], "as-needed count appears in debug summary log")
+	})
+
+	t.Run("matching own always user secret keeps auth and delivers secret", func(t *testing.T) {
+		f, creator, _, client, logBuf, _ := newSetup(t, "own-always")
+		_, _, err := f.Server.secretBackend.Set(context.Background(), &secret.SetSecretInput{
+			Name: authKey, Value: creatorValue, SecretType: store.SecretTypeEnvironment, Target: authKey,
+			Scope: store.ScopeUser, ScopeID: creator.ID, InjectionMode: store.InjectionModeAlways,
+			AllowProgeny: false, CreatedBy: creator.ID, UpdatedBy: creator.ID,
+		})
+		require.NoError(t, err)
+
+		rec := doRequestAsUser(t, f.Server, creator, http.MethodPost, "/api/v1/projects/"+f.ProjectID+"/agents", CreateAgentRequest{
+			Name:          "web-own-always",
+			HarnessConfig: harnessConfig,
+		})
+		require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+
+		var resp CreateAgentResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.False(t, resp.Agent.AppliedConfig.NoAuth)
+		assert.Empty(t, resp.Agent.AppliedConfig.HarnessAuth)
+
+		require.NotNil(t, client.lastCreateReq)
+		assert.False(t, client.lastCreateReq.NoAuth)
+		assert.Equal(t, creatorValue, client.lastCreateReq.ResolvedEnv[authKey])
+		rawLog := logBuf.String()
+		assert.NotContains(t, rawLog, creatorValue)
+		infoRecs := omcJSONRecords(t, rawLog, "INFO", "buildCreateRequest complete")
+		require.Len(t, infoRecs, 1, "log: %s", rawLog)
+		assert.EqualValues(t, 1, infoRecs[0]["resolvedSecretsCount"])
+		assert.EqualValues(t, 0, infoRecs[0]["availableAsNeededCount"])
+	})
+
+	t.Run("matching own unshared user env var keeps auth", func(t *testing.T) {
+		f, creator, _, client, logBuf, _ := newSetup(t, "own-envvar")
+		_, err := f.Store.UpsertEnvVar(context.Background(), &store.EnvVar{
+			ID: api.NewUUID(), Key: authKey, Value: creatorValue,
+			Scope: store.ScopeUser, ScopeID: creator.ID, InjectionMode: store.InjectionModeAlways,
+			Secret: true, AllowProgeny: false, CreatedBy: creator.ID,
+		})
+		require.NoError(t, err)
+
+		rec := doRequestAsUser(t, f.Server, creator, http.MethodPost, "/api/v1/projects/"+f.ProjectID+"/agents", CreateAgentRequest{
+			Name:          "web-own-envvar",
+			HarnessConfig: harnessConfig,
+		})
+		require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+
+		var resp CreateAgentResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.False(t, resp.Agent.AppliedConfig.NoAuth)
+		assert.Empty(t, resp.Agent.AppliedConfig.HarnessAuth)
+		require.NotNil(t, client.lastCreateReq)
+		assert.False(t, client.lastCreateReq.NoAuth)
+		assert.Equal(t, creatorValue, client.lastCreateReq.ResolvedEnv[authKey])
+		assert.NotContains(t, logBuf.String(), creatorValue)
+	})
+
+	t.Run("another user's user secret does not prevent no-auth fallback", func(t *testing.T) {
+		for _, allowProgeny := range []bool{false, true} {
+			name := "other-unshared"
+			if allowProgeny {
+				name = "other-shared"
+			}
+			t.Run(name, func(t *testing.T) {
+				f, creator, other, client, logBuf, _ := newSetup(t, name)
+				_, _, err := f.Server.secretBackend.Set(context.Background(), &secret.SetSecretInput{
+					Name: authKey, Value: otherValue, SecretType: store.SecretTypeEnvironment, Target: authKey,
+					Scope: store.ScopeUser, ScopeID: other.ID, InjectionMode: store.InjectionModeAlways,
+					AllowProgeny: allowProgeny, CreatedBy: other.ID, UpdatedBy: other.ID,
+				})
+				require.NoError(t, err)
+
+				rec := doRequestAsUser(t, f.Server, creator, http.MethodPost, "/api/v1/projects/"+f.ProjectID+"/agents", CreateAgentRequest{
+					Name:          "web-" + name,
+					HarnessConfig: harnessConfig,
+				})
+				require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+
+				var resp CreateAgentResponse
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+				assert.True(t, resp.Agent.AppliedConfig.NoAuth, "another user's secret must not count for creator's create")
+				assert.Equal(t, "none", resp.Agent.AppliedConfig.HarnessAuth)
+
+				require.NotNil(t, client.lastCreateReq)
+				assert.True(t, client.lastCreateReq.NoAuth)
+				if len(client.lastCreateReq.ResolvedSecrets) != 0 {
+					names := make([]string, len(client.lastCreateReq.ResolvedSecrets))
+					for i, s := range client.lastCreateReq.ResolvedSecrets {
+						names[i] = s.Name
+					}
+					t.Errorf("expected empty ResolvedSecrets, got names %v", names)
+				}
+				assert.Empty(t, client.lastCreateReq.AvailableAsNeededKeys)
+				testutil.AssertEnvMapNotContainsKey(t, client.lastCreateReq.ResolvedEnv, authKey)
+				assert.NotContains(t, logBuf.String(), otherValue)
+			})
+		}
+	})
+
+	t.Run("existing persisted agents keep owner chain check and lookup fault fails closed", func(t *testing.T) {
+		f, _, _, _, _, authMeta := newSetup(t, "existing")
+		ctx := context.Background()
+		_, _, err := f.Server.secretBackend.Set(ctx, &secret.SetSecretInput{
+			Name: authKey, Value: creatorValue, SecretType: store.SecretTypeEnvironment, Target: authKey,
+			Scope: store.ScopeUser, ScopeID: f.UserID, InjectionMode: store.InjectionModeAlways,
+			AllowProgeny: false, CreatedBy: f.UserID, UpdatedBy: f.UserID,
+		})
+		require.NoError(t, err)
+
+		// Stored agent with no edge: still withheld (not treated as new).
+		noEdgeID, _ := f.direct(t, "existing-noedge", false)
+		noEdgeAgent, err := f.Store.GetAgent(ctx, noEdgeID)
+		require.NoError(t, err)
+		hasCreds, err := f.Server.hasRequiredAuthCredentials(ctx, noEdgeAgent, "claude", authMeta)
+		require.NoError(t, err)
+		assert.False(t, hasCreds, "stored agent with no recorded edge must still withhold user secret")
+
+		// Stored agent re-delegated to another user: still withheld.
+		redelegID, _ := omcRedelegated(t, f, "existing-redeleg")
+		redelegAgent, err := f.Store.GetAgent(ctx, redelegID)
+		require.NoError(t, err)
+		hasCreds, err = f.Server.hasRequiredAuthCredentials(ctx, redelegAgent, "claude", authMeta)
+		require.NoError(t, err)
+		assert.False(t, hasCreds, "re-delegated stored agent must still withhold original owner's secret")
+
+		// Stored agent with clean recorded chain to creator: still allowed.
+		cleanID, _ := f.direct(t, "existing-clean", true)
+		cleanAgent, err := f.Store.GetAgent(ctx, cleanID)
+		require.NoError(t, err)
+		hasCreds, err = f.Server.hasRequiredAuthCredentials(ctx, cleanAgent, "claude", authMeta)
+		require.NoError(t, err)
+		assert.True(t, hasCreds, "clean stored agent keeps owner's user secret")
+
+		// Store lookup fault on GetAgent fails closed with an error rather than
+		// treating the agent as not-yet-persisted.
+		injected := errors.New("injected GetAgent fault")
+		faultSrv := &Server{
+			store:        (&materialFailingStore{Store: f.Store, getAgentErr: injected, getAgentErrID: noEdgeID}).asStore(),
+			authzService: f.Server.authzService,
+			hubID:        f.Server.hubID,
+		}
+		hasCreds, err = faultSrv.hasRequiredAuthCredentials(ctx, noEdgeAgent, "claude", authMeta)
+		assert.ErrorIs(t, err, injected)
+		assert.False(t, hasCreds)
+	})
 }

@@ -108,7 +108,7 @@ func resolveFixtureRoot(ctx context.Context, st store.Store, p fixturePrincipal)
 		}
 		// Every test identity kind is a root: test_fixture and the admin
 		// kinds (test_hub_admin, test_super_admin).
-		if !k.isTestIdentity() {
+		if !k.IsTestIdentity() {
 			return store.FixtureProvenance{}, nil
 		}
 		if u.IssuedBy == nil || *u.IssuedBy == "" {
@@ -180,6 +180,26 @@ func stampSchedule(ctx context.Context, st store.Store, sc *store.Schedule, p fi
 		return err
 	}
 	sc.Fixture = stamp
+	return nil
+}
+
+// stampTrigger sets tr's stamp from p.
+func stampTrigger(ctx context.Context, st store.Store, tr *store.Trigger, p fixturePrincipal) error {
+	stamp, err := resolveFixtureRoot(ctx, st, p)
+	if err != nil {
+		return err
+	}
+	tr.Fixture = stamp
+	return nil
+}
+
+// stampWebhookEndpoint sets ep's stamp from p.
+func stampWebhookEndpoint(ctx context.Context, st store.Store, ep *store.WebhookEndpoint, p fixturePrincipal) error {
+	stamp, err := resolveFixtureRoot(ctx, st, p)
+	if err != nil {
+		return err
+	}
+	ep.Fixture = stamp
 	return nil
 }
 

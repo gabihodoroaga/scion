@@ -58,6 +58,12 @@ const (
 	FieldHomeIssuer = "home_issuer"
 	// FieldIssuerDelegationID holds the string denoting the issuer_delegation_id field in the database.
 	FieldIssuerDelegationID = "issuer_delegation_id"
+	// FieldScimExternalID holds the string denoting the scim_external_id field in the database.
+	FieldScimExternalID = "scim_external_id"
+	// FieldScimManaged holds the string denoting the scim_managed field in the database.
+	FieldScimManaged = "scim_managed"
+	// FieldUpdated holds the string denoting the updated field in the database.
+	FieldUpdated = "updated"
 	// EdgeOwnedGroups holds the string denoting the owned_groups edge name in mutations.
 	EdgeOwnedGroups = "owned_groups"
 	// EdgeMemberships holds the string denoting the memberships edge name in mutations.
@@ -68,6 +74,8 @@ const (
 	EdgeExternalIdentities = "external_identities"
 	// EdgeTerminalWorkspace holds the string denoting the terminal_workspace edge name in mutations.
 	EdgeTerminalWorkspace = "terminal_workspace"
+	// EdgeExecContainer holds the string denoting the exec_container edge name in mutations.
+	EdgeExecContainer = "exec_container"
 	// EdgeTestIdentityLoginCode holds the string denoting the test_identity_login_code edge name in mutations.
 	EdgeTestIdentityLoginCode = "test_identity_login_code"
 	// Table holds the table name of the user in the database.
@@ -107,6 +115,13 @@ const (
 	TerminalWorkspaceInverseTable = "user_terminal_workspaces"
 	// TerminalWorkspaceColumn is the table column denoting the terminal_workspace relation/edge.
 	TerminalWorkspaceColumn = "user_id"
+	// ExecContainerTable is the table that holds the exec_container relation/edge.
+	ExecContainerTable = "user_exec_containers"
+	// ExecContainerInverseTable is the table name for the UserExecContainer entity.
+	// It exists in this package in order to avoid circular dependency with the "userexeccontainer" package.
+	ExecContainerInverseTable = "user_exec_containers"
+	// ExecContainerColumn is the table column denoting the exec_container relation/edge.
+	ExecContainerColumn = "user_id"
 	// TestIdentityLoginCodeTable is the table that holds the test_identity_login_code relation/edge.
 	TestIdentityLoginCodeTable = "test_identity_login_codes"
 	// TestIdentityLoginCodeInverseTable is the table name for the TestIdentityLoginCode entity.
@@ -140,6 +155,9 @@ var Columns = []string{
 	FieldFederatedEmail,
 	FieldHomeIssuer,
 	FieldIssuerDelegationID,
+	FieldScimExternalID,
+	FieldScimManaged,
+	FieldUpdated,
 }
 
 // ValidColumn reports if the column name is valid (part of the table columns).
@@ -159,6 +177,8 @@ var (
 	DefaultCreated func() time.Time
 	// DefaultSessionGeneration holds the default value on creation for the "session_generation" field.
 	DefaultSessionGeneration int64
+	// DefaultScimManaged holds the default value on creation for the "scim_managed" field.
+	DefaultScimManaged bool
 	// DefaultID holds the default value on creation for the "id" field.
 	DefaultID func() uuid.UUID
 )
@@ -356,6 +376,21 @@ func ByIssuerDelegationID(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldIssuerDelegationID, opts...).ToFunc()
 }
 
+// ByScimExternalID orders the results by the scim_external_id field.
+func ByScimExternalID(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldScimExternalID, opts...).ToFunc()
+}
+
+// ByScimManaged orders the results by the scim_managed field.
+func ByScimManaged(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldScimManaged, opts...).ToFunc()
+}
+
+// ByUpdated orders the results by the updated field.
+func ByUpdated(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldUpdated, opts...).ToFunc()
+}
+
 // ByOwnedGroupsCount orders the results by owned_groups count.
 func ByOwnedGroupsCount(opts ...sql.OrderTermOption) OrderOption {
 	return func(s *sql.Selector) {
@@ -419,6 +454,13 @@ func ByTerminalWorkspaceField(field string, opts ...sql.OrderTermOption) OrderOp
 	}
 }
 
+// ByExecContainerField orders the results by exec_container field.
+func ByExecContainerField(field string, opts ...sql.OrderTermOption) OrderOption {
+	return func(s *sql.Selector) {
+		sqlgraph.OrderByNeighborTerms(s, newExecContainerStep(), sql.OrderByField(field, opts...))
+	}
+}
+
 // ByTestIdentityLoginCodeField orders the results by test_identity_login_code field.
 func ByTestIdentityLoginCodeField(field string, opts ...sql.OrderTermOption) OrderOption {
 	return func(s *sql.Selector) {
@@ -458,6 +500,13 @@ func newTerminalWorkspaceStep() *sqlgraph.Step {
 		sqlgraph.From(Table, FieldID),
 		sqlgraph.To(TerminalWorkspaceInverseTable, FieldID),
 		sqlgraph.Edge(sqlgraph.O2O, false, TerminalWorkspaceTable, TerminalWorkspaceColumn),
+	)
+}
+func newExecContainerStep() *sqlgraph.Step {
+	return sqlgraph.NewStep(
+		sqlgraph.From(Table, FieldID),
+		sqlgraph.To(ExecContainerInverseTable, FieldID),
+		sqlgraph.Edge(sqlgraph.O2O, false, ExecContainerTable, ExecContainerColumn),
 	)
 }
 func newTestIdentityLoginCodeStep() *sqlgraph.Step {

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"strings"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
@@ -78,32 +79,6 @@ func resolveRegisterWorkspaceModeLabels(labels map[string]string, isGit bool) er
 	return nil
 }
 
-// mergePatchWorkspaceModeLabel applies the server-owned workspace-mode rule
-// to a PATCH that replaces a project's labels map wholesale. A replacement
-// map without the key keeps the stored value; one that repeats the stored
-// value is accepted; any other value (including removing a stored mode by
-// setting it empty) is rejected.
-func mergePatchWorkspaceModeLabel(stored, updates map[string]string) (map[string]string, error) {
-	storedMode, storedHas := stored[store.LabelWorkspaceMode]
-	newMode, newHas := updates[store.LabelWorkspaceMode]
-	if newHas {
-		if !storedHas || newMode != storedMode {
-			return nil, fmt.Errorf("label %s is immutable after project creation", store.LabelWorkspaceMode)
-		}
-		return updates, nil
-	}
-	if !storedHas {
-		return updates, nil
-	}
-	out := maps.Clone(updates)
-	if out == nil {
-		// maps.Clone(nil) is nil; a nil updates map still keeps the label.
-		out = make(map[string]string, 1)
-	}
-	out[store.LabelWorkspaceMode] = storedMode
-	return out, nil
-}
-
 // rejectProjectOriginLabel refuses a client-supplied project-origin label
 // (store.LabelProjectOrigin is server-owned) on create and register.
 func rejectProjectOriginLabel(labels map[string]string) error {
@@ -111,30 +86,6 @@ func rejectProjectOriginLabel(labels map[string]string) error {
 		return fmt.Errorf("label %s is server-owned and cannot be set", store.LabelProjectOrigin)
 	}
 	return nil
-}
-
-// mergePatchProjectOriginLabel keeps the stored project-origin label across
-// a PATCH that replaces the labels map: a replacement that repeats the
-// stored value (or omits the key) keeps it; any other value, or setting it
-// on a project without one, is rejected.
-func mergePatchProjectOriginLabel(stored, updates map[string]string) (map[string]string, error) {
-	storedVal, storedHas := stored[store.LabelProjectOrigin]
-	newVal, newHas := updates[store.LabelProjectOrigin]
-	if newHas {
-		if !storedHas || newVal != storedVal {
-			return nil, fmt.Errorf("label %s is server-owned and cannot be changed", store.LabelProjectOrigin)
-		}
-		return updates, nil
-	}
-	if !storedHas {
-		return updates, nil
-	}
-	out := maps.Clone(updates)
-	if out == nil {
-		out = make(map[string]string, 1)
-	}
-	out[store.LabelProjectOrigin] = storedVal
-	return out, nil
 }
 
 // deriveCloneWorkspaceMode returns the workspace-mode label a project clone
@@ -257,21 +208,127 @@ func checkEmptyPerAgentBrokerCapability(project *store.Project, broker *store.Ru
 	return &brokerLacksEmptyPerAgentError{broker: name}
 }
 
-// writeEmptyPerAgentCapabilityError writes the 412 response for err if it is
-// an errBrokerLacksEmptyPerAgent error and reports whether it did.
-func writeEmptyPerAgentCapabilityError(w http.ResponseWriter, err error) bool {
-	if !errors.Is(err, errBrokerLacksEmptyPerAgent) {
+// writeWorkspaceModeCapabilityError writes the 412 response for err if it is
+// an unsupported workspace-mode capability error (empty-per-agent on a broker
+// without emptyPerAgentWorkspace, or worktree-per-agent on Cloud Run) and
+// reports whether it did.
+func writeWorkspaceModeCapabilityError(w http.ResponseWriter, err error) bool {
+	if writeAppDispatchError(w, err) {
+		return true
+	}
+	if !isUnsupportedWorkspaceModeError(err) {
 		return false
 	}
 	writeError(w, http.StatusPreconditionFailed, ErrCodeUnsupportedCapability, err.Error(), nil)
 	return true
 }
 
-// requireEmptyPerAgentBrokerCapability is the handler-side gate: it loads
-// brokerID and writes a 412 when the project is empty-per-agent and the
-// broker lacks the capability. Returns false when a response was written.
-func (s *Server) requireEmptyPerAgentBrokerCapability(ctx context.Context, w http.ResponseWriter, project *store.Project, brokerID string) bool {
-	if project == nil || !project.IsEmptyPerAgent() || brokerID == "" {
+// isUnsupportedWorkspaceModeError reports whether err is a fail-closed hub
+// refusal for a workspace sharing mode the target broker or runtime does not
+// support.
+func isUnsupportedWorkspaceModeError(err error) bool {
+	return errors.Is(err, errBrokerLacksEmptyPerAgent) || errors.Is(err, errCloudRunLacksWorktreePerAgent)
+}
+
+// cloudRunLacksWorktreePerAgentDetail is the user-facing tail of the 412
+// returned when a worktree-per-agent project targets Cloud Run Instances
+// (ptone/scion#7865). The web and CLI display it verbatim, so it names the
+// mode, Cloud Run, the supported Cloud Run modes, and the broker remedies.
+const cloudRunLacksWorktreePerAgentDetail = `cannot run "Worktree per agent" (worktree-per-agent) workspaces on Cloud Run: ` +
+	`Cloud Run supports "Clone per agent" (clone-per-agent) and "Shared workspace" (shared-plain) modes; ` +
+	`recreate the project in one of those modes or pick a Docker, Podman or Apple broker`
+
+// errCloudRunLacksWorktreePerAgent is returned when a worktree-per-agent agent
+// would be dispatched to a Cloud Run Instances runtime. Handlers map it to 412.
+var errCloudRunLacksWorktreePerAgent = errors.New("runtime broker " + cloudRunLacksWorktreePerAgentDetail)
+
+type cloudRunLacksWorktreePerAgentError struct {
+	broker  string
+	profile string
+}
+
+func (e *cloudRunLacksWorktreePerAgentError) Error() string {
+	switch {
+	case e.broker != "" && e.profile != "":
+		return fmt.Sprintf("broker %s (profile %q) %s", e.broker, e.profile, cloudRunLacksWorktreePerAgentDetail)
+	case e.broker != "":
+		return fmt.Sprintf("broker %s %s", e.broker, cloudRunLacksWorktreePerAgentDetail)
+	default:
+		return errCloudRunLacksWorktreePerAgent.Error()
+	}
+}
+
+func (e *cloudRunLacksWorktreePerAgentError) Unwrap() error { return errCloudRunLacksWorktreePerAgent }
+
+// checkWorktreePerAgentCloudRun fails closed when project uses
+// worktree-per-agent and the target broker/profile resolves to Cloud Run
+// Instances ("cloudrun" or "cloudrun-instances"; not "cloudrun-sandbox").
+// When a multi-profile broker's profile cannot be resolved on the hub, this
+// returns nil and the runtime broker's own start-context gate refuses before
+// any worktree or project side effect.
+func checkWorktreePerAgentCloudRun(project *store.Project, broker *store.RuntimeBroker, profileName string, agent *store.Agent) error {
+	if project == nil || !project.IsWorktreePerAgent() {
+		return nil
+	}
+	if profileName == "" && agent != nil && agent.AppliedConfig != nil {
+		profileName = agent.AppliedConfig.Profile
+	}
+	if profileName == ManagedAgentsProfile {
+		return nil
+	}
+	brokerName := ""
+	if broker != nil {
+		brokerName = broker.Name
+		if brokerName == "" {
+			brokerName = broker.ID
+		}
+	}
+	if agent != nil {
+		if isCloudRunProfileType(strings.ToLower(strings.TrimSpace(agent.PinnedRuntimeTargetType))) ||
+			isCloudRunProfileType(strings.ToLower(strings.TrimSpace(agent.Runtime))) {
+			return &cloudRunLacksWorktreePerAgentError{broker: brokerName}
+		}
+	}
+	if broker == nil {
+		return nil
+	}
+	if broker.RuntimeTarget != nil && isCloudRunProfileType(strings.ToLower(strings.TrimSpace(broker.RuntimeTarget.Type))) {
+		return &cloudRunLacksWorktreePerAgentError{broker: brokerName}
+	}
+	effProfile := effectiveRuntimeProfileName(profileName, project)
+	resolvedProfile, rtType, ok := resolveAgentRuntimeProfileType(broker, effProfile)
+	if ok {
+		if isCloudRunProfileType(strings.ToLower(strings.TrimSpace(rtType))) {
+			prof := ""
+			if len(broker.Profiles) > 1 {
+				prof = resolvedProfile
+			}
+			return &cloudRunLacksWorktreePerAgentError{broker: brokerName, profile: prof}
+		}
+		return nil
+	}
+	if len(broker.Profiles) > 0 {
+		allCloudRun := true
+		for _, p := range broker.Profiles {
+			if !isCloudRunProfileType(strings.ToLower(strings.TrimSpace(p.Type))) {
+				allCloudRun = false
+				break
+			}
+		}
+		if allCloudRun {
+			return &cloudRunLacksWorktreePerAgentError{broker: brokerName}
+		}
+	}
+	return nil
+}
+
+// requireWorkspaceModeBrokerCapability is the handler-side gate: it loads
+// brokerID and writes a 412 when the project's workspace sharing mode is not
+// supported by the target broker/profile (empty-per-agent on a broker without
+// emptyPerAgentWorkspace, or worktree-per-agent on Cloud Run). Returns false
+// when a response was written.
+func (s *Server) requireWorkspaceModeBrokerCapability(ctx context.Context, w http.ResponseWriter, project *store.Project, brokerID, profileName string, agent *store.Agent) bool {
+	if project == nil || (!project.IsEmptyPerAgent() && !project.IsWorktreePerAgent()) || brokerID == "" {
 		return true
 	}
 	broker, err := s.store.GetRuntimeBroker(ctx, brokerID)
@@ -279,14 +336,20 @@ func (s *Server) requireEmptyPerAgentBrokerCapability(ctx context.Context, w htt
 		writeErrorFromErr(w, err, "")
 		return false
 	}
-	return !writeEmptyPerAgentCapabilityError(w, checkEmptyPerAgentBrokerCapability(project, broker))
+	if err := checkEmptyPerAgentBrokerCapability(project, broker); writeWorkspaceModeCapabilityError(w, err) {
+		return false
+	}
+	if err := checkWorktreePerAgentCloudRun(project, broker, profileName, agent); writeWorkspaceModeCapabilityError(w, err) {
+		return false
+	}
+	return true
 }
 
-// requireEmptyPerAgentBrokerCapabilityForAgent is
-// requireEmptyPerAgentBrokerCapability for an existing agent: it loads the
-// agent's project and checks its assigned broker. A project lookup error
-// fails closed; a missing project has nothing to gate.
-func (s *Server) requireEmptyPerAgentBrokerCapabilityForAgent(ctx context.Context, w http.ResponseWriter, agent *store.Agent) bool {
+// requireWorkspaceModeBrokerCapabilityForAgent checks workspace-mode broker
+// compatibility for an existing agent: it loads the agent's project and checks
+// its assigned broker and profile. A project lookup error fails closed; a
+// missing project has nothing to gate.
+func (s *Server) requireWorkspaceModeBrokerCapabilityForAgent(ctx context.Context, w http.ResponseWriter, agent *store.Agent) bool {
 	if agent.ProjectID == "" {
 		return true
 	}
@@ -298,7 +361,7 @@ func (s *Server) requireEmptyPerAgentBrokerCapabilityForAgent(ctx context.Contex
 		writeErrorFromErr(w, err, "")
 		return false
 	}
-	return s.requireEmptyPerAgentBrokerCapability(ctx, w, project, agent.RuntimeBrokerID)
+	return s.requireWorkspaceModeBrokerCapability(ctx, w, project, agent.RuntimeBrokerID, "", agent)
 }
 
 // workspaceOnRemoteBrokers reports whether project's workspace lives on
@@ -306,7 +369,9 @@ func (s *Server) requireEmptyPerAgentBrokerCapabilityForAgent(ctx context.Contex
 // (registered from an existing checkout) on a local-backend hub. Each remote
 // broker keeps that workspace in its own project directory, populated by the
 // CLI workspace bootstrap and `scion sync to`, so a remote broker without a
-// path for it is not refused, and the hub's Files tab answers 409 for it
+// local path is not refused by remoteBrokerWorkspaceRefusal (creates with
+// nothing to upload are refused earlier with a 400 validation error in
+// createAgent, ptone/scion#6935), and the hub's Files tab answers 409 for it
 // unless the co-located broker serves it. On a shared backend the project
 // resolves to its projects/<uuid>/workspace like any other.
 func (s *Server) workspaceOnRemoteBrokers(project *store.Project) bool {

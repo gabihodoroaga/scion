@@ -54,9 +54,12 @@ const (
 	// delegation: a Google ID token of a pinned workload plus the id of the
 	// delegation a human issuer created for it (ptone/scion#4240).
 	KindWorkloadDelegation Kind = "workload_delegation"
+	// KindSCIM is a Hub-scoped SCIM 2.0 provisioning bearer token
+	// (GoogleCloudPlatform/scion#6159).
+	KindSCIM Kind = "scim"
 )
 
-var kinds = []Kind{KindInteractive, KindUAT, KindAgentJWT, KindFederation, KindBroker, KindDev, KindDelegatedAgent, KindWorkloadDelegation}
+var kinds = []Kind{KindInteractive, KindUAT, KindAgentJWT, KindFederation, KindBroker, KindDev, KindDelegatedAgent, KindWorkloadDelegation, KindSCIM}
 
 // Kinds returns every canonical credential kind.
 func Kinds() []Kind {
@@ -93,6 +96,11 @@ func invalid(field, rule string) error {
 	return &ValidationError{Field: field, Rule: rule}
 }
 
+// SessionModeViewAsMember is the canonical session_mode value recorded when a
+// hub admin operates their web session in "View as member" mode
+// (ptone/scion#8648).
+const SessionModeViewAsMember = "view_as_member"
+
 // RefInput is accepted only by NewRef, which returns an immutable validated
 // credential reference suitable for serialization at an audit boundary.
 type RefInput struct {
@@ -102,6 +110,7 @@ type RefInput struct {
 	BoundaryKind      BoundaryKind
 	BoundaryProjectID string
 	Labels            map[string]string
+	SessionMode       string
 }
 
 // Ref is validated descriptive credential metadata. Its fields are private so
@@ -113,6 +122,7 @@ type Ref struct {
 	boundaryKind      BoundaryKind
 	boundaryProjectID string
 	labels            map[string]string
+	sessionMode       string
 }
 
 // NewRef validates and defensively copies descriptive credential metadata.
@@ -124,6 +134,7 @@ func NewRef(input RefInput) (Ref, error) {
 		boundaryKind:      input.BoundaryKind,
 		boundaryProjectID: input.BoundaryProjectID,
 		labels:            cloneLabels(input.Labels),
+		sessionMode:       input.SessionMode,
 	}
 	if err := ref.Validate(); err != nil {
 		return Ref{}, err
@@ -161,6 +172,11 @@ func (r Ref) Validate() error {
 	if err := validateString("boundary_project_id", r.boundaryProjectID, MaxIDBytes, false); err != nil {
 		return err
 	}
+	switch r.sessionMode {
+	case "", SessionModeViewAsMember:
+	default:
+		return invalid("session_mode", "must be a canonical session mode")
+	}
 	return validateLabels(r.labels)
 }
 
@@ -170,6 +186,7 @@ func (r Ref) Name() string               { return r.name }
 func (r Ref) BoundaryKind() BoundaryKind { return r.boundaryKind }
 func (r Ref) BoundaryProjectID() string  { return r.boundaryProjectID }
 func (r Ref) Labels() map[string]string  { return cloneLabels(r.labels) }
+func (r Ref) SessionMode() string        { return r.sessionMode }
 func (r Ref) IsZero() bool               { return r.kind == "" }
 
 // ValidateIssuance preserves the existing UAT issuance behavior for optional
@@ -203,7 +220,7 @@ func validateString(field, value string, maxBytes int, required bool) error {
 	if len(value) > maxBytes {
 		return invalid(field, fmt.Sprintf("must be at most %d bytes", maxBytes))
 	}
-	if hasUnsafeRune(value) {
+	if HasUnsafeRune(value) {
 		return invalid(field, "must not contain control or formatting characters")
 	}
 	if LooksSecret(value) {
@@ -338,10 +355,14 @@ func reservedLabelKey(value string) bool {
 // from descriptive metadata.
 func LooksSecret(value string) bool {
 	lower := strings.ToLower(value)
-	return strings.Contains(lower, "scion_pat_") || strings.Contains(lower, "bearer ")
+	return strings.Contains(lower, "scion_pat_") || strings.Contains(lower, "scion_scim_") || strings.Contains(lower, "bearer ")
 }
 
-func hasUnsafeRune(value string) bool {
+// HasUnsafeRune reports whether value contains a rune that descriptive
+// credential metadata must not carry: a control character (Cc), a format
+// character (Cf, such as U+200B or U+202E), or a line or paragraph
+// separator (Zl, Zp).
+func HasUnsafeRune(value string) bool {
 	for _, r := range value {
 		if unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
 			return true

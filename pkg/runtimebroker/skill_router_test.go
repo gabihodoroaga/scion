@@ -67,7 +67,7 @@ func TestBuildSkillRouter_GHRoutesToHubFirst(t *testing.T) {
 	}
 	gcp := &recordingResolver{name: "gcp"}
 
-	result, err := buildSkillRouter(hub, gh, gcp).Resolve(
+	result, err := buildSkillRouter(hub, gh, gcp, nil).Resolve(
 		context.Background(),
 		[]api.SkillReference{{URI: ghURI}},
 		agent.ResolveOpts{},
@@ -112,7 +112,7 @@ func TestBuildSkillRouter_GHFallsBackOnHubPerURIError(t *testing.T) {
 	}
 	gcp := &recordingResolver{name: "gcp"}
 
-	result, err := buildSkillRouter(hub, gh, gcp).Resolve(
+	result, err := buildSkillRouter(hub, gh, gcp, nil).Resolve(
 		context.Background(),
 		[]api.SkillReference{{URI: ghURI}},
 		agent.ResolveOpts{},
@@ -149,7 +149,7 @@ func TestBuildSkillRouter_GHFallsBackOnHubTransportError(t *testing.T) {
 	}
 	gcp := &recordingResolver{name: "gcp"}
 
-	result, err := buildSkillRouter(hub, gh, gcp).Resolve(
+	result, err := buildSkillRouter(hub, gh, gcp, nil).Resolve(
 		context.Background(),
 		[]api.SkillReference{{URI: ghURI}},
 		agent.ResolveOpts{},
@@ -181,7 +181,7 @@ func TestBuildSkillRouter_OtherSchemes(t *testing.T) {
 		wantGCP     int
 		resolvedURI string
 	}{
-		{name: "skill scheme goes to hub", uri: "skill://scion/core/s", wantHub: 1, resolvedURI: "skill://scion/core/s"},
+		{name: "skill scheme goes to hub", uri: "skill://scion/global/s", wantHub: 1, resolvedURI: "skill://scion/global/s"},
 		{name: "bare name goes to hub", uri: "code-review", wantHub: 1, resolvedURI: "code-review"},
 		{name: "gcp-skill bypasses hub", uri: "gcp-skill://alias/ID", wantGCP: 1, resolvedURI: "gcp-skill://alias/ID"},
 	}
@@ -198,7 +198,7 @@ func TestBuildSkillRouter_OtherSchemes(t *testing.T) {
 				resolved: []agent.ResolvedSkill{{Name: "s", URI: tt.resolvedURI}},
 			}
 
-			if _, err := buildSkillRouter(hub, gh, gcp).Resolve(
+			if _, err := buildSkillRouter(hub, gh, gcp, nil).Resolve(
 				context.Background(),
 				[]api.SkillReference{{URI: tt.uri}},
 				agent.ResolveOpts{},
@@ -223,6 +223,57 @@ func TestBuildSkillRouter_OtherSchemes(t *testing.T) {
 			}
 			if len(gh.called) != 0 {
 				t.Errorf("github resolver received %d refs, want 0", len(gh.called))
+			}
+		})
+	}
+}
+
+// TestBuildSkillRouter_SCMSchemesRouteBrokerDirect verifies that gl://, ado://,
+// bb:// and their provider HTTPS web URLs are registered broker-direct (via
+// Register, not RegisterFallback) and never hit the Hub or GitHub resolvers.
+func TestBuildSkillRouter_SCMSchemesRouteBrokerDirect(t *testing.T) {
+	uris := []string{
+		"gl://group/project/my-skill@main",
+		"gl://group/sub/project//my-skill@v1",
+		"https://gitlab.com/group/project/-/tree/main/custom/my-skill",
+		"ado://org/proj/repo/my-skill@main",
+		"https://dev.azure.com/org/proj/_git/repo?path=/custom/my-skill&version=GBmain",
+		"bb://ws/repo/my-skill@main",
+		"https://bitbucket.org/ws/repo/src/main/custom/my-skill",
+	}
+
+	for _, uri := range uris {
+		t.Run(uri, func(t *testing.T) {
+			hub := &recordingResolver{name: "hub"}
+			gh := &recordingResolver{name: "github"}
+			gcp := &recordingResolver{name: "gcp"}
+			scmRes := &recordingResolver{
+				name:     "scm",
+				resolved: []agent.ResolvedSkill{{Name: "my-skill", URI: uri}},
+			}
+
+			result, err := buildSkillRouter(hub, gh, gcp, scmRes).Resolve(
+				context.Background(),
+				[]api.SkillReference{{URI: uri}},
+				agent.ResolveOpts{},
+			)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if hub.calls != 0 {
+				t.Errorf("hub was called %d time(s), want 0 (SCM schemes must be broker-direct)", hub.calls)
+			}
+			if gh.calls != 0 {
+				t.Errorf("gh was called %d time(s), want 0", gh.calls)
+			}
+			if gcp.calls != 0 {
+				t.Errorf("gcp was called %d time(s), want 0", gcp.calls)
+			}
+			if scmRes.calls != 1 || len(scmRes.called) != 1 || scmRes.called[0].URI != uri {
+				t.Errorf("scmResolver calls=%d called=%+v, want 1 call with %q", scmRes.calls, scmRes.called, uri)
+			}
+			if len(result.Resolved) != 1 || len(result.Errors) != 0 {
+				t.Errorf("got resolved=%d errors=%+v, want 1 resolved", len(result.Resolved), result.Errors)
 			}
 		})
 	}

@@ -141,20 +141,6 @@ func TestCloudRunSandboxRuntime_ImageMethodsNoOp(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------
-// Sync (no-op)
-// -----------------------------------------------------------------------
-
-func TestCloudRunSandboxRuntime_Sync_NoOp(t *testing.T) {
-	rt := NewCloudRunSandboxRuntime(nil)
-	ctx := context.Background()
-
-	err := rt.Sync(ctx, "test-sandbox", SyncTo)
-	if err != nil {
-		t.Errorf("Sync() error = %v, want nil (no-op, filesystem shared via bind mounts)", err)
-	}
-}
-
-// -----------------------------------------------------------------------
 // SandboxLauncherAvailable
 // -----------------------------------------------------------------------
 
@@ -1045,7 +1031,7 @@ func TestBuildEntrypoint_WithHarness(t *testing.T) {
 		"select-window -t scion:agent",
 		"while tmux has-session -t scion",
 		"claude",
-		"echo $? >",
+		"echo $scion_hrc > /tmp/scion-harness-exit-code",
 		// #22 entrypoint output capture preserved (log only; no .rc file).
 		entrypointLogFile,
 	} {

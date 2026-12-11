@@ -13,6 +13,14 @@ The quickest path to a deployed Scion Hub that builds from source is a single Go
 - The **gcloud CLI** installed and configured (`gcloud auth login`, project set).
 - A **domain name** whose DNS is delegated to Cloud DNS. The default path obtains a wildcard certificate for it through a DNS-01 challenge. Without a public domain, follow [Internal Deployments (BYO TLS)](#internal-deployments-byo-tls) instead.
 
+:::caution[Never use `scion` as an SSH or OS Login username]
+The Hub runs as the `scion` Unix service user. On GCE, connecting via SSH or OS Login as `scion` (or having a `scion` key in project or instance SSH metadata) causes the Compute Engine guest agent to add `scion` to `google-sudoers`, granting passwordless root.
+
+- `gce-demo-provision.sh` sets `block-project-ssh-keys=TRUE` on newly created VMs.
+- If your local username is `scion` (for example inside a container), set `export SSH_USER=<other-user>` before running the starter scripts; the scripts refuse to connect as `scion`.
+- `gce-demo-setup-repo.sh` checks `scion`'s group memberships on the VM and refuses to continue if `scion` is in `google-sudoers`.
+:::
+
 ## Configuration
 
 Every script sources `scripts/starter-hub/hub-config.sh`. That file generates nothing. It is a shared set of shell variables that sets resource names, domains, and file paths from `HUB_NAME` (default `demo`) and `BASE_DOMAIN` (default `scion-ai.dev`). Set those, and any other variable listed in `hub-config.sh`, such as `REGION` or `ZONE`, in your environment before you run a script. Set `CERT_EMAIL` in your environment to your own address; Let's Encrypt uses it for certificate notices. It has no default, and `gce-certs.sh` and `gce-demo-deploy.sh` stop with an error before changing anything if it is not set:
@@ -39,6 +47,31 @@ The default user access mode is `open`. Once OAuth is configured, any account th
 
 These set `server.auth.authorized_domains` and `server.auth.user_access_mode`. See [Who can sign in](/scion/hosted/single-node/auth/#who-can-sign-in-user-access-mode).
 :::
+
+### Public unauthenticated ingress (optional)
+
+When fronting a GCE starter Hub with IAP (for example via `extras/cloudrun-iap-proxy/`), you can expose session-less webhooks, OIDC discovery/JWKS, and health probes on a separate non-IAP hostname without opening another port on the VM. Export these variables on the deploy workstation before running `gce-start-hub.sh --full`:
+
+```bash
+export HUB_PUBLIC_INGRESS_URL=https://public.example.com
+export HUB_TRUSTED_PROXIES=10.128.0.0/20          # Cloud Run Direct VPC Egress subnet (comma-separated)
+# Optional narrowing (health, oidc, webhooks):
+# export HUB_PUBLIC_INGRESS_DISABLED_CATEGORIES=oidc
+```
+
+Enable the `hub.public_ingress` experiment (`SCION_SEED_SERVER_HUB_EXPERIMENTS=hub.public_ingress=true` in `hub.env` for a fresh database, or `scion hub experiments enable hub.public_ingress` on an existing Hub) and restart the Hub **before** deploying the companion Cloud Run public proxy (which immediately exposes a public `--no-iap --allow-unauthenticated` `*.run.app` URL targeting the Hub's internal `:8080` address):
+
+```bash
+TARGET_URL="http://<HUB_INTERNAL_IP>:8080" \
+PUBLIC_HOST="public.example.com" \
+PROJECT_ID="<PROJECT_ID>" \
+REGION="<REGION>" \
+./extras/cloudrun-iap-proxy/deploy-public.sh
+```
+
+After deploying, verify confinement (`curl -sI https://public.example.com/api/v1/agents | head -n 1` must return `404`). When turning public ingress off, delete or disable the public proxy service and DNS record **before** disabling `hub.public_ingress` or clearing `server.hub.public_ingress.url`.
+
+See [Proxy Auth (Google IAP) — Public unauthenticated ingress](/scion/hosted/ha/auth-proxy-iap/#public-unauthenticated-ingress-webhooks-oidc-health-probes) for the allowlist, security model, and `server.oidc.issuer_url` guidance.
 
 ## Deploy
 
@@ -89,9 +122,22 @@ If your VM has no external IP, or TLS is terminated upstream by a load balancer,
 ./scripts/starter-hub/gce-start-hub.sh
 ```
 
-Without `--full`, `gce-start-hub.sh` only pulls the latest code on the VM, rebuilds, restarts the Hub, and checks its health. Add `--full` again when you change `hub.env` or the generated configuration.
+Without `--full`, `gce-start-hub.sh` only pulls the latest code on the VM, rebuilds, restarts the Hub, and checks its health. Add `--full` again when you change `hub.env` or the generated configuration. When `/home/scion/.scion/settings.yaml` already exists on the VM, `gce-start-hub.sh --full` merges its generated settings into the existing file (`scripts/starter-hub/merge-settings.py`), preserving operator-owned plugin and message-broker sections (`server.plugins`, `server.message_broker`, and top-level `plugins`) and aborting without overwriting if the existing file cannot be parsed as YAML.
+
+The `scion-hub.service` unit runs as `User=scion` and must never run as root. For in-place rebuilds and updates, `gce-start-hub.sh --full` installs a root-owned helper (`/usr/local/libexec/scion/scion-install-rebuild.sh`) and limits `/etc/sudoers.d/scion-rebuild-server` to that helper and `systemctl restart scion-hub`; the helper validates that `/home/scion/scion/scion.rebuild` is a regular, non-symlink file owned by `scion` before replacing `/usr/local/bin/scion`.
 
 The final health check requests `https://<HUB_DOMAIN>/healthz` and verifies the TLS certificate, so it fails if the certificate is missing or not valid. For a self-signed or test certificate only, add `--insecure-health-check` (or set `HEALTH_CHECK_INSECURE=true`); the script then prints a warning that the certificate was not verified.
+
+### Installed file ownership and permissions
+
+`gce-start-hub.sh` installs `/usr/local/bin/scion` (`0755`), `/etc/systemd/system/scion-hub.service` (`0644`), and `/etc/sudoers.d/scion-rebuild-server` (`0440`) as `root:root` using `install -o root -g root -m` rather than `mv`, so neither the `scion` service user nor the operator login user owns or can modify them. On every run (including fast deploys without `--full`), it also repairs drifted ownership or mode on an existing `/etc/systemd/system/scion-hub.service` in place before verifying.
+
+Before starting the `scion-hub` service, `gce-start-hub.sh` runs `scripts/starter-hub/check-install-perms.sh` on the VM and refuses to continue unless:
+
+- `/usr/local/bin/scion` (`0755`), `/etc/systemd/system/scion-hub.service` (`0644`), and `/etc/sudoers.d/scion-rebuild-server` (`0440`, required on `--full` runs and checked if present on fast runs) are regular files owned by `root:root` with those exact modes.
+- Every command and destination path in the sudoers rules (`/usr/bin/install`, `/usr/bin/systemctl`, `/usr/local/bin/scion`, and any command paths listed in `/etc/sudoers.d/scion-rebuild-server`) and every parent directory up to `/` is root-owned and neither group- nor world-writable.
+
+If the check fails (for example, if `/usr/local/bin` is group-writable), fix the reported ownership or mode on the VM and re-run `gce-start-hub.sh`.
 
 ### Certificate renewal
 
@@ -161,6 +207,7 @@ Once the Hub is running:
 1. **Access the Web Dashboard** — Navigate to your domain (or the VM's external IP) in a browser.
 2. **Create your first project** — Use the dashboard or `scion project create` from the CLI.
 3. **Register a Runtime Broker** — Connect a machine to execute agents. See [Runtime Broker](/scion/hosted/ha/runtime-broker/) for details on registering your local machine or a remote VM.
+4. **Import starter templates and launch a coordinator** — Import the [scion-frontiers/agent-team](https://github.com/scion-frontiers/agent-team) templates (`https://github.com/scion-frontiers/agent-team/tree/main/templates`) in **Project Settings → Templates** (or via the CLI) and start a `coordinator` agent to help build out your project. See [Start with an Agent Team](/scion/hosted/user/hosted-user/#start-with-an-agent-team).
 
 For ongoing Hub administration (auth, permissions, observability), see the other guides in the Hub Administration section.
 
@@ -177,7 +224,7 @@ If you don't need to build from source, `scripts/single-node-vm/deploy.sh` stand
 ./scripts/single-node-vm/deploy.sh --version v0.5.0   # pin a release
 ```
 
-The wizard asks for the Hub name, region, machine size, disk size, chat plugins, container image source, admin email, and **update policy**.
+The wizard asks for the Hub name, region, machine size, disk size, chat plugins, container image source, admin email, and **update policy**. When you select chat plugins, `deploy.sh` installs their binaries into `/home/scion/.scion/plugins/broker/` and registers each one under `server.plugins.broker` in `settings.yaml` (omitting `server.plugins` when none are selected) so the Hub loads them on startup; plugins without credentials yet log a configure error without blocking Hub startup so you can add tokens afterward.
 
 **Headless installs.** Pass `--config <file>` to pre-answer the wizard from JSON. This is intended for non-interactive and agent-driven installs:
 
@@ -202,7 +249,7 @@ Agents on the `antigravity` harness detect the metadata-server identity and sele
 - `scion-hub.service` runs `/opt/scion/current/scion` and `settings.yaml` sets `server.maintenance.install_root: "/opt/scion"`
 - a boot-failure guard: `scion-hub.service` has `StartLimitIntervalSec=300`, `StartLimitBurst=5` and `OnFailure=scion-hub-rollback.service`. When a newly installed release keeps crashing on startup, the root oneshot `scion-hub-rollback.service` runs the root-owned `/usr/local/libexec/scion/scion-hub-rollback.sh`, which swaps `current` and `previous`, records the rollback in `/opt/scion/rollback.marker`, and starts the Hub on the previous release. The Maintenance page then reports the update as rolled back. It acts only when the newly switched release has failed at least one restart (counted in `/opt/scion/start-attempts` by an `ExecStartPre=-` helper), and decides from `/opt/scion/update-state.json`: it leaves the Hub stopped when the update was already verified (the crash has another cause), when the new release migrated the database past what the previous release supports, or when the release was switched more than 30 minutes ago. It swaps binaries only and never swaps back; the database is restored by hand from the snapshot. Four residual cases are documented in the full guide's boot-failure guard section: (a) a crash loop right after the previous release used most of systemd's start limit leaves the Hub stopped instead of rolling back; (b) for a target release older than the update-state file and (c) when that file is missing or unreadable, a failed `systemctl stop` within 30 minutes of a switch and after at least two starts is rolled back like a crash loop; (d) the same applies to a stop that lands while the target is still starting up (for example during migrations), when that target predates the guard. Hub releases that include the guard exit 0 when a requested shutdown interrupts startup, so for them such a stop never reaches the guard. Only `deploy.sh` and releases that include the guard write `update-state.json`, so when a release that predates the guard performs an update (for example, updating back up after a downgrade to a pre-guard release), the file still describes the earlier update (if no such file exists yet, the missing-file case applies instead): a crash loop of the newly installed release is then not rolled back automatically. The guard refuses on the mismatch with the links and leaves the Hub stopped (it never swaps to a wrong release) until the next update by a guard-aware release (or the next `deploy.sh` switch) rewrites the file; restore by hand as described in the full guide's "Restoring after a failed update" section.
 
-**Automatic updates.** The script writes a `server.maintenance` section with `deployment_tier: binary`, so the Hub checks GitHub Releases on a schedule. `update_policy` defaults to `notify` (shows an update banner in the admin UI, where an admin applies or dismisses it); set `auto` for unattended installation or `disabled` to turn off scheduled checks. The release channel defaults to `nightly` unless you set it. When an update runs (`update-binary` with a `target_version`, or scheduled `auto`), the Hub runs an installer preflight, resolves pinned GitHub release asset URLs, verifies per-asset SHA256 checksums against `SHA256SUMS` and the binary's `version` output, switches the `current`/`previous` symlinks atomically, and exits so systemd restarts it on the new binary. Pending updates are reconciled at boot and reported via `GET /api/v1/admin/maintenance/update-status`. See [Maintenance (`server.maintenance`)](/scion/reference/server-config/#maintenance-servermaintenance) for all fields.
+**Automatic updates.** The script writes a `server.maintenance` section with `deployment_tier: binary`, so the Hub checks GitHub Releases on a schedule. `update_policy` defaults to `notify` (shows an update banner in the admin UI, where an admin applies or dismisses it); set `auto` for unattended daily installation (default `04:00` UTC window) or `disabled` to turn off scheduled checks and lock automatic updates off. Administrators can also toggle daily automatic updates and choose the UTC hour from **Admin → Maintenance** without restarting, unless `update_policy: disabled` is set explicitly. The release channel defaults to `nightly` unless you set it. When an update runs (`update-binary` with a `target_version`, or scheduled daily auto-update), the Hub runs an installer preflight, resolves pinned GitHub release asset URLs, verifies per-asset SHA256 checksums against `SHA256SUMS` and the binary's `version` output, switches the `current`/`previous` symlinks atomically, and exits so systemd restarts it on the new binary. Pending updates are reconciled at boot and reported via `GET /api/v1/admin/maintenance/update-status`. See [Daily Automatic Release Updates](/scion/hosted/single-node/hub-server/#daily-automatic-release-updates) and [Maintenance (`server.maintenance`)](/scion/reference/server-config/#maintenance-servermaintenance) for details.
 
 **Verified downloads.** Releases publish a `SHA256SUMS` file. `deploy.sh` checks that the chosen release has one before creating any GCP resources, and verifies the `scion` binary and chat plugins against it before installing them. The Hub's automatic updater also verifies downloads and refuses to install a release that has no `SHA256SUMS` file. To deploy an older release built before checksums were published, set `ALLOW_UNVERIFIED_RELEASE=true` when running `deploy.sh`.
 
@@ -216,7 +263,7 @@ Agents on the `antigravity` harness detect the metadata-server identity and sele
 
 **Optional GKE runtime (hybrid tier).** Set `gke_target.name` and `gke_target.location` in the config file to attach an existing GKE cluster as a second, Kubernetes-based runtime alongside the VM's co-located Docker broker. The script also serves an NFS export from the VM and creates a PersistentVolumeClaim in the cluster, so agents on both runtimes share the same project [shared directories](/scion/reference/server-config/#shared-directory-storage-servershared_dir_storage) (see the hybrid tier guide for moving such a deployment to `server.project_storage`). The tier is off by default. The script attaches to the cluster but never creates or deletes it, and the cluster must be in the same project. With the tier enabled, `container_images.source: build` is refused (GKE nodes cannot pull from the VM's local Docker store), and `user_access_mode` must be `invite_only` (the default) or `domain_restricted`. See [`docs/deploy/hybrid-tier.md`](https://github.com/GoogleCloudPlatform/scion/blob/main/docs/deploy/hybrid-tier.md) for the full field list and teardown behavior.
 
-The Hub snapshots its SQLite database (`VACUUM INTO`, requiring at least 2× the database size in free disk space) and `settings.yaml` into `/opt/scion/snapshots/` before every update and keeps the five most recent snapshots. Installing an older release than the running one is supported on SQLite down to the downgrade floor (`nightly-20261112`) and requires explicit confirmation (`confirm_downgrade` matching the resolved target tag in the API, or the downgrade confirmation dialog on the Maintenance page). To return to the state before an update (stop the Hub, copy the snapshot over the database, copy the settings back if needed, point `current` at the earlier release, start the Hub), follow [Restoring after a failed update](https://github.com/GoogleCloudPlatform/scion/blob/main/docs/deploy/single-node-vm.md#restoring-after-a-failed-update) in the full guide.
+The Hub snapshots its SQLite database (`VACUUM INTO`, requiring at least 2× the database size in free disk space) and `settings.yaml` into `/opt/scion/snapshots/` before every update and keeps the five most recent snapshots. Installing an older release than the running one is supported on SQLite down to the downgrade floor (`nightly-20261120`) and requires explicit confirmation (`confirm_downgrade` matching the resolved target tag in the API, or the downgrade confirmation dialog on the Maintenance page). To return to the state before an update (stop the Hub, copy the snapshot over the database, copy the settings back if needed, point `current` at the earlier release, start the Hub), follow [Restoring after a failed update](https://github.com/GoogleCloudPlatform/scion/blob/main/docs/deploy/single-node-vm.md#restoring-after-a-failed-update) in the full guide. When running a co-located Runtime Broker on the same VM, place the SQLite database on a separate disk or volume from agent workspaces and build caches; see [SQLite (Default)](/scion/hosted/single-node/hub-server/#sqlite-default).
 
 For the full guide, including architecture, access patterns, and troubleshooting, see [`docs/deploy/single-node-vm.md`](https://github.com/GoogleCloudPlatform/scion/blob/main/docs/deploy/single-node-vm.md). Teardown (`deploy.sh --delete`) removes the Hub service account's project-level IAM role bindings (and any `deleted:serviceAccount:...?uid=` tombstones for those roles) before deleting the service account so re-deploying with the same name starts with a clean IAM policy. If an AI agent is running the deployment for you, point it at the step-by-step [agent deployment runbook](https://github.com/GoogleCloudPlatform/scion/blob/main/docs/deploy/agent-runbook-single-node-vm.md). The runbook covers GCP preflight checks, the questions to ask the user, config file generation, and troubleshooting.
 
@@ -239,7 +286,7 @@ To skip the Caddy/TLS step entirely, for example when TLS is terminated upstream
 
 ### Set `SCION_SERVER_BASE_URL`
 
-The Hub uses `SCION_SERVER_BASE_URL` to construct OAuth redirect URIs and set the session cookie's `Secure` flag. When step 4 is skipped, you must set this variable yourself. It also outranks a `server.hub.public_url` in `settings.yaml` (but not `SCION_SERVER_HUB_ENDPOINT` or `--base-url`), so keep them in agreement or remove the ones you do not want (see [Hub Endpoint Resolution](/scion/reference/server-config/#hub-endpoint-resolution)).
+The Hub uses `SCION_SERVER_BASE_URL` to construct OAuth redirect URIs and set the session cookie's `Secure` flag. When step 4 is skipped, you must set this variable yourself. It also serves as the fallback public URL when no `server.hub.public_url` is saved in the settings database (see [Hub Endpoint Resolution](/scion/reference/server-config/#hub-endpoint-resolution)).
 
 In your `hub.env` file (see `scripts/starter-hub/hub.env.sample`):
 

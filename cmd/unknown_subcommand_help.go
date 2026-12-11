@@ -16,7 +16,6 @@ package cmd
 
 import (
 	"errors"
-	"fmt"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -48,7 +47,8 @@ func unknownSubcommandHelpError(root *cobra.Command, args []string) error {
 		return nil
 	}
 	target, rest, err := root.Find(args)
-	if err != nil || target == nil || !target.HasSubCommands() || !target.Runnable() {
+	hasRemoved := target != nil && target.Annotations[agentRemovedSubcommandsAnnotation] != ""
+	if err != nil || target == nil || (!target.HasSubCommands() && !hasRemoved) || !target.Runnable() {
 		return nil
 	}
 	positional := positionalArgs(target, rest)
@@ -64,10 +64,17 @@ func unknownSubcommandHelpError(root *cobra.Command, args []string) error {
 			return nil
 		}
 	}
-	if verr := target.ValidateArgs(positional); verr == nil || errors.Is(verr, pflag.ErrHelp) {
+	verr := target.ValidateArgs(positional)
+	if verr == nil || errors.Is(verr, pflag.ErrHelp) {
 		return nil
 	}
-	return fmt.Errorf("unknown command %q for %q", positional[0], target.CommandPath())
+	if isAgentModeUnavailableError(verr) {
+		return verr
+	}
+	if !target.HasSubCommands() {
+		return nil
+	}
+	return unknownSubcommandError(target, positional[0])
 }
 
 // helpRequested reports whether args hold --help or -h before a "--"

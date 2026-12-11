@@ -224,20 +224,6 @@ func writePortViewInvalid(w http.ResponseWriter) {
 	_, _ = io.WriteString(w, portViewInvalidBody)
 }
 
-// setPortViewResponseHeaders sets the hub's headers of every answer on the
-// page view route: Content-Security-Policy, X-Content-Type-Options,
-// Referrer-Policy and Access-Control-Allow-Origin, and removes
-// Access-Control-Allow-Credentials. A proxied app's values for these
-// headers are dropped (portViewModifyResponse), so each is sent once.
-func setPortViewResponseHeaders(w http.ResponseWriter) {
-	h := w.Header()
-	h.Set("Content-Security-Policy", untrustedContentSandboxCSP)
-	h.Set("X-Content-Type-Options", "nosniff")
-	h.Set("Referrer-Policy", "no-referrer")
-	h.Set("Access-Control-Allow-Origin", "*")
-	h.Del("Access-Control-Allow-Credentials")
-}
-
 // handlePortView serves ANY /api/v1/portview/<capability>/<path>.
 //
 // Order of the checks (each one's position matters):
@@ -319,7 +305,7 @@ func (s *Server) handlePortView(w http.ResponseWriter, r *http.Request) {
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		slog.Warn("Port view: agent lookup failed", "error", err)
 	}
-	if err != nil || agent == nil || agent.ID != grant.AgentID || !agent.DeletedAt.IsZero() {
+	if err != nil || agent == nil || agent.ID != grant.AgentID || !agent.DeletedAt.IsZero() || isShellAgent(agent) {
 		unusable()
 		return
 	}
@@ -330,7 +316,7 @@ func (s *Server) handlePortView(w http.ResponseWriter, r *http.Request) {
 	}
 	exposed := findExposedPort(agent.ExposedPorts, grant.Port)
 	if exposed == nil {
-		writePortNotExposed(w, r)
+		s.writePortNotExposed(w, r)
 		return
 	}
 	// The link without a trailing slash: GET and HEAD are answered with a
@@ -401,7 +387,7 @@ func (s *Server) portViewIdentity(ctx context.Context, userID string, agent *sto
 		}
 		return nil, false
 	}
-	base := NewAuthenticatedUser(user.ID, user.Email, user.DisplayName, user.Role, string(ClientTypeWeb))
+	base := applyViewAsMemberFromContext(ctx, NewAuthenticatedUser(user.ID, user.Email, user.DisplayName, user.Role, string(ClientTypeWeb)))
 	identity := NewScopedUserIdentity(base, agent.ProjectID, []string{portViewScope})
 	if !s.userPortAccessAllowed(ctx, identity, agent, ActionPortAccess) {
 		return nil, false
@@ -609,16 +595,4 @@ func portLinkSubpath(escPath string) (string, bool) {
 		return "", false
 	}
 	return segs[8], true
-}
-
-// portViewModifyResponse applies the page view rules to the headers of a
-// proxied app response, after the shared ones (stripFromProxyResponse):
-// the app's Referrer-Policy is dropped, because the hub sets its own on
-// every page view answer (setPortViewResponseHeaders), and a response
-// without Cache-Control gets "private".
-func portViewModifyResponse(h http.Header) {
-	h.Del("Referrer-Policy")
-	if h.Get("Cache-Control") == "" {
-		h.Set("Cache-Control", "private")
-	}
 }

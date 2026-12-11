@@ -1,11 +1,11 @@
 ---
 title: External Channels
-description: Connect Scion to Telegram, Discord, and A2A for external messaging and notifications.
+description: Connect Scion to Telegram, Discord, Slack, Google Chat, Microsoft Teams, and A2A for external messaging and notifications.
 ---
 
 ## Overview
 
-Scion can relay agent messages and notifications to external platforms, extending communication beyond the CLI and Web Dashboard. Multiple external channels are supported: **Telegram** (bidirectional group chat), **Discord** (bidirectional chat and outbound notifications), **Google Chat** (comprehensive bidirectional workspace integration), **Microsoft Teams** (enterprise-grade bidirectional channel messaging), and the **A2A protocol** (exposing agents as programmatically queryable endpoints).
+Scion can relay agent messages and notifications to external platforms, extending communication beyond the CLI and Web Dashboard. Multiple external channels are supported: **Telegram** (bidirectional group chat), **Discord** (bidirectional chat and outbound notifications), **Slack** (bidirectional channel/thread bot and outbound webhook notifications), **Google Chat** (comprehensive bidirectional workspace integration), **Microsoft Teams** (enterprise-grade bidirectional channel messaging), and the **A2A protocol** (exposing agents as programmatically queryable endpoints).
 
 ## Telegram
 
@@ -168,6 +168,79 @@ Set the webhook URL in one of two ways:
 
 For more details, see [Hub Setup — Discord Integration](/scion/hosted/single-node/hub-server/#discord-integration).
 
+## Slack
+
+Scion supports Slack in two modes: the **Interactive Slack Bot** (`scion-plugin-slack`) for bidirectional channel and thread messaging, and **Outbound-Only Webhook Notifications** (`slack` notification channel) for one-way status alerts.
+
+### 1. Interactive Slack Bot (`scion-plugin-slack`)
+
+The interactive Slack bot runs as a `go-plugin` Message Broker subprocess launched by the Hub's plugin manager (`scion-plugin-slack`). It supports bidirectional messaging in Slack channels and threads, per-agent display names on outbound posts, interactive Block Kit prompts and modals for `input-needed` requests, and outbound mention resolution (replacing linked Scion user emails with Slack `<@user_id>` mentions).
+
+#### Transport Modes & Configuration
+
+Configure the plugin in the Hub Admin UI or Hub `settings.yaml`. `bot_token` (`xoxb-...`) is always required. Choose one inbound transport mode:
+
+- **Socket Mode (`socket_mode: "true"`)**: Set `socket_mode: "true"` and supply `app_token` (Slack app-level token, `xapp-...`). The plugin connects outbound to Slack over WebSocket, so no public HTTP endpoint is needed.
+- **HTTP Events API (`socket_mode: "false"`, default)**: Supply `signing_secret` to verify Slack request signatures on `POST /slack/events`, `POST /slack/commands`, and `POST /slack/interactions` (plus `GET /slack/healthz`). Set `listen_address` to override the default `:3000`.
+
+Optional keys:
+
+- `db_path`: Path to the local SQLite database storing channel links, user mappings, and conversation context (default `slack.db`).
+- `routed_inbound_enabled`: When `"true"` (default `"false"`), routes ordinary user messages through the Hub's `/api/v1/broker/inbound/routed` endpoint for centralized mention extraction and multi-agent routing instead of legacy `/api/v1/broker/inbound`.
+
+Hub-managed keys are injected automatically from live Hub settings (see [Message-Bus Plugin Supervision](#message-bus-plugin-supervision) for the full list; `scion-plugin-slack` builds user registration links from `hub_url`).
+
+#### Setup, Routing & Delegated Identity
+
+1. **Link your account (`/scion register`)**: Generates a 6-character code registered with the Hub (`POST /api/v1/slack/link`) and posts an ephemeral sign-in URL (`<hub_url>/profile/slack?code=...`, valid for 15 minutes). Opening the link pre-fills the code on `/profile/slack`; click **Link Slack Account** to confirm (`POST /api/v1/slack/link/verify`), and the plugin completes registration via `GET /api/v1/slack/link/status`.
+2. **Link a channel (`/scion setup`)**: Presents interactive project buttons filtered strictly to the projects your linked Scion account can see.
+3. **Delegated identity (`X-Scion-On-Behalf-Of`)**: Hub API calls made on your behalf (`/api/v1/projects`, `/api/v1/projects/{id}/agents`) send `X-Scion-On-Behalf-Of: user:<email>` covered by the plugin's HMAC signature (`X-Scion-Signed-Headers: x-scion-on-behalf-of`). Inbound messages carry `Sender: user:<email>` so Hub RBAC and agent message modes are enforced under your Scion account.
+4. **`@`-mention routing and threads**: Mentioning the bot (`@ScionBot <text>`) in a linked channel strips the bot mention and delivers the message to the channel's default agent (or routes by mention on the Hub when `routed_inbound_enabled: "true"`). Direct messages follow the same delivery path only after the DM channel is linked via `/scion setup` (messages in unlinked channels or DMs are dropped). Slack thread timestamps (`thread_ts`) are tracked as conversation context so replies post back into the originating thread.
+
+#### Available Slash Commands (`/scion`)
+
+All slash commands reply ephemerally (visible only to the caller):
+
+| Command | Description |
+| :--- | :--- |
+| `/scion setup` | Link the current channel to a Scion project visible to your linked account. |
+| `/scion unlink` | Unlink the channel from its Scion project. |
+| `/scion agents` | List agents in the linked project with their current activity and default marker. |
+| `/scion status <agent>` | Show the current activity of a specific agent. |
+| `/scion msg <agent> <text>` | Send a message directly to a specific agent. |
+| `/scion default [agent]` | Show, set, or clear (`none` or `clear`) the channel's default agent. |
+| `/scion register` | Link your Slack account to your Scion Hub identity (15-minute sign-in link). |
+| `/scion unregister` | Unlink your Slack account from Scion Hub. |
+| `/scion settings` | Toggle channel **Observe Mode** (agent-to-agent messages) and **State Notifications**. |
+| `/scion info` | Show your Hub registration status and the channel's linked project and default agent. |
+| `/scion help` | Show available `/scion` commands. |
+
+### 2. Outbound-Only Webhook Notifications
+
+If you only need one-way status notifications without running `scion-plugin-slack`, configure the built-in `slack` notification channel (`pkg/hub/channels_slack.go`) under `server.notification_channels` in `settings.yaml` (or in Admin Server Config):
+
+| Parameter | Required | Description |
+| :--- | :--- | :--- |
+| `webhook_url` | Yes | Slack incoming webhook URL (must start with `https://hooks.slack.com/`). |
+| `channel` | No | Override the incoming webhook's default Slack channel. |
+| `mention_on_urgent` | No | Mention prefix prepended to urgent messages (for example `@here` or `@channel`). |
+
+```yaml
+server:
+  notification_channels:
+    - type: slack
+      params:
+        webhook_url: https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXX
+        channel: "#scion-alerts"
+        mention_on_urgent: "@here"
+      filter_urgent_only: false
+      filter_types:
+        - input-needed
+        - state-change
+```
+
+See [Server Configuration Reference: Slack channel](/scion/reference/server-config/#slack-channel) for full channel filtering options.
+
 ## Google Chat
 
 Scion provides a powerful **Google Chat** integration (powered by the `scion-chat-app` plugin) that lets users message agents, manage agent lifecycles, and receive real-time notifications directly from within their Google Workspace. It runs as both a Google Workspace Add-on (HTTP Service) and a message broker plugin.
@@ -199,7 +272,7 @@ The Microsoft Teams integration (powered by the `scion-plugin-teams` plugin) bri
 
 ### Key Capabilities
 
-- **Bidirectional Messaging**: Users interact with agents in Channels or Group Chats. The inbound message path correctly maps inbound message Types (`"instruction"`), Channels (`"teams"`), ThreadIDs (fallback to normalized conversation IDs), and Recipient attributes (`agent:<slug>`).
+- **Bidirectional Messaging**: Users interact with agents in Channels or Group Chats. The inbound message path maps inbound message Types (`"instruction"`), top-level `surface` (`"teams"`), conversation references (`external_ref` / `parent_ref` / `legacy_ref`, falling back to normalized conversation IDs), and Recipient attributes (`agent:<slug>`).
 - **Interactive Setup Cards**: Confirm setups using modern adaptive cards switching from standard submit actions to Azure Bot Framework `Action.Execute` (invoke activities), with mutex-safe state management.
 - **Card-Level Agent Attribution**: While Teams utilizes a single bot identity (as defined in the downloadable App Manifest), outbound cards are styled as **Adaptive Cards** and explicitly display the sending agent's name (bolded, accent-colored) and project slug in the header for clear attribution.
 - **Resilient Suffix Normalization**: Automatically normalizes conversation IDs using `stripThreadSuffix()` across all channel links, ensuring setup confirmation persistence succeeds across Teams restarts and multi-instance deployments.
@@ -237,7 +310,7 @@ For complete architectural details, step-by-step installation guides (including 
 The Hub's plugin manager (`StartSupervisor`) supervises every loaded message-broker plugin — both **hub-managed** plugins (processes spawned by the Hub, such as `scion-plugin-telegram` and `scion-plugin-discord`) and **self-managed** plugins (external RPC processes dialed by the Hub at `address`, such as `scion-a2a-bridge` or a standalone `scion-chat-app`):
 
 - **Lost-session detection:** The supervisor checks each loaded broker plugin every `10s` (`supervisorCheckInterval`), and immediately when a publish or subscribe call returns a gRPC transport error (`Unavailable`, `Canceled`, or a broken stream/pipe). A session is treated as lost when a hub-managed plugin process exits (`"plugin process exited"`), the RPC client is missing (`"plugin client unavailable"`), a control `Ping()` fails (`"plugin session lost"`), or two consecutive `5s` control `Ping()` calls time out (`supervisorPingTimeout = 5s`, `supervisorPingTimeouts = 2`, `"plugin session not responding"`).
-- **Respawn or re-dial with backoff:** On a lost session, the supervisor kills (`gracefulStopTimeout = 5s`) and respawns a hub-managed plugin binary, or re-dials a self-managed plugin's configured `address` without touching its OS process, then re-applies the plugin's merged Hub configuration (`Configure`, bounded by `60s`, resolving Hub-managed keys — `hub_url`, `broker_id`, `hmac_key`, `plugin_name`, `project_slug_map`, `database_driver`, `database_url`, `transport_mode`, and `transport_audience` from `server.auth.transport` — from live Hub settings rather than cached plugin config). The first recovery attempt after a healthy run is immediate; subsequent failed attempts back off exponentially from `1s` (`backoffInitial`), doubling per attempt up to `5m` (`backoffMax`) with `±20%` jitter. The attempt counter resets after the plugin stays `running` for `10m` (`backoffResetAfter`). An explicit **Restart**, **Reconnect**, or `Unload` from the Admin UI or API cancels any in-flight supervisor recovery and resets the supervision state.
+- **Respawn or re-dial with backoff:** On a lost session, the supervisor kills (`gracefulStopTimeout = 5s`) and respawns a hub-managed plugin binary, or re-dials a self-managed plugin's configured `address` without touching its OS process, then re-applies the plugin's merged Hub configuration (`Configure`, bounded by `60s`, resolving Hub-managed keys — `hub_url`, `public_url`, `broker_id`, `hmac_key`, `plugin_name`, `project_slug_map`, `database_driver`, `database_url`, `transport_mode`, and `transport_audience` from `server.auth.transport` — from live Hub settings rather than cached plugin config). The first recovery attempt after a healthy run is immediate; subsequent failed attempts back off exponentially from `1s` (`backoffInitial`), doubling per attempt up to `5m` (`backoffMax`) with `±20%` jitter. The attempt counter resets after the plugin stays `running` for `10m` (`backoffResetAfter`). An explicit **Restart**, **Reconnect**, or `Unload` from the Admin UI or API cancels any in-flight supervisor recovery and resets the supervision state.
 - **Spoke replacement and subscription replay:** When a plugin reconnects, the Hub's `OnBrokerRestart` hook calls `FanOutEventBus.ReplaceSpoke` (bounded by `60s`) to swap the dead spoke for the new RPC client and replay every active topic subscription (`Subscribe(pattern)`) before marking the plugin `running` again. If `Configure` or subscription replay fails, the attempt is counted as failed and retried under the backoff schedule. While a plugin's session is down, publishes to that plugin are dropped, counted (`DroppedThisOutage`, `DroppedTotal`), and logged as rate-limited warnings (at most once per `10s`).
 - **Bounded spoke and observer timeouts:** Fan-out publish and subscribe calls without a caller deadline are capped at `30s` (`DefaultSpokePublishTimeout`). Out-of-process observer spokes are awaited for at most `2s` (`DefaultObserverWait`) on a detached context capped at `30s` (`DefaultObserverCallTimeout`); while an overrunning observer call is still in flight, subsequent publishes to that observer spoke are skipped (`ObserverSkipped`) so a slow or wedged plugin cannot stall message delivery or agent status updates.
 - **Health status, dashboard, and `scion doctor`:** While the supervisor is recovering a plugin, `GET /api/v1/admin/integrations`, `GET /api/v1/admin/integrations/:name`, and `GET /api/v1/admin/integrations/:name/health` report `connected: false`. During the first four failed attempts (`State: "restarting"`), `health` is `degraded` with message `"plugin session lost; restarting (attempt <N>, <D> messages dropped this outage)"`. After five consecutive failed attempts (`failingAfter = 5`, `State: "failing"`), `health` becomes `unhealthy` with message `"plugin session lost; repeatedly failing to restart (attempt <N>, <D> messages dropped this outage)"`. Each Hub instance writes these statuses to its registry row every 15 seconds, surfacing them in `GET /api/v1/admin/health/summary`, the [Health Dashboard](/scion/workstation/dashboard/#integrations-across-hub-instances) (`"Integration <name> is degraded"` or `"Integration <name> is unhealthy"`), and [`scion doctor`](/scion/reference/cli/#scion-doctor) (`Platform Health`).

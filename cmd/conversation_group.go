@@ -38,10 +38,7 @@ import (
 // project's group conversations (threads).
 
 var (
-	convGroupProject    string
-	convGroupListJSON   bool
-	convGroupGetJSON    bool
-	convGroupCreateJSON bool
+	convGroupProject string
 
 	// convCreateGroup is --group on scion conversation create.
 	convCreateGroup string
@@ -161,7 +158,8 @@ A thread already in another group of the project moves to this one.
 ` + threadGroupRefHelp + `
 
 Conversation references:
-  conv:<uuid>     Direct conversation ID
+  conv:<uuid>     Direct conversation ID (full 36-character UUID or unique prefix of at least 8 hex characters)
+  <uuid>          Bare conversation ID (full 36-character UUID or unique prefix of at least 8 hex characters)
   #<thread-name>  Named thread conversation
 
 Examples:
@@ -179,7 +177,8 @@ var conversationGroupRemoveCmd = &cobra.Command{
 ` + threadGroupRefHelp + `
 
 Conversation references:
-  conv:<uuid>     Direct conversation ID
+  conv:<uuid>     Direct conversation ID (full 36-character UUID or unique prefix of at least 8 hex characters)
+  <uuid>          Bare conversation ID (full 36-character UUID or unique prefix of at least 8 hex characters)
   #<thread-name>  Named thread conversation
 
 Examples:
@@ -199,9 +198,6 @@ func init() {
 	conversationGroupCmd.AddCommand(conversationGroupRemoveCmd)
 
 	conversationGroupListCmd.Flags().StringVar(&convGroupProject, "project", "", "Project ID (defaults to current project)")
-	conversationGroupListCmd.Flags().BoolVar(&convGroupListJSON, "json", false, "Output in JSON format")
-
-	conversationGroupGetCmd.Flags().BoolVar(&convGroupGetJSON, "json", false, "Output in JSON format")
 
 	// Every group subcommand takes the same local --project <id>, so the
 	// flag means a project ID throughout the group (as on conversation
@@ -213,7 +209,6 @@ func init() {
 	}
 
 	conversationGroupCreateCmd.Flags().StringVar(&convGroupProject, "project", "", "Project ID (defaults to current project)")
-	conversationGroupCreateCmd.Flags().BoolVar(&convGroupCreateJSON, "json", false, "Output in JSON format")
 
 	// --yes is also a root persistent flag; it is repeated here, bound to
 	// the same variable, so delete's own help shows it (as hub projects
@@ -327,9 +322,6 @@ func (c *threadGroupCommand) resolve(ctx context.Context, ref string) (*hubclien
 }
 
 func runConversationGroupList(cmd *cobra.Command, args []string) error {
-	if convGroupListJSON {
-		outputFormat = "json"
-	}
 	tg, err := newThreadGroupCommand(convGroupProject)
 	if err != nil {
 		return err
@@ -365,9 +357,6 @@ func writeThreadGroupList(w io.Writer, groups []hubclient.ThreadGroup) error {
 }
 
 func runConversationGroupGet(cmd *cobra.Command, args []string) error {
-	if convGroupGetJSON {
-		outputFormat = "json"
-	}
 	tg, err := newThreadGroupCommand(convGroupProject)
 	if err != nil {
 		return err
@@ -416,9 +405,6 @@ func writeThreadGroupDetail(w io.Writer, g *hubclient.ThreadGroup) error {
 }
 
 func runConversationGroupCreate(cmd *cobra.Command, args []string) error {
-	if convGroupCreateJSON {
-		outputFormat = "json"
-	}
 	tg, err := newThreadGroupCommand(convGroupProject)
 	if err != nil {
 		return err
@@ -497,7 +483,7 @@ func runConversationGroupAdd(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	conversationID, err := resolveConversationRef(ctx, tg.client, args[1])
+	conversationID, err := resolveConversationRef(ctx, tg.client, tg.projectID, args[1])
 	if err != nil {
 		return err
 	}
@@ -522,7 +508,7 @@ func runConversationGroupRemove(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	conversationID, err := resolveConversationRef(ctx, tg.client, args[1])
+	conversationID, err := resolveConversationRef(ctx, tg.client, tg.projectID, args[1])
 	if err != nil {
 		return err
 	}

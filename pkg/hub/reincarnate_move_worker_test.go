@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -380,6 +381,7 @@ func TestReincarnateMove_EmptyPerAgent(t *testing.T) {
 		f := setupMoveFixture(t, true, func(dst *store.RuntimeBroker) {
 			dst.WorkspaceStorage.NFS.ExportID = "0a0a0a0a-0000-4000-8000-000000000000"
 		})
+		setServerExperimentDefault(t, f.srv, experiments.AgentMoveBundle, false)
 		makeEmptyPerAgent(t, f)
 		count := f.agentCount(t)
 		rec := f.reincarnate(t, ReincarnateAgentRequest{Handoff: "h", TargetBroker: f.dst.ID})
@@ -391,6 +393,7 @@ func TestReincarnateMove_EmptyPerAgent(t *testing.T) {
 	})
 	t.Run("placement local keeps the 400", func(t *testing.T) {
 		f := setupMoveFixture(t, true, nil)
+		setServerExperimentDefault(t, f.srv, experiments.AgentMoveBundle, false)
 		makeEmptyPerAgent(t, f)
 		require.NoError(t, f.s.SetAgentWorkspacePlacement(context.Background(), f.agent.ID, api.WorkspacePlacementLocal))
 		count := f.agentCount(t)
@@ -419,6 +422,92 @@ func TestLinkMoveTargetProvider_SelfMoveNeverLinks(t *testing.T) {
 	p, err := f.s.GetProjectProvider(ctx, f.project.ID, f.dst.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "agent-move", p.LinkedBy)
+}
+
+func TestLinkMoveTargetProvider_BrokerPolicyRefusesUnmanaged(t *testing.T) {
+	t.Run("unmanaged target refused under policy", func(t *testing.T) {
+		f := setupMoveFixture(t, false, func(dst *store.RuntimeBroker) {
+			dst.CreatedBy = "move-user-owner"
+			dst.AdminManaged = false
+			dst.AutoProvide = false
+		})
+		ctx := context.Background()
+		setAttachBrokerPolicyState(t, f.srv, f.s, true, true)
+		logs := captureBrokerPolicyWarnLogs(t)
+
+		mv := &reincarnationMove{SourceBrokerID: f.src.ID, TargetBrokerID: f.dst.ID, ProjectID: f.project.ID}
+		err := f.srv.linkMoveTargetProvider(ctx, mv)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), brokerPolicyOpMove+" refused")
+		assert.Contains(t, err.Error(), brokerPolicySettingKey)
+		assert.Contains(t, err.Error(), f.dst.Name)
+		_, pErr := f.s.GetProjectProvider(ctx, f.project.ID, f.dst.ID)
+		assert.ErrorIs(t, pErr, store.ErrNotFound, "no provider row may be created when policy refuses")
+		assert.Contains(t, logs.String(), "reason="+brokerPolicyDenialReason)
+		assert.Contains(t, logs.String(), "action="+brokerPolicyOpMove)
+	})
+
+	t.Run("managed embedded and auto-provide targets allowed under policy", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			setup func(b *store.RuntimeBroker)
+		}{
+			{"admin_managed", func(b *store.RuntimeBroker) {
+				b.CreatedBy = "move-user-owner"
+				b.AdminManaged = true
+				b.AutoProvide = false
+			}},
+			{"embedded", func(b *store.RuntimeBroker) {
+				b.CreatedBy = ""
+				b.AdminManaged = false
+				b.AutoProvide = false
+			}},
+			{"auto_provide", func(b *store.RuntimeBroker) {
+				b.CreatedBy = "move-user-owner"
+				b.AdminManaged = false
+				b.AutoProvide = true
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := setupMoveFixture(t, false, tc.setup)
+				ctx := context.Background()
+				setAttachBrokerPolicyState(t, f.srv, f.s, true, true)
+
+				mv := &reincarnationMove{SourceBrokerID: f.src.ID, TargetBrokerID: f.dst.ID, ProjectID: f.project.ID}
+				require.NoError(t, f.srv.linkMoveTargetProvider(ctx, mv))
+				p, err := f.s.GetProjectProvider(ctx, f.project.ID, f.dst.ID)
+				require.NoError(t, err)
+				assert.Equal(t, "agent-move", p.LinkedBy)
+			})
+		}
+	})
+
+	t.Run("policy off or experiment off allows unmanaged target", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			expOn    bool
+			policyOn bool
+		}{
+			{"experiment on policy off", true, false},
+			{"experiment off policy on", false, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := setupMoveFixture(t, false, func(dst *store.RuntimeBroker) {
+					dst.CreatedBy = "move-user-owner"
+					dst.AdminManaged = false
+					dst.AutoProvide = false
+				})
+				ctx := context.Background()
+				setAttachBrokerPolicyState(t, f.srv, f.s, tc.expOn, tc.policyOn)
+
+				mv := &reincarnationMove{SourceBrokerID: f.src.ID, TargetBrokerID: f.dst.ID, ProjectID: f.project.ID}
+				require.NoError(t, f.srv.linkMoveTargetProvider(ctx, mv))
+				p, err := f.s.GetProjectProvider(ctx, f.project.ID, f.dst.ID)
+				require.NoError(t, err)
+				assert.Equal(t, "agent-move", p.LinkedBy)
+			})
+		}
+	})
 }
 
 // The worker re-checks eligibility before its first side effect: when the
@@ -506,6 +595,17 @@ func (m *moveFaultStore) UpdateAgent(ctx context.Context, a *store.Agent) error 
 		}
 	}
 	return m.Store.UpdateAgent(ctx, a)
+}
+
+func (m *moveFaultStore) WithTx(ctx context.Context, fn func(tx store.Store) error) error {
+	return m.Store.WithTx(ctx, func(tx store.Store) error {
+		return fn(&moveFaultStore{
+			Store:          tx,
+			failUpdate:     m.failUpdate,
+			failAdvance:    m.failAdvance,
+			addProviderErr: m.addProviderErr,
+		})
+	})
 }
 
 func (m *moveFaultStore) TryAdvanceAgentReincarnation(ctx context.Context, rec *store.AgentReincarnation, expect string, olderThan time.Time) (bool, error) {
@@ -709,25 +809,53 @@ func TestCleanUpMoveSource_SkipsWithoutRunID(t *testing.T) {
 	assert.Empty(t, deletes)
 }
 
-// F-2: when the stale sweep fails a move's record, the reservation follows
-// the agent's current broker and the source cleanup is recorded as
-// skipped:interrupted.
+// F-2: when the stale sweep fails a move's record, a move interrupted in
+// provisioning rolls back to the source broker (with its reservation), while a
+// move interrupted in starting stays on the target (with its reservation); both
+// record source cleanup as skipped:interrupted.
 func TestSweepFailedMove_ReconcilesReservation(t *testing.T) {
-	for _, onTarget := range []bool{false, true} {
-		t.Run(fmt.Sprintf("agent on target=%t", onTarget), func(t *testing.T) {
+	cases := []struct {
+		name         string
+		recState     string
+		agentBroker  func(f *moveFixture) string
+		wantBroker   func(f *moveFixture) string
+		wantOnTarget bool
+	}{
+		{
+			name:         "provisioning on source",
+			recState:     store.AgentReincarnationStateProvisioning,
+			agentBroker:  func(f *moveFixture) string { return f.src.ID },
+			wantBroker:   func(f *moveFixture) string { return f.src.ID },
+			wantOnTarget: false,
+		},
+		{
+			name:         "provisioning on target rolls back to source",
+			recState:     store.AgentReincarnationStateProvisioning,
+			agentBroker:  func(f *moveFixture) string { return f.dst.ID },
+			wantBroker:   func(f *moveFixture) string { return f.src.ID },
+			wantOnTarget: false,
+		},
+		{
+			name:         "starting on target stays on target",
+			recState:     store.AgentReincarnationStateStarting,
+			agentBroker:  func(f *moveFixture) string { return f.dst.ID },
+			wantBroker:   func(f *moveFixture) string { return f.dst.ID },
+			wantOnTarget: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			f := setupMoveFixture(t, true, nil)
 			ctx := context.Background()
 			a, err := f.s.GetAgent(ctx, f.agent.ID)
 			require.NoError(t, err)
 			// Interrupted after the reservation moved to the target.
 			reserveBrokerSlot(t, f.s, f.dst, a.ID)
-			if onTarget {
-				a.RuntimeBrokerID = f.dst.ID
-			}
-			a.ReincarnationState = store.ReincarnationStateProvisioning
+			a.RuntimeBrokerID = tc.agentBroker(f)
+			a.ReincarnationState = tc.recState
 			require.NoError(t, f.s.UpdateAgent(ctx, a))
 			rec := &store.AgentReincarnation{
-				AgentID: a.ID, FromGeneration: 1, ToGeneration: 2, State: store.AgentReincarnationStateProvisioning,
+				AgentID: a.ID, FromGeneration: 1, ToGeneration: 2, State: tc.recState,
 				PreviousAppliedConfig: a.AppliedConfig, SourceBrokerID: f.src.ID, TargetBrokerID: f.dst.ID,
 			}
 			require.NoError(t, f.s.CreateAgentReincarnation(ctx, rec))
@@ -739,7 +867,11 @@ func TestSweepFailedMove_ReconcilesReservation(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, store.AgentReincarnationStateFailed, got.State)
 			assert.Equal(t, sourceCleanupSkippedInterrupted, got.SourceCleanup)
-			if onTarget {
+
+			gotAgent, err := f.s.GetAgent(ctx, a.ID)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantBroker(f), gotAgent.RuntimeBrokerID)
+			if tc.wantOnTarget {
 				assert.EqualValues(t, 1, brokerReservationCount(t, f.s, f.dst.ID), "the reservation stays with the agent on the target")
 				assert.EqualValues(t, 0, brokerReservationCount(t, f.s, f.src.ID))
 			} else {
@@ -963,19 +1095,19 @@ func TestReincarnateMove_SessionUserReRecordsEdge(t *testing.T) {
 	assertEdgeReRecordedTo(t, f, user, old)
 }
 
-// A rolled-back move that changed the role keeps the authority re-recorded
-// at the claim: the edge stays the requesting user's (the re-record is not
-// part of the rollback).
-func TestReincarnateMove_SessionUserRollbackKeepsUserEdge(t *testing.T) {
+// A rolled-back move that changed the role restores the agent's prior
+// delegation edge atomically with the reverted configuration
+// (ptone/scion#3502).
+func TestReincarnateMove_SessionUserRollbackRestoresPriorEdge(t *testing.T) {
 	f := setupMoveFixture(t, true, func(dst *store.RuntimeBroker) { dst.AutoProvide = true })
 	prepareMoveWorkerFixture(t, f)
 	f.disp.moveProvisionErr = errors.New("broker returned 409")
 
-	user, old, r := moveBySessionUser(t, f, AgentRoleReadOnly)
+	_, old, r := moveBySessionUser(t, f, AgentRoleReadOnly)
 	a, err := f.s.GetAgent(context.Background(), f.agent.ID)
 	require.NoError(t, err)
 	assertRolledBackToSource(t, f, r, a)
-	assertEdgeReRecordedTo(t, f, user, old)
+	assertEdgeRestoredToPrior(t, f.s, f.agent.ID, r.ID, old, store.EdgeDeactivationReincarnateFailed)
 }
 
 // A move by another principal that keeps the role keeps the agent's edge,

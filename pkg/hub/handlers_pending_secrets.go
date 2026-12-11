@@ -185,10 +185,24 @@ func (s *Server) agentWritePendingUserSecret(w http.ResponseWriter, r *http.Requ
 	existing, err := s.secretBackend.GetMeta(ctx, key, store.ScopeUser, ownerID)
 	switch {
 	case err == nil:
+		if existing.SecretType == store.SecretTypeInternal {
+			writeError(w, http.StatusConflict, ErrCodeInternalSecret,
+				"internal secrets cannot be modified or deleted through the secrets API", nil)
+			return
+		}
 		replacesID, replacesVersion = existing.ID, existing.Version
 	case errors.Is(err, store.ErrNotFound):
+		if s.refuseInternalSecretMutation(w, ctx, key, store.ScopeUser, ownerID) {
+			return
+		}
 	default:
 		writeErrorFromErr(w, err, "")
+		return
+	}
+	if rejectWebhookEndpointReservedSecretWrite(w, key) {
+		return
+	}
+	if rejectJiraReservedSecretWrite(w, key) {
 		return
 	}
 
@@ -545,6 +559,11 @@ func (s *Server) ownPendingSecret(w http.ResponseWriter, ctx context.Context, ow
 func (s *Server) approvePendingSecret(w http.ResponseWriter, r *http.Request, ownerID, id string) {
 	ctx := r.Context()
 
+	p, ok := s.ownPendingSecret(w, ctx, ownerID, id)
+	if !ok {
+		return
+	}
+
 	var req ApprovePendingSecretRequest
 	if r.ContentLength != 0 {
 		r.Body = http.MaxBytesReader(w, r.Body, 4*1024)
@@ -553,9 +572,13 @@ func (s *Server) approvePendingSecret(w http.ResponseWriter, r *http.Request, ow
 			return
 		}
 	}
-
-	p, ok := s.ownPendingSecret(w, ctx, ownerID, id)
-	if !ok {
+	if s.refuseInternalSecretMutation(w, ctx, p.Key, store.ScopeUser, ownerID) {
+		return
+	}
+	if rejectWebhookEndpointReservedSecretWrite(w, p.Key) {
+		return
+	}
+	if rejectJiraReservedSecretWrite(w, p.Key) {
 		return
 	}
 
@@ -568,6 +591,17 @@ func (s *Server) approvePendingSecret(w http.ResponseWriter, r *http.Request, ow
 			return
 		}
 		allowProgeny = *req.AllowProgeny
+	}
+
+	if p.SecretType != store.SecretTypeEnvironment && p.SecretType != store.SecretTypeFile && p.SecretType != "" {
+		ValidationError(w, "pending secrets only support environment and file types", map[string]interface{}{
+			"field": "type",
+			"value": p.SecretType,
+		})
+		return
+	}
+	if !s.validateReservedTelemetrySecret(w, store.ScopeUser, p.Key, p.SecretType, p.Target) {
+		return
 	}
 
 	// Read the held value before claiming the row, so a read failure
@@ -637,6 +671,7 @@ func (s *Server) approvePendingSecret(w http.ResponseWriter, r *http.Request, ow
 	approved := *claimed
 	approved.AllowProgeny = allowProgeny
 	s.auditPendingSecret(ctx, PendingSecretEventApprove, &approved, PendingSecretActorUser, ownerID, "")
+	s.publishInboxHint(ctx, ownerID, InboxHint{Category: InboxCategoryPendingSecrets})
 
 	writeJSON(w, http.StatusOK, PendingSecretDecisionResponse{
 		ID:    claimed.ID,
@@ -680,6 +715,7 @@ func (s *Server) rejectPendingSecret(w http.ResponseWriter, r *http.Request, own
 	}
 	s.dropPendingValues(ctx, []string{p.ValueRef})
 	s.auditPendingSecret(ctx, PendingSecretEventReject, p, PendingSecretActorUser, ownerID, "")
+	s.publishInboxHint(ctx, ownerID, InboxHint{Category: InboxCategoryPendingSecrets})
 	writeJSON(w, http.StatusOK, PendingSecretDecisionResponse{
 		ID:    p.ID,
 		Key:   p.Key,

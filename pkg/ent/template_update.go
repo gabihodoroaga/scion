@@ -438,6 +438,66 @@ func (_u *TemplateUpdate) ClearSourceURL() *TemplateUpdate {
 	return _u
 }
 
+// SetSourceCommit sets the "source_commit" field.
+func (_u *TemplateUpdate) SetSourceCommit(v string) *TemplateUpdate {
+	_u.mutation.SetSourceCommit(v)
+	return _u
+}
+
+// SetNillableSourceCommit sets the "source_commit" field if the given value is not nil.
+func (_u *TemplateUpdate) SetNillableSourceCommit(v *string) *TemplateUpdate {
+	if v != nil {
+		_u.SetSourceCommit(*v)
+	}
+	return _u
+}
+
+// ClearSourceCommit clears the value of the "source_commit" field.
+func (_u *TemplateUpdate) ClearSourceCommit() *TemplateUpdate {
+	_u.mutation.ClearSourceCommit()
+	return _u
+}
+
+// SetManagedBy sets the "managed_by" field.
+func (_u *TemplateUpdate) SetManagedBy(v string) *TemplateUpdate {
+	_u.mutation.SetManagedBy(v)
+	return _u
+}
+
+// SetNillableManagedBy sets the "managed_by" field if the given value is not nil.
+func (_u *TemplateUpdate) SetNillableManagedBy(v *string) *TemplateUpdate {
+	if v != nil {
+		_u.SetManagedBy(*v)
+	}
+	return _u
+}
+
+// ClearManagedBy clears the value of the "managed_by" field.
+func (_u *TemplateUpdate) ClearManagedBy() *TemplateUpdate {
+	_u.mutation.ClearManagedBy()
+	return _u
+}
+
+// SetAppSlug sets the "app_slug" field.
+func (_u *TemplateUpdate) SetAppSlug(v string) *TemplateUpdate {
+	_u.mutation.SetAppSlug(v)
+	return _u
+}
+
+// SetNillableAppSlug sets the "app_slug" field if the given value is not nil.
+func (_u *TemplateUpdate) SetNillableAppSlug(v *string) *TemplateUpdate {
+	if v != nil {
+		_u.SetAppSlug(*v)
+	}
+	return _u
+}
+
+// ClearAppSlug clears the value of the "app_slug" field.
+func (_u *TemplateUpdate) ClearAppSlug() *TemplateUpdate {
+	_u.mutation.ClearAppSlug()
+	return _u
+}
+
 // SetUpdated sets the "updated" field.
 func (_u *TemplateUpdate) SetUpdated(v time.Time) *TemplateUpdate {
 	_u.mutation.SetUpdated(v)
@@ -633,6 +693,24 @@ func (_u *TemplateUpdate) sqlSave(ctx context.Context) (_node int, err error) {
 	}
 	if _u.mutation.SourceURLCleared() {
 		_spec.ClearField(template.FieldSourceURL, field.TypeString)
+	}
+	if value, ok := _u.mutation.SourceCommit(); ok {
+		_spec.SetField(template.FieldSourceCommit, field.TypeString, value)
+	}
+	if _u.mutation.SourceCommitCleared() {
+		_spec.ClearField(template.FieldSourceCommit, field.TypeString)
+	}
+	if value, ok := _u.mutation.ManagedBy(); ok {
+		_spec.SetField(template.FieldManagedBy, field.TypeString, value)
+	}
+	if _u.mutation.ManagedByCleared() {
+		_spec.ClearField(template.FieldManagedBy, field.TypeString)
+	}
+	if value, ok := _u.mutation.AppSlug(); ok {
+		_spec.SetField(template.FieldAppSlug, field.TypeString, value)
+	}
+	if _u.mutation.AppSlugCleared() {
+		_spec.ClearField(template.FieldAppSlug, field.TypeString)
 	}
 	if value, ok := _u.mutation.Updated(); ok {
 		_spec.SetField(template.FieldUpdated, field.TypeTime, value)
@@ -1067,6 +1145,66 @@ func (_u *TemplateUpdateOne) ClearSourceURL() *TemplateUpdateOne {
 	return _u
 }
 
+// SetSourceCommit sets the "source_commit" field.
+func (_u *TemplateUpdateOne) SetSourceCommit(v string) *TemplateUpdateOne {
+	_u.mutation.SetSourceCommit(v)
+	return _u
+}
+
+// SetNillableSourceCommit sets the "source_commit" field if the given value is not nil.
+func (_u *TemplateUpdateOne) SetNillableSourceCommit(v *string) *TemplateUpdateOne {
+	if v != nil {
+		_u.SetSourceCommit(*v)
+	}
+	return _u
+}
+
+// ClearSourceCommit clears the value of the "source_commit" field.
+func (_u *TemplateUpdateOne) ClearSourceCommit() *TemplateUpdateOne {
+	_u.mutation.ClearSourceCommit()
+	return _u
+}
+
+// SetManagedBy sets the "managed_by" field.
+func (_u *TemplateUpdateOne) SetManagedBy(v string) *TemplateUpdateOne {
+	_u.mutation.SetManagedBy(v)
+	return _u
+}
+
+// SetNillableManagedBy sets the "managed_by" field if the given value is not nil.
+func (_u *TemplateUpdateOne) SetNillableManagedBy(v *string) *TemplateUpdateOne {
+	if v != nil {
+		_u.SetManagedBy(*v)
+	}
+	return _u
+}
+
+// ClearManagedBy clears the value of the "managed_by" field.
+func (_u *TemplateUpdateOne) ClearManagedBy() *TemplateUpdateOne {
+	_u.mutation.ClearManagedBy()
+	return _u
+}
+
+// SetAppSlug sets the "app_slug" field.
+func (_u *TemplateUpdateOne) SetAppSlug(v string) *TemplateUpdateOne {
+	_u.mutation.SetAppSlug(v)
+	return _u
+}
+
+// SetNillableAppSlug sets the "app_slug" field if the given value is not nil.
+func (_u *TemplateUpdateOne) SetNillableAppSlug(v *string) *TemplateUpdateOne {
+	if v != nil {
+		_u.SetAppSlug(*v)
+	}
+	return _u
+}
+
+// ClearAppSlug clears the value of the "app_slug" field.
+func (_u *TemplateUpdateOne) ClearAppSlug() *TemplateUpdateOne {
+	_u.mutation.ClearAppSlug()
+	return _u
+}
+
 // SetUpdated sets the "updated" field.
 func (_u *TemplateUpdateOne) SetUpdated(v time.Time) *TemplateUpdateOne {
 	_u.mutation.SetUpdated(v)
@@ -1292,6 +1430,24 @@ func (_u *TemplateUpdateOne) sqlSave(ctx context.Context) (_node *Template, err 
 	}
 	if _u.mutation.SourceURLCleared() {
 		_spec.ClearField(template.FieldSourceURL, field.TypeString)
+	}
+	if value, ok := _u.mutation.SourceCommit(); ok {
+		_spec.SetField(template.FieldSourceCommit, field.TypeString, value)
+	}
+	if _u.mutation.SourceCommitCleared() {
+		_spec.ClearField(template.FieldSourceCommit, field.TypeString)
+	}
+	if value, ok := _u.mutation.ManagedBy(); ok {
+		_spec.SetField(template.FieldManagedBy, field.TypeString, value)
+	}
+	if _u.mutation.ManagedByCleared() {
+		_spec.ClearField(template.FieldManagedBy, field.TypeString)
+	}
+	if value, ok := _u.mutation.AppSlug(); ok {
+		_spec.SetField(template.FieldAppSlug, field.TypeString, value)
+	}
+	if _u.mutation.AppSlugCleared() {
+		_spec.ClearField(template.FieldAppSlug, field.TypeString)
 	}
 	if value, ok := _u.mutation.Updated(); ok {
 		_spec.SetField(template.FieldUpdated, field.TypeTime, value)

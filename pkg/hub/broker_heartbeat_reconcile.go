@@ -399,10 +399,48 @@ func (t *lifecycleOpTracker) active(agentID string) bool {
 	return t.inFlight[agentID] > 0
 }
 
+// tryBegin marks agentID as having a lifecycle operation in flight when none is
+// already active, returning (end, true); if an operation is already active, it
+// leaves inFlight unchanged and returns (nil, false). Safe to call with an
+// empty ID (returns a no-op end and true).
+func (t *lifecycleOpTracker) tryBegin(agentID string) (func(), bool) {
+	if agentID == "" {
+		return func() {}, true
+	}
+	t.mu.Lock()
+	if t.inFlight[agentID] > 0 {
+		t.mu.Unlock()
+		return nil, false
+	}
+	if t.inFlight == nil {
+		t.inFlight = make(map[string]int)
+	}
+	t.inFlight[agentID] = 1
+	t.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			if t.inFlight[agentID] <= 1 {
+				delete(t.inFlight, agentID)
+			} else {
+				t.inFlight[agentID]--
+			}
+		})
+	}, true
+}
+
 // beginLifecycleOp marks a lifecycle dispatch for agentID as in flight; call
 // the returned function when the dispatch and its status write are done.
 func (s *Server) beginLifecycleOp(agentID string) func() {
 	return s.lifecycleOps.begin(agentID)
+}
+
+// tryBeginLifecycleOp starts a lifecycle operation for agentID only when none
+// is already in flight on this server.
+func (s *Server) tryBeginLifecycleOp(agentID string) (func(), bool) {
+	return s.lifecycleOps.tryBegin(agentID)
 }
 
 // missingAgentGrace returns the configured grace period, applying the
@@ -442,6 +480,10 @@ type heartbeatReport struct {
 	startsErr    error
 	// Agents with a queued stop dispatch, read with the starts.
 	stops map[string]bool
+
+	// orphanCandidates are the entries the runtime orphan report
+	// classifies (runtime_orphans.go).
+	orphanCandidates []runtimeOrphanCandidate
 }
 
 func newHeartbeatReport() *heartbeatReport {
@@ -574,7 +616,10 @@ func (s *Server) reconcileMissingAgents(ctx context.Context, brokerID string, pr
 		if report.present[a.ID] || report.unresolvedSlugs[a.Slug] {
 			continue
 		}
-		if reincarnationInFlight(a) || s.lifecycleOps.active(a.ID) {
+		if reincarnationInFlight(a) || s.lifecycleOps.active(a.ID) ||
+			a.DeletionState == store.DeletionStateDeleting ||
+			a.DeletionState == store.DeletionStateFinalizing ||
+			a.DeletionState == store.DeletionStateHeld {
 			continue
 		}
 		target := reconcileTarget(a, hb, flat)
@@ -633,8 +678,9 @@ func (s *Server) reconcileMissingAgents(ctx context.Context, brokerID string, pr
 			"broker_id", brokerID, "agent_id", a.ID, "agent", a.Slug, "project_id", a.ProjectID,
 			"previous_activity", a.Activity, "missing_since", firstSeen[a.ID], "last_seen", a.LastSeen,
 			"exit_reason", updated.ExitReason)
-		s.reconcileBrokerQuotaOnPhaseChange(ctx, updated, a.Phase, updated.Phase)
-		s.reconcileProjectQuotaOnPhaseChange(ctx, updated, a.Phase, updated.Phase)
+		s.reconcileBrokerQuotaAfterPhaseWrite(ctx, updated, a.Phase, updated.Phase)
+		s.reconcileProjectQuotaAfterPhaseWrite(ctx, updated, a.Phase, updated.Phase)
+		s.expireHeldMessagesForAgent(ctx, updated.ID, holdFailReasonAgentStopped)
 		s.events.PublishAgentStatus(ctx, updated)
 		if updated.Phase == string(state.PhaseHalted) {
 			// This write halted the agent; the CAS would otherwise have
@@ -682,7 +728,10 @@ func (s *Server) reconcileExecAgentNotFound(ctx context.Context, observed *store
 	if observed == nil || observed.Phase != string(state.PhaseRunning) || observed.RuntimeBrokerID == "" {
 		return
 	}
-	if reincarnationInFlight(observed) || s.lifecycleOps.active(observed.ID) {
+	if reincarnationInFlight(observed) || s.lifecycleOps.active(observed.ID) ||
+		observed.DeletionState == store.DeletionStateDeleting ||
+		observed.DeletionState == store.DeletionStateFinalizing ||
+		observed.DeletionState == store.DeletionStateHeld {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), execReconcileTimeout)
@@ -715,7 +764,8 @@ func (s *Server) reconcileExecAgentNotFound(ctx context.Context, observed *store
 	log.Warn("exec reconcile: broker reported no container for running agent, marked error",
 		"previous_activity", observed.Activity, "last_seen", observed.LastSeen,
 		"exit_reason", updated.ExitReason)
-	s.reconcileBrokerQuotaOnPhaseChange(ctx, updated, string(state.PhaseRunning), updated.Phase)
-	s.reconcileProjectQuotaOnPhaseChange(ctx, updated, string(state.PhaseRunning), updated.Phase)
+	s.reconcileBrokerQuotaAfterPhaseWrite(ctx, updated, string(state.PhaseRunning), updated.Phase)
+	s.reconcileProjectQuotaAfterPhaseWrite(ctx, updated, string(state.PhaseRunning), updated.Phase)
+	s.expireHeldMessagesForAgent(ctx, updated.ID, holdFailReasonAgentStopped)
 	s.events.PublishAgentStatus(ctx, updated)
 }

@@ -45,12 +45,13 @@ import (
 // not the agent user). It records every command.
 type inboxRuntime struct {
 	scionrt.Runtime
-	name    string
-	home    string
-	mu      sync.Mutex
-	cmds    [][]string
-	stdins  []int
-	failAll error
+	name     string
+	execUser string
+	home     string
+	mu       sync.Mutex
+	cmds     [][]string
+	stdins   []int
+	failAll  error
 	// truncate, when set, cuts the stdin of every exec to that many bytes.
 	truncate int
 	hook     func(cmd []string) error
@@ -59,6 +60,13 @@ type inboxRuntime struct {
 }
 
 func (r *inboxRuntime) Name() string { return r.name }
+
+func (r *inboxRuntime) ExecUser() string {
+	if r.execUser != "" {
+		return r.execUser
+	}
+	return inboxAgentUser
+}
 
 func (r *inboxRuntime) ExecWithStdin(ctx context.Context, _ string, cmd []string, stdin io.Reader) (string, error) {
 	data, _ := io.ReadAll(stdin)
@@ -105,6 +113,15 @@ type fakeFetcher struct {
 	fetched []string
 }
 
+func (f *fakeFetcher) setBody(path string, content []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.bodies == nil {
+		f.bodies = map[string][]byte{}
+	}
+	f.bodies[path] = content
+}
+
 func (f *fakeFetcher) FetchAttachmentDelivery(ctx context.Context, path string) (io.ReadCloser, error) {
 	f.mu.Lock()
 	f.fetched = append(f.fetched, path)
@@ -116,7 +133,9 @@ func (f *fakeFetcher) FetchAttachmentDelivery(ctx context.Context, path string) 
 			return nil, ctx.Err()
 		}
 	}
+	f.mu.Lock()
 	b, ok := f.bodies[path]
+	f.mu.Unlock()
 	if !ok {
 		return nil, errors.New("refused")
 	}
@@ -137,10 +156,7 @@ func inboxServer(t *testing.T) *Server {
 func wireFor(f *fakeFetcher, msgID, name string, content []byte) messages.WireAttachment {
 	sum := sha256.Sum256(content)
 	path := "/api/v1/attachment-deliveries/" + uuid.NewString()
-	if f.bodies == nil {
-		f.bodies = map[string][]byte{}
-	}
-	f.bodies[path] = content
+	f.setBody(path, content)
 	return messages.WireAttachment{ID: uuid.NewString(), Name: name, Size: int64(len(content)),
 		SHA256: hex.EncodeToString(sum[:]), Path: "~/.scion/inbox/" + msgID + "/" + name, URL: path}
 }
@@ -214,7 +230,7 @@ func TestInboxWriter_HashMismatchNotWritten(t *testing.T) {
 	f := &fakeFetcher{}
 	msgID := uuid.NewString()
 	w := wireFor(f, msgID, "a.txt", []byte("alpha"))
-	f.bodies[w.URL] = []byte("ALPHA") // same size, other bytes
+	f.setBody(w.URL, []byte("ALPHA")) // same size, other bytes
 	d := startWith(s, f, msgID, w)
 	text := d.BeforeText(context.Background(), rt, "c1")
 	require.Contains(t, text, "Attachment not delivered: ~/.scion/inbox/"+msgID+"/a.txt (5 bytes): failed verification")
@@ -228,7 +244,7 @@ func TestInboxWriter_SizeMismatchNotWritten(t *testing.T) {
 	f := &fakeFetcher{}
 	msgID := uuid.NewString()
 	w := wireFor(f, msgID, "a.txt", []byte("alpha"))
-	f.bodies[w.URL] = []byte("alpha and more")
+	f.setBody(w.URL, []byte("alpha and more"))
 	d := startWith(s, f, msgID, w)
 	require.Contains(t, d.BeforeText(context.Background(), rt, "c1"), "failed verification")
 	_, err := os.Stat(filepath.Join(rt.home, ".scion", "inbox", msgID))
@@ -347,7 +363,7 @@ func TestInboxWriter_TwoBufferedMessages(t *testing.T) {
 	f := &fakeFetcher{}
 	m1, m2 := uuid.NewString(), uuid.NewString()
 	bad := wireFor(f, m2, "b.txt", []byte("beta"))
-	f.bodies[bad.URL] = []byte("BETA")
+	f.setBody(bad.URL, []byte("BETA"))
 	d1 := startWith(s, f, m1, wireFor(f, m1, "a.txt", []byte("alpha")))
 	d2 := startWith(s, f, m2, bad, wireFor(f, m2, "c.txt", []byte("gamma")))
 	require.Empty(t, d1.BeforeText(context.Background(), rt, "c1"))
@@ -540,6 +556,63 @@ func TestInboxCommand_SandboxVector(t *testing.T) {
 	require.Len(t, other, 6)
 	require.Equal(t, "exec-as-user", other[3])
 	require.Equal(t, "scion", other[4])
+}
+
+// emptyExecUserRuntime is a minimal Runtime stub whose ExecUser() returns ""
+// to exercise inboxCommand's fail-safe fallback to inboxAgentUser ("scion").
+type emptyExecUserRuntime struct {
+	scionrt.Runtime
+}
+
+func (emptyExecUserRuntime) Name() string     { return "docker" }
+func (emptyExecUserRuntime) ExecUser() string { return "" }
+
+// TestInboxCommand_PodmanSingleUID: in single-UID rootless Podman mode
+// (ExecUser() == "root"), inboxCommand must not wrap in ExecAsUserCmd("scion")
+// because the scion UID is unmapped in the user namespace; rootful,
+// multi-UID rootless Podman, and an empty ExecUser() fallback all keep the
+// ExecAsUserCmd("scion") wrapper.
+func TestInboxCommand_PodmanSingleUID(t *testing.T) {
+	singleUID := &scionrt.PodmanRuntime{Rootless: true, SingleUID: true}
+	cmd := inboxCommand(singleUID, inboxWriteScript, "m1", "r1")
+	require.Equal(t, []string{"/bin/sh", "-c", inboxWriteScript, "scion-inbox", "m1", "r1"}, cmd)
+
+	for _, tc := range []struct {
+		name string
+		rt   scionrt.Runtime
+	}{
+		{name: "rootful", rt: &scionrt.PodmanRuntime{Rootless: false, SingleUID: false}},
+		{name: "rootless multi-UID", rt: &scionrt.PodmanRuntime{Rootless: true, SingleUID: false}},
+		{name: "empty ExecUser fallback", rt: emptyExecUserRuntime{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := inboxCommand(tc.rt, inboxWriteScript, "m1", "r1")
+			require.Len(t, got, 6)
+			require.Equal(t, "exec-as-user", got[3])
+			require.Equal(t, "scion", got[4])
+		})
+	}
+}
+
+// TestInboxWriter_RootlessSingleUIDRunsDirectly: when the runtime's ExecUser
+// is "root" (single-UID rootless Podman), attachment delivery executes the
+// inbox script directly without ExecAsUserCmd and still writes the files.
+func TestInboxWriter_RootlessSingleUIDRunsDirectly(t *testing.T) {
+	s := inboxServer(t)
+	rt := newInboxRuntime(t, "podman")
+	rt.execUser = "root"
+	f := &fakeFetcher{}
+	msgID := uuid.NewString()
+	require.Empty(t, deliver(t, s, f, rt, msgID, wireFor(f, msgID, "a.txt", []byte("alpha"))))
+	require.Equal(t, "alpha", readInbox(t, rt.home, msgID, "a.txt"))
+	cmds := rt.commands()
+	require.NotEmpty(t, cmds)
+	for _, c := range cmds {
+		require.GreaterOrEqual(t, len(c), 4)
+		require.Equal(t, "/bin/sh", c[0])
+		require.Equal(t, "-c", c[1])
+		require.Equal(t, "scion-inbox", c[3])
+	}
 }
 
 // TestInboxSpool_PrivateWithoutStateDir: without a state directory the

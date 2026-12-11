@@ -95,17 +95,34 @@ var hubProfileAllowed = map[string]bool{
 	// hub.test-identity.delegate is deliberately absent: the delegation
 	// routes take a human session, which a profile never uses.
 
-	// Agent commands (X3b): they act on a project on the target hub named
-	// with --project, through the profile client only
-	// (hub_profile_agents.go). message is deliberately absent: it names
-	// the sender from this agent's own identity on its own hub.
-	"create": true,
-	"start":  true,
-	"list":   true,
-	"stop":   true,
-	"delete": true,
-	"look":   true,
-	"logs":   true,
+	// Agent commands (X3b, ptone/scion#7223): they act on a project on the
+	// target hub named with --project, through the profile client only
+	// (hub_profile_agents.go). Under a profile, message acts as the --as
+	// user test identity (never SCION_AGENT_NAME) and refuses local
+	// attachments and agent-only prompt flags; message subcommands
+	// (channels, get, status) stay out.
+	"create":  true,
+	"start":   true,
+	"resume":  true,
+	"list":    true,
+	"stop":    true,
+	"suspend": true,
+	"delete":  true,
+	"look":    true,
+	"logs":    true,
+	"message": true,
+
+	// Project service accounts (ptone/scion#8301): act on a project on the
+	// target hub named with --project, through the profile client only
+	// (hub_project_resolver.go).
+	"project":                         true,
+	"project.service-accounts":        true,
+	"project.service-accounts.add":    true,
+	"project.service-accounts.list":   true,
+	"project.service-accounts.show":   true,
+	"project.service-accounts.remove": true,
+	"project.service-accounts.verify": true,
+	"project.service-accounts.mint":   true,
 }
 
 // hubProfileNoSession are the allowed commands that manage profiles
@@ -193,7 +210,7 @@ func checkHubProfileGate(cmd *cobra.Command, mode CLIMode) error {
 		return err
 	}
 	if !hubProfileAllowed[path] {
-		return fmt.Errorf("'%s' is not available with a hub profile (%q): with a profile selected, only the target-hub commands run (hub status, hub profile, hub test-identity except delegate, hub projects, artifact publish/get/versions/delete, and create, start, list, stop, delete, look and logs with --project); unset %s or drop --hub-profile to use it", cmd.CommandPath(), hubProfileName(), hubprofile.EnvHubProfile)
+		return fmt.Errorf("'%s' is not available with a hub profile (%q): with a profile selected, only the target-hub commands run (hub status, hub profile, hub test-identity except delegate, hub projects, artifact publish/get/versions/delete, project service-accounts, and create, start, resume, list, stop, suspend, delete, look, logs and message with --project); unset %s or drop --hub-profile to use it", cmd.CommandPath(), hubProfileName(), hubprofile.EnvHubProfile)
 	}
 	if hubEndpoint != "" {
 		return errors.New("--hub cannot be used with a hub profile: the profile names the hub")
@@ -210,14 +227,17 @@ func checkHubProfileGate(cmd *cobra.Command, mode CLIMode) error {
 }
 
 // profileFlagIsOurs reports whether name on cmd is the profile flag of the
-// hub or artifact tree or of an agent command that runs with a profile
-// (not a same-named local flag) and was given.
+// hub, artifact, or project service-accounts tree or of an agent command that
+// runs with a profile (not a same-named local flag) and was given.
 func profileFlagIsOurs(cmd *cobra.Command, name string) bool {
 	f := cmd.Flags().Lookup(name)
 	if f == nil || !f.Changed {
 		return false
 	}
-	return f == hubCmd.PersistentFlags().Lookup(name) || f == artifactCmd.PersistentFlags().Lookup(name) || hubProfileAgentFlags[f]
+	return f == hubCmd.PersistentFlags().Lookup(name) ||
+		f == artifactCmd.PersistentFlags().Lookup(name) ||
+		f == projectServiceAccountsCmd.PersistentFlags().Lookup(name) ||
+		hubProfileAgentFlags[f]
 }
 
 // checkProfileNotOwnHub loads a profile and refuses it when its endpoint is
@@ -377,15 +397,15 @@ var (
 	hubProfileAddDelegations []string
 	hubProfileAddReplace     bool
 	hubProfileRemoveCache    bool
-	hubProfileJSON           bool
 )
 
 func init() {
 	rootCmd.PersistentFlags().StringVar(&hubProfileFlag, "hub-profile", "", "Target-hub profile to use (overrides SCION_HUB_PROFILE); see 'scion hub profile'")
 	// --as and --run apply only with a hub profile, and only to the command
-	// trees a profile can use (hub and artifact here; the agent commands in
-	// hub_profile_agents.go), so they do not appear on unrelated commands.
-	for _, c := range []*cobra.Command{hubCmd, artifactCmd} {
+	// trees a profile can use (hub, artifact, and project service-accounts here;
+	// the agent commands in hub_profile_agents.go), so they do not appear on
+	// unrelated commands.
+	for _, c := range []*cobra.Command{hubCmd, artifactCmd, projectServiceAccountsCmd} {
 		c.PersistentFlags().StringVar(&hubProfileAs, "as", "", "Only with a hub profile: act as this cached test identity of the run")
 		c.PersistentFlags().StringVar(&hubProfileRun, "run", "", "Only with a hub profile: the run label of cached test identities (overrides SCION_HUB_RUN)")
 	}
@@ -404,8 +424,6 @@ func init() {
 	f.BoolVar(&hubProfileAddReplace, "replace", false, "Replace an existing profile of the same name")
 	_ = hubProfileAddCmd.MarkFlagRequired("endpoint")
 
-	hubProfileListCmd.Flags().BoolVar(&hubProfileJSON, "json", false, "Output in JSON format")
-	hubProfileShowCmd.Flags().BoolVar(&hubProfileJSON, "json", false, "Output in JSON format")
 	hubProfileRemoveCmd.Flags().BoolVar(&hubProfileRemoveCache, "remove-cache", false, "Also delete the profile's cached runs")
 }
 
@@ -468,7 +486,7 @@ func runHubProfileList(cmd *cobra.Command, _ []string) error {
 		}
 		profiles = append(profiles, p)
 	}
-	if hubProfileJSON {
+	if isJSONOutput() {
 		if profiles == nil {
 			profiles = []*hubprofile.Profile{}
 		}
@@ -506,7 +524,7 @@ func runHubProfileShow(cmd *cobra.Command, args []string) error {
 		runs = []string{}
 	}
 	out := cmd.OutOrStdout()
-	if hubProfileJSON {
+	if isJSONOutput() {
 		return writeJSONTo(out, map[string]any{"profile": p, "runs": runs})
 	}
 	_, _ = fmt.Fprintf(out, "Profile:            %s\n", p.Name)

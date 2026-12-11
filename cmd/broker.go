@@ -15,9 +15,11 @@
 package cmd
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -40,10 +42,12 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/daemon"
 	"github.com/GoogleCloudPlatform/scion/pkg/hubclient"
 	"github.com/GoogleCloudPlatform/scion/pkg/hubsync"
+	"github.com/GoogleCloudPlatform/scion/pkg/runtime"
 	"github.com/GoogleCloudPlatform/scion/pkg/runtimebroker"
 	"github.com/GoogleCloudPlatform/scion/pkg/transportauth"
 	"github.com/GoogleCloudPlatform/scion/pkg/transportauth/adcsource"
 	"github.com/GoogleCloudPlatform/scion/pkg/util"
+	"github.com/GoogleCloudPlatform/scion/pkg/util/pathcanon"
 	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
@@ -53,6 +57,7 @@ var (
 	// broker register flags
 	brokerForceRegister bool
 	brokerAutoProvide   bool
+	brokerAdminManaged  bool
 	brokerHubName       string // --name flag for hub connection name
 	brokerRegisterName  string // --broker-name flag: the broker's name on the hub
 
@@ -84,7 +89,6 @@ var (
 	brokerTransportAudience string
 
 	// broker hubs flags
-	brokerHubsJSON bool
 
 	// --port for register, deregister, status, stop and hubs. Read through
 	// resolveBrokerPort, never directly: when the flag is not set, the port
@@ -393,8 +397,6 @@ Examples:
 	RunE: runBrokerRestart,
 }
 
-var brokerStatusJSON bool
-
 func init() {
 	rootCmd.AddCommand(brokerCmd)
 	brokerCmd.AddCommand(brokerRegisterCmd)
@@ -413,7 +415,6 @@ func init() {
 	brokerRestartCmd.Flags().BoolVar(&brokerRestartDebug, "debug", false, "Enable debug logging (verbose output); when not set, as the running daemon was started")
 
 	// Status flags
-	brokerStatusCmd.Flags().BoolVar(&brokerStatusJSON, "json", false, "Output in JSON format")
 	brokerStatusCmd.Flags().StringVar(&brokerBrokerID, "broker", "", "Broker ID to query (for remote broker status)")
 
 	// Local broker port for the subcommands that talk to a running broker.
@@ -422,8 +423,9 @@ func init() {
 	}
 
 	// Register flags
-	brokerRegisterCmd.Flags().BoolVar(&brokerForceRegister, "force", false, "Force re-registration even if already registered")
+	brokerRegisterCmd.Flags().BoolVar(&brokerForceRegister, "force", false, "Force re-registration even if already registered locally or currently online on the Hub")
 	brokerRegisterCmd.Flags().BoolVar(&brokerAutoProvide, "auto-provide", false, "Automatically add as provider for new projects (requires the broker.auto_provide permission, held by super-admins)")
+	brokerRegisterCmd.Flags().BoolVar(&brokerAdminManaged, "admin-managed", false, "Register this broker as admin-managed (requires the broker.manage permission and experiment hub.admin_managed_brokers)")
 	brokerRegisterCmd.Flags().StringVar(&brokerHubName, "name", "", "Name for this hub connection (derived from endpoint if not specified)")
 	brokerRegisterCmd.Flags().StringVar(&brokerRegisterName, "broker-name", "", "Name this broker registers under on the hub, saved in the global settings (server.broker.broker_nickname) for later commands and the broker server; when not set, the saved name, else the hostname")
 	brokerRegisterCmd.Flags().StringVar(&brokerTransportMode, "transport-mode", "", "Transport auth mode: 'iap' or 'cloudrun_invoker' (overrides SCION_TRANSPORT_MODE)")
@@ -436,7 +438,6 @@ func init() {
 	brokerDeregisterCmd.Flags().BoolVar(&brokerDeregisterPurgeLocal, "purge-local", false, "After deregistering the last hub connection, also remove broker-local state (broker.log, the state directory <server.broker.state_dir>/<broker-id> (default ~/.scion/runtime-broker-state/<broker-id>), cache/templates); never settings, the hub-id file or other hubs' credentials. server.broker.state_dir is read from the settings and environment of the shell that runs it; if it cannot be resolved, nothing is removed. Skipped while the broker is running")
 
 	// Hubs flags
-	brokerHubsCmd.Flags().BoolVar(&brokerHubsJSON, "json", false, "Output in JSON format")
 
 	// Start flags
 	brokerStartCmd.Flags().BoolVar(&brokerStartForeground, "foreground", false, "Run in foreground instead of as daemon")
@@ -588,14 +589,22 @@ func runBrokerRegister(cmd *cobra.Command, args []string) error {
 		hubName = "default"
 	}
 
-	// Get or generate a stable broker UUID
+	// Get or generate a stable broker UUID and load the broker's own global
+	// settings for join profile / default_profile reporting (independent of
+	// any project .scion discovered from the working directory, ptone/scion#7311).
 	var stableBrokerID string
 	stableBrokerIDSaved := false
+	var globalSettings *config.Settings
 	if globalDirErr == nil {
-		globalSettings, gsErr := config.LoadSettings(globalDir)
-		if gsErr == nil && globalSettings.Hub != nil && globalSettings.Hub.BrokerID != "" {
-			stableBrokerID = globalSettings.Hub.BrokerID
-			stableBrokerIDSaved = true
+		gs, gsErr := config.LoadSettings(globalDir)
+		if gsErr != nil {
+			fmt.Fprintf(os.Stderr, "Warning: failed to load global settings for broker registration: %v\n", gsErr)
+		} else {
+			globalSettings = gs
+			if globalSettings.Hub != nil && globalSettings.Hub.BrokerID != "" {
+				stableBrokerID = globalSettings.Hub.BrokerID
+				stableBrokerIDSaved = true
+			}
 		}
 	}
 	if stableBrokerID == "" {
@@ -634,7 +643,9 @@ func runBrokerRegister(cmd *cobra.Command, args []string) error {
 			NameSet:       brokerNameSet,
 			KeptName:      &brokerName,
 			AutoProvide:   brokerAutoProvide,
-			Settings:      settings,
+			AdminManaged:  brokerAdminManaged,
+			Force:         brokerForceRegister,
+			Settings:      globalSettings,
 			HubName:       hubName,
 			Endpoint:      endpoint,
 		})
@@ -769,14 +780,71 @@ type brokerHubRegistration struct {
 	NameSet bool
 	// KeptName, when non-nil, is set to the name the broker is registered
 	// under: Name, or on a re-registration the name the hub kept.
-	KeptName    *string
-	AutoProvide bool
+	KeptName     *string
+	AutoProvide  bool
+	AdminManaged bool
+	// Force bypasses the Hub's online-broker re-registration guard.
+	Force bool
 	// Settings supply the broker profiles and default profile reported at
 	// join; nil reports none and leaves the hub's default profile as it is.
 	Settings *config.Settings
 	// HubName names the hub connection the credentials are saved under.
 	HubName  string
 	Endpoint string
+}
+
+// Prompt I/O seams for registerBrokerWithHub's online-broker confirmation,
+// overridden in tests.
+var (
+	brokerRegisterPromptIn  io.Reader = os.Stdin
+	brokerRegisterPromptOut io.Writer = os.Stderr
+	brokerRegisterIsTTY               = util.IsTerminal
+)
+
+type brokerOnlineConflict struct {
+	BrokerID   string
+	BrokerName string
+}
+
+func parseBrokerOnlineConflict(err error) (brokerOnlineConflict, bool) {
+	var apiErr *apiclient.APIError
+	if !errors.As(err, &apiErr) || !apiErr.IsConflict() || apiErr.Code != apiclient.ErrCodeBrokerOnline {
+		return brokerOnlineConflict{}, false
+	}
+	var c brokerOnlineConflict
+	if apiErr.Details != nil {
+		c.BrokerID, _ = apiErr.Details["brokerId"].(string)
+		c.BrokerName, _ = apiErr.Details["brokerName"].(string)
+	}
+	return c, true
+}
+
+// confirmOnlineBrokerReregister warns that an existing online broker would be
+// taken over and asks for interactive confirmation (default No). Without a
+// terminal it fails closed with an actionable error naming --force so headless
+// runs (even with --yes) never silently disconnect a live broker.
+func confirmOnlineBrokerReregister(in io.Reader, out io.Writer, brokerName, brokerID string, isTTY bool) (bool, error) {
+	if !isTTY {
+		return false, fmt.Errorf(
+			"broker '%s' (ID: %s) is currently online on the Hub; re-registering will replace its credentials and disconnect it. Re-run with --force to take over its identity, or use --broker-name to register under a different name",
+			brokerName, brokerID,
+		)
+	}
+	_, _ = fmt.Fprintf(out, "\nWarning: broker '%s' (ID: %s) is currently online on the Hub.\n", brokerName, brokerID)
+	_, _ = fmt.Fprintln(out, "Re-registering will replace its credentials, take over its identity, and disconnect the running broker.")
+	_, _ = fmt.Fprintln(out, "To register a separate broker instead, cancel and re-run with --broker-name.")
+	_, _ = fmt.Fprint(out, "Re-register anyway? (y/N): ")
+	line, err := bufio.NewReader(in).ReadString('\n')
+	if err != nil && (line == "" || !errors.Is(err, io.EOF)) {
+		_, _ = fmt.Fprintln(out)
+		return false, fmt.Errorf("failed to read confirmation for online broker '%s' (ID: %s); re-run with --force to proceed", brokerName, brokerID)
+	}
+	switch strings.ToLower(strings.TrimSpace(line)) {
+	case "y", "yes":
+		return true, nil
+	default:
+		return false, nil
+	}
 }
 
 // registerBrokerWithHub runs the two-phase broker registration against the
@@ -794,12 +862,37 @@ func registerBrokerWithHub(ctx context.Context, client hubclient.Client, multiSt
 		Name:         reg.Name,
 		Capabilities: brokerRegistrationCapabilities(),
 		AutoProvide:  reg.AutoProvide,
+		AdminManaged: reg.AdminManaged,
+		Force:        reg.Force,
 		Labels: map[string]string{
 			"scion.io/broker-role": "remote",
 		},
 	}
 
 	createResp, err := client.RuntimeBrokers().Create(ctx, createReq)
+	if err != nil {
+		if conflict, ok := parseBrokerOnlineConflict(err); ok && !reg.Force {
+			conflictName := conflict.BrokerName
+			if conflictName == "" {
+				conflictName = reg.Name
+			}
+			confirmed, confirmErr := confirmOnlineBrokerReregister(
+				brokerRegisterPromptIn,
+				brokerRegisterPromptOut,
+				conflictName,
+				conflict.BrokerID,
+				brokerRegisterIsTTY(),
+			)
+			if confirmErr != nil {
+				return "", confirmErr
+			}
+			if !confirmed {
+				return "", fmt.Errorf("re-registration cancelled; broker '%s' (ID: %s) was not modified. Use --broker-name to register under a different name", conflictName, conflict.BrokerID)
+			}
+			createReq.Force = true
+			createResp, err = client.RuntimeBrokers().Create(ctx, createReq)
+		}
+	}
 	if err != nil {
 		if reg.AutoProvide && apiclient.IsForbiddenError(err) {
 			return "", fmt.Errorf("failed to create broker registration: %w (--auto-provide requires the broker.auto_provide permission, held by super-admins; retry without --auto-provide)", err)
@@ -1457,6 +1550,9 @@ func runBrokerProvide(cmd *cobra.Command, args []string) error {
 		if err != nil {
 			return err
 		}
+		if err := checkExistingProviderPath(ctx, client, projectID, brokerID, brokerName, projectName, explicitPath, remote); err != nil {
+			return err
+		}
 		localProjectPath = explicitPath
 	}
 
@@ -1577,6 +1673,54 @@ func resolveProvidePath(path, projectName, projectSlug string, remote bool) (str
 		return "", fmt.Errorf("--path %q is the global scion directory and cannot be registered for project %q", path, projectName)
 	}
 	return resolved, nil
+}
+
+// checkExistingProviderPath checks whether brokerID already provides
+// projectID with a different path. When it does, an explicit --path is
+// rejected rather than silently ignored by the hub's AddProvider endpoint.
+func checkExistingProviderPath(ctx context.Context, client hubclient.Client, projectID, brokerID, brokerName, projectName, explicitPath string, remote bool) error {
+	providersResp, err := client.Projects().ListProviders(ctx, projectID)
+	if err != nil {
+		return fmt.Errorf("failed to check existing providers for project %q: %w", projectName, err)
+	}
+	for _, p := range providersResp.Providers {
+		if p.BrokerID != brokerID {
+			continue
+		}
+		if providePathsEqual(p.LocalPath, explicitPath, remote) {
+			return nil
+		}
+		if p.LocalPath != "" {
+			return fmt.Errorf("broker %q already provides this project (current path: %q); path not changed — to change it, run 'scion runtime-broker withdraw' first and then re-run 'scion runtime-broker provide --path'", brokerName, p.LocalPath)
+		}
+		return fmt.Errorf("broker %q already provides this project (no local path registered); path not changed — to set a local path, run 'scion runtime-broker withdraw' first and then re-run 'scion runtime-broker provide --path'", brokerName)
+	}
+	return nil
+}
+
+// providePathsEqual reports whether a stored provider path and an explicit
+// --path refer to the same location. For remote brokers, both paths are
+// cleaned lexically with forward-slash rules (normalising Windows
+// backslashes) without inspecting the local filesystem. For the local
+// broker, both paths are canonicalised via pathcanon (absolute, cleaned,
+// symlinks resolved, and OS-native comparison on Windows).
+func providePathsEqual(storedPath, requestedPath string, remote bool) bool {
+	if storedPath == "" || requestedPath == "" {
+		return storedPath == requestedPath
+	}
+	if remote {
+		return normalizeProvidePathLexical(storedPath) == normalizeProvidePathLexical(requestedPath)
+	}
+	if w1, err := pathcanon.Within(storedPath, requestedPath); err == nil {
+		if w2, err := pathcanon.Within(requestedPath, storedPath); err == nil {
+			return w1 && w2
+		}
+	}
+	return normalizeProvidePathLexical(storedPath) == normalizeProvidePathLexical(requestedPath)
+}
+
+func normalizeProvidePathLexical(p string) string {
+	return slashpath.Clean(strings.ReplaceAll(p, "\\", "/"))
 }
 
 func runBrokerWithdraw(cmd *cobra.Command, args []string) error {
@@ -1714,10 +1858,6 @@ func runBrokerWithdraw(cmd *cobra.Command, args []string) error {
 }
 
 func runBrokerStatus(cmd *cobra.Command, args []string) error {
-	// Bridge --json flag to global --format
-	if brokerStatusJSON {
-		outputFormat = "json"
-	}
 
 	// If --broker flag is provided, show remote broker status
 	if brokerBrokerID != "" {
@@ -2021,10 +2161,6 @@ func runBrokerStatus(cmd *cobra.Command, args []string) error {
 }
 
 func runBrokerHubs(cmd *cobra.Command, args []string) error {
-	// Bridge --json flag to global --format
-	if brokerHubsJSON {
-		outputFormat = "json"
-	}
 
 	// Initialize MultiStore with auto-migration from legacy.
 	multiStore, _, migrationErr := initializeBrokerCredentialStore()
@@ -2395,13 +2531,18 @@ func brokerRegistrationCapabilities() []string {
 
 // buildBrokerProfiles builds BrokerProfile objects from settings.Profiles.
 // It converts the user-defined profiles in settings.yaml to the format expected by the Hub.
+// When the broker's default runtime (derived from its global settings) is not
+// local-only (e.g. cloudrun, kubernetes), profiles whose resolved runtime type
+// is local-only (docker, podman, container) are dropped — matching the broker's
+// /info (buildInfoProfiles) and the embedded broker registration
+// (buildStoreBrokerProfiles).
 func buildBrokerProfiles(settings *config.Settings) []hubclient.BrokerProfile {
 	if settings == nil || len(settings.Profiles) == 0 {
 		return nil
 	}
 
-	// GSA-to-KSA mappings are read from the broker's global settings only,
-	// the same source the broker resolves them from at dispatch
+	// GSA-to-KSA mappings and runtime types are read from the broker's global
+	// settings only, the same source the broker resolves them from at dispatch
 	// (resolveKubernetesAssignIdentity). If they cannot be read, profiles
 	// are reported without them (MappingsReported=false: unknown).
 	mappingVS, mappingErr := loadBrokerMappingSettings()
@@ -2409,17 +2550,35 @@ func buildBrokerProfiles(settings *config.Settings) []hubclient.BrokerProfile {
 		fmt.Fprintf(os.Stderr, "Warning: could not read global settings for kubernetes_service_account_mappings and runtime types; the Hub will treat this broker's mappings as unknown and see each profile's runtime key as its type: %v\n", mappingErr)
 	}
 
+	defaultRuntimeType := brokerDefaultRuntimeType(settings, mappingVS, mappingErr)
+
+	names := make([]string, 0, len(settings.Profiles))
+	for name := range settings.Profiles {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
 	var profiles []hubclient.BrokerProfile
-	for name, profileCfg := range settings.Profiles {
+	for _, name := range names {
+		profileCfg := settings.Profiles[name]
 		// Determine runtime type from the profile's runtime reference:
 		// the resolved type of the runtime entry it names (the same rule
 		// as the broker's /info), else the key itself.
 		runtimeType := profileCfg.Runtime
 		if runtimeType == "" {
-			runtimeType = "docker" // default
+			if defaultRuntimeType != "" {
+				runtimeType = defaultRuntimeType
+			} else {
+				runtimeType = "docker" // default
+			}
 		} else if mappingErr == nil {
 			runtimeType = resolveProfileRuntimeType(mappingVS, name, profileCfg.Runtime)
 		}
+
+		if defaultRuntimeType != "" && !isLocalOnlyRuntime(defaultRuntimeType) && isLocalOnlyRuntime(runtimeType) {
+			continue
+		}
+
 		mappings, reported := brokerProfileSAMappings(mappingVS, mappingErr, name)
 
 		// Look up runtime config to get additional info (context, namespace for K8s)
@@ -2442,7 +2601,55 @@ func buildBrokerProfiles(settings *config.Settings) []hubclient.BrokerProfile {
 		})
 	}
 
+	if len(profiles) == 0 && defaultRuntimeType != "" {
+		return []hubclient.BrokerProfile{
+			{Name: "default", Type: defaultRuntimeType, Available: true},
+		}
+	}
+
 	return profiles
+}
+
+// brokerDefaultRuntimeType derives the broker's default runtime type from its
+// active profile, preferring settings.ActiveProfile (which includes env
+// overrides such as SCION_ACTIVE_PROFILE) and resolving its runtime type
+// through mappingVS when available, then falling back to mappingVS's own
+// active profile. It normalizes the derived type the same way the runtime
+// factory does (applying runtime.EffectiveVolumeRuntimeKind for Cloud Run env
+// overrides, mapping "remote" to "kubernetes", and treating remaining
+// "local"/"auto" as local-only by returning ""). Returns "" when mappingVS
+// cannot be loaded or no active profile's runtime can be determined, so the
+// caller skips local-only filtering rather than over-filtering on a raw key.
+func brokerDefaultRuntimeType(settings *config.Settings, mappingVS *config.VersionedSettings, mappingErr error) string {
+	if mappingErr != nil || mappingVS == nil {
+		return ""
+	}
+	var rtType string
+	if settings != nil && settings.ActiveProfile != "" {
+		if profileCfg, ok := settings.Profiles[settings.ActiveProfile]; ok && profileCfg.Runtime != "" {
+			rtType = resolveProfileRuntimeType(mappingVS, settings.ActiveProfile, profileCfg.Runtime)
+		}
+	}
+	if rtType == "" {
+		if _, resolved, err := mappingVS.ResolveRuntime(""); err == nil && resolved != "" {
+			rtType = resolved
+		}
+	}
+	return normalizeBrokerDefaultRuntimeType(rtType)
+}
+
+func normalizeBrokerDefaultRuntimeType(rtType string) string {
+	rtType = runtime.EffectiveVolumeRuntimeKind(strings.TrimSpace(rtType))
+	switch strings.ToLower(rtType) {
+	case "":
+		return ""
+	case "remote":
+		return "kubernetes"
+	case "local", "auto":
+		return ""
+	default:
+		return rtType
+	}
 }
 
 // resolveProfileRuntimeType returns the resolved runtime type

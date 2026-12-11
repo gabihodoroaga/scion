@@ -138,11 +138,15 @@ func agentAttachmentRelPath(agentPath string) (string, bool) {
 	return "", false
 }
 
-// AttachmentWarning names one attachment the hub could not record on an
-// agent's outbound message. The send itself still goes ahead; the warning is
-// returned to the sender so the drop is not silent (ptone/scion#3667).
+// AttachmentWarning names one attachment the hub could not record or bind on
+// a message. The send itself still goes ahead; the warning is returned to the
+// sender so the drop is not silent (ptone/scion#3667, ptone/scion#6766).
 type AttachmentWarning struct {
-	// Path is the attachment path exactly as the sender supplied it.
+	// ID is the uploaded attachment ID when the warning concerns a named
+	// attachment upload that could not be bound. Omitted for staged-path
+	// ingestion warnings.
+	ID string `json:"id,omitempty"`
+	// Path is the attachment path or filename as supplied by the sender.
 	Path string `json:"path"`
 	// Reason is a short, host-independent explanation. It never contains the
 	// hub's own filesystem paths.
@@ -271,33 +275,21 @@ func (s *Server) storeAgentAttachment(ctx context.Context, wcs WebChatStore, as 
 		return AttachmentRef{}, errAttachmentOutsideSharedDir
 	}
 
-	// Lstat, not Stat: an agent writes into the same shared dir, so a symlink
-	// at the final component would otherwise hand it any file the hub can read.
-	// The root covers the components above it, which Lstat does follow.
-	info, err := root.Lstat(rel)
+	f, info, err := openWorkspaceRegularForRead(root, rel, nil)
 	if err != nil {
+		if errors.Is(err, errWorkspaceWriteRefused) {
+			return AttachmentRef{}, errAttachmentNotRegular
+		}
 		return AttachmentRef{}, err
 	}
-	if !info.Mode().IsRegular() {
-		return AttachmentRef{}, errAttachmentNotRegular
-	}
-	if info.Size() > MaxAttachmentSize {
+	defer func() { _ = f.Close() }()
+	if info.Size() > s.ResolvedUploads().EffectiveMaxAttachmentSize() {
 		return AttachmentRef{}, errAttachmentTooLarge
 	}
 
 	name, err := SanitizeFilename(path.Base(rel))
 	if err != nil {
 		return AttachmentRef{}, fmt.Errorf("%w: %w", errAttachmentFilename, err)
-	}
-
-	f, err := root.Open(rel)
-	if err != nil {
-		return AttachmentRef{}, err
-	}
-	defer func() { _ = f.Close() }()
-	// Re-check through the open handle: Lstat and Open are separate syscalls.
-	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
-		return AttachmentRef{}, errAttachmentNotRegular
 	}
 
 	mimeType := attachmentMimeForName(name)

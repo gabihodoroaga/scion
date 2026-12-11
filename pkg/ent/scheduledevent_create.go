@@ -13,6 +13,7 @@ import (
 	"entgo.io/ent/dialect/sql/sqlgraph"
 	"entgo.io/ent/schema/field"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/scheduledevent"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/scheduledexecrun"
 	"github.com/google/uuid"
 )
 
@@ -212,6 +213,20 @@ func (_c *ScheduledEventCreate) SetProjectID(v uuid.UUID) *ScheduledEventCreate 
 	return _c
 }
 
+// SetName sets the "name" field.
+func (_c *ScheduledEventCreate) SetName(v string) *ScheduledEventCreate {
+	_c.mutation.SetName(v)
+	return _c
+}
+
+// SetNillableName sets the "name" field if the given value is not nil.
+func (_c *ScheduledEventCreate) SetNillableName(v *string) *ScheduledEventCreate {
+	if v != nil {
+		_c.SetName(*v)
+	}
+	return _c
+}
+
 // SetEventType sets the "event_type" field.
 func (_c *ScheduledEventCreate) SetEventType(v string) *ScheduledEventCreate {
 	_c.mutation.SetEventType(v)
@@ -300,6 +315,20 @@ func (_c *ScheduledEventCreate) SetNillableScheduleID(v *string) *ScheduledEvent
 	return _c
 }
 
+// SetManual sets the "manual" field.
+func (_c *ScheduledEventCreate) SetManual(v bool) *ScheduledEventCreate {
+	_c.mutation.SetManual(v)
+	return _c
+}
+
+// SetNillableManual sets the "manual" field if the given value is not nil.
+func (_c *ScheduledEventCreate) SetNillableManual(v *bool) *ScheduledEventCreate {
+	if v != nil {
+		_c.SetManual(*v)
+	}
+	return _c
+}
+
 // SetCreated sets the "created" field.
 func (_c *ScheduledEventCreate) SetCreated(v time.Time) *ScheduledEventCreate {
 	_c.mutation.SetCreated(v)
@@ -326,6 +355,25 @@ func (_c *ScheduledEventCreate) SetNillableID(v *uuid.UUID) *ScheduledEventCreat
 		_c.SetID(*v)
 	}
 	return _c
+}
+
+// SetExecRunID sets the "exec_run" edge to the ScheduledExecRun entity by ID.
+func (_c *ScheduledEventCreate) SetExecRunID(id uuid.UUID) *ScheduledEventCreate {
+	_c.mutation.SetExecRunID(id)
+	return _c
+}
+
+// SetNillableExecRunID sets the "exec_run" edge to the ScheduledExecRun entity by ID if the given value is not nil.
+func (_c *ScheduledEventCreate) SetNillableExecRunID(id *uuid.UUID) *ScheduledEventCreate {
+	if id != nil {
+		_c = _c.SetExecRunID(*id)
+	}
+	return _c
+}
+
+// SetExecRun sets the "exec_run" edge to the ScheduledExecRun entity.
+func (_c *ScheduledEventCreate) SetExecRun(v *ScheduledExecRun) *ScheduledEventCreate {
+	return _c.SetExecRunID(v.ID)
 }
 
 // Mutation returns the ScheduledEventMutation object of the builder.
@@ -383,6 +431,10 @@ func (_c *ScheduledEventCreate) defaults() {
 		v := scheduledevent.DefaultStatus
 		_c.mutation.SetStatus(v)
 	}
+	if _, ok := _c.mutation.Manual(); !ok {
+		v := scheduledevent.DefaultManual
+		_c.mutation.SetManual(v)
+	}
 	if _, ok := _c.mutation.Created(); !ok {
 		v := scheduledevent.DefaultCreated()
 		_c.mutation.SetCreated(v)
@@ -431,6 +483,9 @@ func (_c *ScheduledEventCreate) check() error {
 	}
 	if _, ok := _c.mutation.Status(); !ok {
 		return &ValidationError{Name: "status", err: errors.New(`ent: missing required field "ScheduledEvent.status"`)}
+	}
+	if _, ok := _c.mutation.Manual(); !ok {
+		return &ValidationError{Name: "manual", err: errors.New(`ent: missing required field "ScheduledEvent.manual"`)}
 	}
 	if _, ok := _c.mutation.Created(); !ok {
 		return &ValidationError{Name: "created", err: errors.New(`ent: missing required field "ScheduledEvent.created"`)}
@@ -527,6 +582,10 @@ func (_c *ScheduledEventCreate) createSpec() (*ScheduledEvent, *sqlgraph.CreateS
 		_spec.SetField(scheduledevent.FieldProjectID, field.TypeUUID, value)
 		_node.ProjectID = value
 	}
+	if value, ok := _c.mutation.Name(); ok {
+		_spec.SetField(scheduledevent.FieldName, field.TypeString, value)
+		_node.Name = value
+	}
 	if value, ok := _c.mutation.EventType(); ok {
 		_spec.SetField(scheduledevent.FieldEventType, field.TypeString, value)
 		_node.EventType = value
@@ -559,9 +618,29 @@ func (_c *ScheduledEventCreate) createSpec() (*ScheduledEvent, *sqlgraph.CreateS
 		_spec.SetField(scheduledevent.FieldScheduleID, field.TypeString, value)
 		_node.ScheduleID = value
 	}
+	if value, ok := _c.mutation.Manual(); ok {
+		_spec.SetField(scheduledevent.FieldManual, field.TypeBool, value)
+		_node.Manual = value
+	}
 	if value, ok := _c.mutation.Created(); ok {
 		_spec.SetField(scheduledevent.FieldCreated, field.TypeTime, value)
 		_node.Created = value
+	}
+	if nodes := _c.mutation.ExecRunIDs(); len(nodes) > 0 {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.O2O,
+			Inverse: false,
+			Table:   scheduledevent.ExecRunTable,
+			Columns: []string{scheduledevent.ExecRunColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(scheduledexecrun.FieldID, field.TypeUUID),
+			},
+		}
+		for _, k := range nodes {
+			edge.Target.Nodes = append(edge.Target.Nodes, k)
+		}
+		_spec.Edges = append(_spec.Edges, edge)
 	}
 	return _node, _spec
 }
@@ -855,6 +934,24 @@ func (u *ScheduledEventUpsert) UpdateProjectID() *ScheduledEventUpsert {
 	return u
 }
 
+// SetName sets the "name" field.
+func (u *ScheduledEventUpsert) SetName(v string) *ScheduledEventUpsert {
+	u.Set(scheduledevent.FieldName, v)
+	return u
+}
+
+// UpdateName sets the "name" field to the value that was provided on create.
+func (u *ScheduledEventUpsert) UpdateName() *ScheduledEventUpsert {
+	u.SetExcluded(scheduledevent.FieldName)
+	return u
+}
+
+// ClearName clears the value of the "name" field.
+func (u *ScheduledEventUpsert) ClearName() *ScheduledEventUpsert {
+	u.SetNull(scheduledevent.FieldName)
+	return u
+}
+
 // SetEventType sets the "event_type" field.
 func (u *ScheduledEventUpsert) SetEventType(v string) *ScheduledEventUpsert {
 	u.Set(scheduledevent.FieldEventType, v)
@@ -972,6 +1069,18 @@ func (u *ScheduledEventUpsert) UpdateScheduleID() *ScheduledEventUpsert {
 // ClearScheduleID clears the value of the "schedule_id" field.
 func (u *ScheduledEventUpsert) ClearScheduleID() *ScheduledEventUpsert {
 	u.SetNull(scheduledevent.FieldScheduleID)
+	return u
+}
+
+// SetManual sets the "manual" field.
+func (u *ScheduledEventUpsert) SetManual(v bool) *ScheduledEventUpsert {
+	u.Set(scheduledevent.FieldManual, v)
+	return u
+}
+
+// UpdateManual sets the "manual" field to the value that was provided on create.
+func (u *ScheduledEventUpsert) UpdateManual() *ScheduledEventUpsert {
+	u.SetExcluded(scheduledevent.FieldManual)
 	return u
 }
 
@@ -1306,6 +1415,27 @@ func (u *ScheduledEventUpsertOne) UpdateProjectID() *ScheduledEventUpsertOne {
 	})
 }
 
+// SetName sets the "name" field.
+func (u *ScheduledEventUpsertOne) SetName(v string) *ScheduledEventUpsertOne {
+	return u.Update(func(s *ScheduledEventUpsert) {
+		s.SetName(v)
+	})
+}
+
+// UpdateName sets the "name" field to the value that was provided on create.
+func (u *ScheduledEventUpsertOne) UpdateName() *ScheduledEventUpsertOne {
+	return u.Update(func(s *ScheduledEventUpsert) {
+		s.UpdateName()
+	})
+}
+
+// ClearName clears the value of the "name" field.
+func (u *ScheduledEventUpsertOne) ClearName() *ScheduledEventUpsertOne {
+	return u.Update(func(s *ScheduledEventUpsert) {
+		s.ClearName()
+	})
+}
+
 // SetEventType sets the "event_type" field.
 func (u *ScheduledEventUpsertOne) SetEventType(v string) *ScheduledEventUpsertOne {
 	return u.Update(func(s *ScheduledEventUpsert) {
@@ -1443,6 +1573,20 @@ func (u *ScheduledEventUpsertOne) UpdateScheduleID() *ScheduledEventUpsertOne {
 func (u *ScheduledEventUpsertOne) ClearScheduleID() *ScheduledEventUpsertOne {
 	return u.Update(func(s *ScheduledEventUpsert) {
 		s.ClearScheduleID()
+	})
+}
+
+// SetManual sets the "manual" field.
+func (u *ScheduledEventUpsertOne) SetManual(v bool) *ScheduledEventUpsertOne {
+	return u.Update(func(s *ScheduledEventUpsert) {
+		s.SetManual(v)
+	})
+}
+
+// UpdateManual sets the "manual" field to the value that was provided on create.
+func (u *ScheduledEventUpsertOne) UpdateManual() *ScheduledEventUpsertOne {
+	return u.Update(func(s *ScheduledEventUpsert) {
+		s.UpdateManual()
 	})
 }
 
@@ -1944,6 +2088,27 @@ func (u *ScheduledEventUpsertBulk) UpdateProjectID() *ScheduledEventUpsertBulk {
 	})
 }
 
+// SetName sets the "name" field.
+func (u *ScheduledEventUpsertBulk) SetName(v string) *ScheduledEventUpsertBulk {
+	return u.Update(func(s *ScheduledEventUpsert) {
+		s.SetName(v)
+	})
+}
+
+// UpdateName sets the "name" field to the value that was provided on create.
+func (u *ScheduledEventUpsertBulk) UpdateName() *ScheduledEventUpsertBulk {
+	return u.Update(func(s *ScheduledEventUpsert) {
+		s.UpdateName()
+	})
+}
+
+// ClearName clears the value of the "name" field.
+func (u *ScheduledEventUpsertBulk) ClearName() *ScheduledEventUpsertBulk {
+	return u.Update(func(s *ScheduledEventUpsert) {
+		s.ClearName()
+	})
+}
+
 // SetEventType sets the "event_type" field.
 func (u *ScheduledEventUpsertBulk) SetEventType(v string) *ScheduledEventUpsertBulk {
 	return u.Update(func(s *ScheduledEventUpsert) {
@@ -2081,6 +2246,20 @@ func (u *ScheduledEventUpsertBulk) UpdateScheduleID() *ScheduledEventUpsertBulk 
 func (u *ScheduledEventUpsertBulk) ClearScheduleID() *ScheduledEventUpsertBulk {
 	return u.Update(func(s *ScheduledEventUpsert) {
 		s.ClearScheduleID()
+	})
+}
+
+// SetManual sets the "manual" field.
+func (u *ScheduledEventUpsertBulk) SetManual(v bool) *ScheduledEventUpsertBulk {
+	return u.Update(func(s *ScheduledEventUpsert) {
+		s.SetManual(v)
+	})
+}
+
+// UpdateManual sets the "manual" field to the value that was provided on create.
+func (u *ScheduledEventUpsertBulk) UpdateManual() *ScheduledEventUpsertBulk {
+	return u.Update(func(s *ScheduledEventUpsert) {
+		s.UpdateManual()
 	})
 }
 

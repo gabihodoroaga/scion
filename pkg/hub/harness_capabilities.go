@@ -25,20 +25,7 @@ import (
 )
 
 func canonicalHarnessName(name string) string {
-	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "claude":
-		return "claude"
-	case "gemini", "gemini-cli":
-		return "gemini-cli"
-	case "opencode":
-		return "opencode"
-	case "codex":
-		return "codex"
-	case "generic":
-		return "generic"
-	default:
-		return ""
-	}
+	return store.CanonicalHarnessName(name)
 }
 
 func (s *Server) resolveHarnessTypeFromConfigRef(ctx context.Context, projectID, configRef string) string {
@@ -116,31 +103,30 @@ func (s *Server) resolveHarnessTypeFromConfigRefMemo(ctx context.Context, projec
 		return h
 	}
 
-	if projectID != "" {
-		h := memoized(memo.projectTable(), harnessRefKey{projectID, configRef}, func() string {
-			return harnessTypeOfConfig(s.store.GetHarnessConfigBySlug(ctx, configRef, store.HarnessConfigScopeProject, projectID))
-		})
+	// The scopes in dispatch's order (resolveHarnessConfigBySlug).
+	for _, sc := range s.harnessConfigLookupScopes(projectID) {
+		var h string
+		if sc.scope == store.HarnessConfigScopeGlobal {
+			h = memoized(memo.globalTable(), configRef, func() string {
+				return harnessTypeOfConfig(s.store.GetHarnessConfigBySlug(ctx, configRef, store.HarnessConfigScopeGlobal, ""))
+			})
+		} else {
+			h = memoized(memo.projectTable(), harnessRefKey{projectID, configRef}, func() string {
+				return harnessTypeOfConfig(s.store.GetHarnessConfigBySlug(ctx, configRef, store.HarnessConfigScopeProject, projectID))
+			})
+		}
 		if h != "" {
 			return h
 		}
 	}
 
-	h := memoized(memo.globalTable(), configRef, func() string {
-		return harnessTypeOfConfig(s.store.GetHarnessConfigBySlug(ctx, configRef, store.HarnessConfigScopeGlobal, ""))
-	})
-	if h != "" {
-		return h
-	}
-
 	return inferHarnessFromName(configRef)
 }
 
-// resolveAgentHarnessType resolves the agent's harness type live: inline
-// harness, then its harness-config references. It does not read the
-// harness stamped at create (AppliedConfig.Harness), which every
-// harnessVendor (lists, events and the single-agent view, through
-// agentBadgeHarness) prefers; the two agree unless a harness-config's
-// harness type is changed in the catalog after the agent was created.
+// resolveAgentHarnessType resolves the agent's harness type live from its
+// configuration: inline harness, then its harness-config references. Callers
+// that want the agent's effective harness (stamped harness at create first,
+// then live config resolution) use effectiveAgentHarnessType instead.
 func (s *Server) resolveAgentHarnessType(ctx context.Context, agent *store.Agent) string {
 	return s.resolveAgentHarnessTypeMemo(ctx, agent, nil)
 }
@@ -199,6 +185,9 @@ func storedAgentHarness(agent *store.Agent) string {
 		return ""
 	}
 	if agent.AppliedConfig.Harness != "" {
+		if h := canonicalHarnessName(agent.AppliedConfig.Harness); h != "" {
+			return h
+		}
 		return agent.AppliedConfig.Harness
 	}
 	return inlineHarnessType(agent.AppliedConfig)
@@ -227,15 +216,42 @@ func (s *Server) stampAgentHarness(ctx context.Context, agent *store.Agent, reso
 	}
 }
 
-// agentBadgeHarness returns the harness the single-agent view derives its
-// vendor from: the record's harness (storedAgentHarness) when it names one,
-// as lists and events do, else the live resolved harness. So all three
-// agree for every agent.
-func agentBadgeHarness(agent *store.Agent, resolvedHarness string) string {
+// effectiveAgentHarnessType resolves the agent's underlying harness type:
+// the harness stamped on the agent at create (storedAgentHarness), else the
+// type its harness-config references resolve to (resolveAgentHarnessType).
+// Single-agent capability resolution, list badges and suspend eligibility
+// share this resolver so catalog changes after create cannot split them
+// (ptone/scion#8227).
+func (s *Server) effectiveAgentHarnessType(ctx context.Context, agent *store.Agent) string {
+	return s.effectiveAgentHarnessTypeMemo(ctx, agent, nil)
+}
+
+// effectiveAgentHarnessTypeMemo is effectiveAgentHarnessType with an optional
+// per-request memo of harness-config lookups (nil = no memo).
+func (s *Server) effectiveAgentHarnessTypeMemo(ctx context.Context, agent *store.Agent, memo *harnessTypeMemo) string {
 	if h := storedAgentHarness(agent); h != "" {
 		return h
 	}
-	return resolvedHarness
+	return s.resolveAgentHarnessTypeMemo(ctx, agent, memo)
+}
+
+// agentNamesHarness reports whether agent carries any harness type or
+// harness-config reference on its record (the same fields
+// effectiveAgentHarnessType inspects).
+func agentNamesHarness(agent *store.Agent) bool {
+	if agent == nil {
+		return false
+	}
+	if storedAgentHarness(agent) != "" || strings.TrimSpace(agent.HarnessConfig) != "" {
+		return true
+	}
+	if agent.AppliedConfig == nil {
+		return false
+	}
+	if strings.TrimSpace(agent.AppliedConfig.HarnessConfig) != "" {
+		return true
+	}
+	return agent.AppliedConfig.InlineConfig != nil && strings.TrimSpace(agent.AppliedConfig.InlineConfig.HarnessConfig) != ""
 }
 
 // agentModelSize returns the model size alias recorded on the agent at
@@ -248,67 +264,127 @@ func agentModelSize(agent *store.Agent) string {
 }
 
 // setAgentListBadges sets HarnessVendor and ModelSize on every item of an
-// agent list. The harness comes from the agent record when it names it
-// (storedAgentHarness, no lookup); otherwise from resolveAgentHarnessType
-// with a memo shared by the whole list, so the store is read at most once
-// per distinct project-scope (project, reference) and once per distinct
-// global-scope reference, never once per agent.
-func (s *Server) setAgentListBadges(ctx context.Context, agents []AgentWithCapabilities) {
+// agent list and returns the per-request harness lookup memo so opt-in list
+// capability enrichment (include=capabilities) can reuse it without extra
+// store reads. The harness comes from effectiveAgentHarnessTypeMemo: no store
+// lookup when storedAgentHarness names it, and otherwise at most one lookup
+// per distinct project-scope (project, reference) and one per distinct
+// global-scope reference across the list.
+func (s *Server) setAgentListBadges(ctx context.Context, agents []AgentWithCapabilities) *harnessTypeMemo {
 	var memo *harnessTypeMemo
 	for i := range agents {
 		a := &agents[i].Agent
-		var resolved string
-		if storedAgentHarness(a) == "" {
-			if memo == nil {
-				memo = newHarnessTypeMemo()
-			}
-			resolved = s.resolveAgentHarnessTypeMemo(ctx, a, memo)
+		if storedAgentHarness(a) == "" && memo == nil {
+			memo = newHarnessTypeMemo()
 		}
-		agents[i].HarnessVendor = harness.Vendor(agentBadgeHarness(a, resolved))
+		resolved := s.effectiveAgentHarnessTypeMemo(ctx, a, memo)
+		agents[i].HarnessVendor = harness.Vendor(resolved)
 		agents[i].ModelSize = agentModelSize(a)
+	}
+	return memo
+}
+
+// populateAgentListCapabilities sets ResolvedHarness and HarnessCapabilities
+// on every item of a full-view agent list when include=capabilities is
+// requested, reusing memo from setAgentListBadges so no store lookup runs
+// twice.
+func (s *Server) populateAgentListCapabilities(ctx context.Context, agents []AgentWithCapabilities, memo *harnessTypeMemo) {
+	for i := range agents {
+		a := &agents[i].Agent
+		if storedAgentHarness(a) == "" && memo == nil {
+			memo = newHarnessTypeMemo()
+		}
+		agents[i].ResolvedHarness = s.effectiveAgentHarnessTypeMemo(ctx, a, memo)
+	}
+	setAgentListCapabilities(agents)
+}
+
+type listCapsKey struct {
+	harness string
+	named   bool
+}
+
+// agentHarnessCapabilities returns the capability matrix for agent at
+// resolvedHarness. When the agent's record names no harness or harness-config
+// at all (!agentNamesHarness), session resume is reported as supported
+// (SupportYes) so GET and full-view list responses match suspend eligibility,
+// which only rejects suspend when a configured harness explicitly declares
+// SupportNo (ptone/scion#8227).
+func agentHarnessCapabilities(agent *store.Agent, resolvedHarness string) api.HarnessAdvancedCapabilities {
+	caps := harness.New(resolvedHarness).AdvancedCapabilities()
+	if !agentNamesHarness(agent) {
+		caps.Resume = api.CapabilityField{Support: api.SupportYes}
+	}
+	return caps
+}
+
+// setAgentListCapabilities populates HarnessCapabilities on every item of a
+// full-view agent list from its already-resolved ResolvedHarness, memoizing
+// capability parsing per distinct (harness, named) pair across the list while
+// giving each agent its own struct copy so callers cannot mutate siblings.
+func setAgentListCapabilities(agents []AgentWithCapabilities) {
+	var capsByKey map[listCapsKey]api.HarnessAdvancedCapabilities
+	for i := range agents {
+		resolved := agents[i].ResolvedHarness
+		if resolved == "" {
+			continue
+		}
+		if capsByKey == nil {
+			capsByKey = make(map[listCapsKey]api.HarnessAdvancedCapabilities)
+		}
+		key := listCapsKey{harness: resolved, named: agentNamesHarness(&agents[i].Agent)}
+		caps, ok := capsByKey[key]
+		if !ok {
+			caps = agentHarnessCapabilities(&agents[i].Agent, resolved)
+			capsByKey[key] = caps
+		}
+		copied := caps
+		agents[i].HarnessCapabilities = &copied
 	}
 }
 
 func (s *Server) resolveAgentHarnessCapabilities(ctx context.Context, agent *store.Agent) (string, api.HarnessAdvancedCapabilities) {
-	resolvedHarness := s.resolveAgentHarnessType(ctx, agent)
-	return resolvedHarness, harness.New(resolvedHarness).AdvancedCapabilities()
+	resolvedHarness := s.effectiveAgentHarnessType(ctx, agent)
+	return resolvedHarness, agentHarnessCapabilities(agent, resolvedHarness)
 }
 
 // resolveModelAliasForAgent resolves a model size alias (e.g. "extra-large")
 // to a concrete model name (e.g. "fable") using the agent's harness config's
-// model_aliases map. When the stored harness config has no model_aliases (or
-// can't be found at all — e.g. it was deleted, or the agent only has an
-// inline/harness-name reference), this falls back to the harness's built-in
-// alias table (harnesses/<name>/config.yaml) so aliases still resolve rather
-// than passing through unchanged to a resumed agent.
+// model_aliases map. See resolveModelAliasWithLevelForAgent for the tier order
+// and pairing rule.
 func (s *Server) resolveModelAliasForAgent(ctx context.Context, agent *store.Agent, model string) string {
+	return s.resolveModelAliasWithLevelForAgent(ctx, agent, model).Model
+}
+
+// resolveModelAliasWithLevelForAgent resolves a model size alias to both a
+// concrete model name and optional canonical thinking level using the agent's
+// harness config. Both maps always come from the same tier (stored by ID,
+// stored by slug, or built-in defaults) so a record stamped with suffixed
+// model_aliases and no levels never borrows built-in levels.
+func (s *Server) resolveModelAliasWithLevelForAgent(ctx context.Context, agent *store.Agent, model string) config.ResolvedModelAlias {
 	if agent == nil || agent.AppliedConfig == nil || model == "" {
-		return model
+		return config.ResolvedModelAlias{Model: model}
 	}
 
 	// Try by ID first (fast path — stamped during create)
 	if hcID := agent.AppliedConfig.HarnessConfigID; hcID != "" {
 		hc, err := s.store.GetHarnessConfig(ctx, hcID)
 		if err == nil && hc != nil {
-			if aliases := s.modelAliasesForHarnessConfig(ctx, hc); len(aliases) > 0 {
-				return config.ResolveModelAlias(model, aliases)
+			if aliases, levels := s.modelAliasTableForHarnessConfig(ctx, hc); len(aliases) > 0 {
+				return config.ResolveModelAliasWithLevel(model, aliases, levels)
 			}
 		}
 	}
 
-	// Fallback: by slug (project scope, then global)
+	// Fallback: by slug, in dispatch's scope order
+	// (resolveHarnessConfigBySlug, which also fails closed on a hosted hub's
+	// global lookup error).
 	hcSlug := agent.AppliedConfig.HarnessConfig
 	if hcSlug != "" {
-		var hc *store.HarnessConfig
-		if agent.ProjectID != "" {
-			hc, _ = s.store.GetHarnessConfigBySlug(ctx, hcSlug, store.HarnessConfigScopeProject, agent.ProjectID)
-		}
-		if hc == nil {
-			hc, _ = s.store.GetHarnessConfigBySlug(ctx, hcSlug, store.HarnessConfigScopeGlobal, "")
-		}
+		hc, _ := s.resolveHarnessConfigBySlug(ctx, agent.ProjectID, hcSlug)
 		if hc != nil {
-			if aliases := s.modelAliasesForHarnessConfig(ctx, hc); len(aliases) > 0 {
-				return config.ResolveModelAlias(model, aliases)
+			if aliases, levels := s.modelAliasTableForHarnessConfig(ctx, hc); len(aliases) > 0 {
+				return config.ResolveModelAliasWithLevel(model, aliases, levels)
 			}
 		}
 	}
@@ -318,34 +394,61 @@ func (s *Server) resolveModelAliasForAgent(ctx context.Context, agent *store.Age
 	// defaults instead of passing the alias through unresolved.
 	if harnessType := s.resolveAgentHarnessType(ctx, agent); harnessType != "" {
 		if aliases := harness.DefaultModelAliases(harnessType); len(aliases) > 0 {
-			return config.ResolveModelAlias(model, aliases)
+			levels := harness.DefaultModelAliasThinkingLevels(harnessType)
+			return config.ResolveModelAliasWithLevel(model, aliases, levels)
 		}
 	}
-	return model
+	return config.ResolvedModelAlias{Model: model}
 }
 
-// modelAliasesForHarnessConfig returns hc's model_aliases map, backfilling
-// it from the record's own stored config.yaml when the DB record predates
-// resource_store.go stamping ModelAliases onto HarnessConfigData (or was
-// otherwise never synced since). This is a read-time-only backfill — it does
-// not persist the result — so a record missing aliases self-heals on every
-// resolution rather than only on its next sync/create/update/finalize.
-func (s *Server) modelAliasesForHarnessConfig(ctx context.Context, hc *store.HarnessConfig) map[string]string {
+// modelAliasTableForHarnessConfig returns hc's paired model_aliases and
+// model_alias_thinking_levels maps, backfilling both from the record's own
+// stored bundle when the DB record predates stamping ModelAliases onto
+// HarnessConfigData. When the record already has ModelAliases, both maps come
+// from hc.Config (even if ModelAliasThinkingLevels is nil) so a pre-slice-2
+// record with suffixed IDs does not mix with built-in levels.
+func (s *Server) modelAliasTableForHarnessConfig(ctx context.Context, hc *store.HarnessConfig) (map[string]string, map[string]int) {
 	if hc == nil {
-		return nil
+		return nil, nil
 	}
 	if hc.Config != nil && len(hc.Config.ModelAliases) > 0 {
-		return hc.Config.ModelAliases
+		return hc.Config.ModelAliases, hc.Config.ModelAliasThinkingLevels
 	}
 	stor := s.GetStorage()
 	if stor == nil || hc.StoragePath == "" {
-		return nil
+		return nil, nil
 	}
 	entry, ok := s.extractHarnessConfigEntryFromStorage(ctx, stor, hc)
 	if !ok {
-		return nil
+		return nil, nil
 	}
-	return entry.ModelAliases
+	return entry.ModelAliases, entry.ModelAliasThinkingLevels
+}
+
+// defaultHarnessModelForAgent returns the harness config's default `model:`
+// (stored HarnessConfigData.Model, else built-in harness.DefaultModel) so that
+// an agent created without an explicit model can still inherit the alias's
+// declared thinking level (decision D2, ptone/scion#10674).
+func (s *Server) defaultHarnessModelForAgent(ctx context.Context, agent *store.Agent, resolvedHC *store.HarnessConfig) string {
+	if resolvedHC != nil && resolvedHC.Config != nil && resolvedHC.Config.Model != "" {
+		return resolvedHC.Config.Model
+	}
+	if agent != nil && agent.AppliedConfig != nil {
+		if hcID := agent.AppliedConfig.HarnessConfigID; hcID != "" && (resolvedHC == nil || resolvedHC.ID != hcID) {
+			if hc, err := s.store.GetHarnessConfig(ctx, hcID); err == nil && hc != nil && hc.Config != nil && hc.Config.Model != "" {
+				return hc.Config.Model
+			}
+		}
+		if hcSlug := agent.AppliedConfig.HarnessConfig; hcSlug != "" && resolvedHC == nil {
+			if hc, _ := s.resolveHarnessConfigBySlug(ctx, agent.ProjectID, hcSlug); hc != nil && hc.Config != nil && hc.Config.Model != "" {
+				return hc.Config.Model
+			}
+		}
+	}
+	if harnessType := s.resolveAgentHarnessType(ctx, agent); harnessType != "" {
+		return harness.DefaultModel(harnessType)
+	}
+	return ""
 }
 
 func supportReason(field api.CapabilityField) string {

@@ -16,6 +16,8 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -29,6 +31,8 @@ import (
 
 	monitoring "cloud.google.com/go/monitoring/apiv3/v2"
 	"cloud.google.com/go/monitoring/apiv3/v2/monitoringpb"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
+	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 	"github.com/GoogleCloudPlatform/scion/pkg/telemetrycontract"
 	gax "github.com/googleapis/gax-go/v2"
@@ -178,6 +182,24 @@ func (c gcpMetricsClient) ListTimeSeries(ctx context.Context, req *monitoringpb.
 	return c.MetricClient.ListTimeSeries(ctx, req, opts...)
 }
 
+// Metrics dashboard data source identifiers surfaced in response payloads.
+const (
+	MetricsSourceCloudMonitoring = "cloud_monitoring"
+	MetricsSourceHubRollups      = "hub_rollups"
+)
+
+// MetricsDashboardSource abstracts the backing telemetry data source for the
+// metrics dashboard (MetricsDashboardService for Cloud Monitoring, or
+// HubRollupSource for Hub usage rollups).
+type MetricsDashboardSource interface {
+	Name() string
+	QuerySummary(ctx context.Context, periodDays int, opts ...QueryOption) (*DashboardSummary, error)
+	QuerySessions(ctx context.Context, periodDays int, opts ...QueryOption) (*SessionsView, error)
+	QueryModelCalls(ctx context.Context, periodDays int, opts ...QueryOption) (*ModelCallsView, error)
+	QueryTokens(ctx context.Context, periodDays int, opts ...QueryOption) (*TokensView, error)
+	QueryProjectSummary(ctx context.Context, projectID string) (*ProjectMetricsSummary, error)
+}
+
 // MetricsDashboardService queries Google Cloud Monitoring for Scion telemetry metrics.
 type MetricsDashboardService struct {
 	client    metricsClient
@@ -186,6 +208,11 @@ type MetricsDashboardService struct {
 
 	mu    sync.RWMutex
 	cache map[string]*cacheEntry
+}
+
+// Name returns the data source identifier for Cloud Monitoring.
+func (s *MetricsDashboardService) Name() string {
+	return MetricsSourceCloudMonitoring
 }
 
 type cacheEntry struct {
@@ -215,6 +242,25 @@ func NewMetricsDashboardService(ctx context.Context, projectID string) (*Metrics
 	}, nil
 }
 
+// ProjectID returns the GCP project ID currently targeted by this service.
+func (s *MetricsDashboardService) ProjectID() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.projectID
+}
+
+// SetProjectID retargets this service to query Cloud Monitoring in projectID
+// and clears any cached responses from the previous project.
+func (s *MetricsDashboardService) SetProjectID(projectID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.projectID == projectID {
+		return
+	}
+	s.projectID = projectID
+	s.cache = make(map[string]*cacheEntry)
+}
+
 // Close releases resources.
 func (s *MetricsDashboardService) Close() error {
 	if s.rawClient == nil {
@@ -223,17 +269,120 @@ func (s *MetricsDashboardService) Close() error {
 	return s.rawClient.Close()
 }
 
+// DashboardTokenUnknownEvents reports per-bucket counts of events in the
+// window where that bucket was NULL while other events in the same scope
+// reported known values (mixed known+unknown).
+type DashboardTokenUnknownEvents struct {
+	Input        int64 `json:"input,omitempty"`
+	Output       int64 `json:"output,omitempty"`
+	CacheRead    int64 `json:"cacheRead,omitempty"`
+	CacheWrite   int64 `json:"cacheWrite,omitempty"`
+	CacheWrite1h int64 `json:"cacheWrite1h,omitempty"`
+	Reasoning    int64 `json:"reasoning,omitempty"`
+}
+
+// DashboardTokenTotals holds nullable canonical Track 1 token totals and the
+// derived cache hit rate (cache_read / (input + cache_read + known_cache_write)).
+// Unknown buckets serialize as JSON null and are never fabricated as 0.
+// Per D11b, token-less (calls-only) events are excluded from hit-rate unknown
+// checks; if any token-bearing event has unknown cacheRead (or input/cacheRead
+// is nil or the denominator is <= 0), CacheHitRate is nil. Otherwise
+// CacheHitRate is computed from known values, and CacheHitRatePartial is true
+// (a true upper bound) whenever any token-bearing event has unknown input or
+// cacheWrite (including legacy rows with NULL cache_write).
+type DashboardTokenTotals struct {
+	Input               *int64                       `json:"input"`
+	Output              *int64                       `json:"output"`
+	CacheRead           *int64                       `json:"cacheRead"`
+	CacheWrite          *int64                       `json:"cacheWrite"`
+	CacheWrite1h        *int64                       `json:"cacheWrite1h"`
+	Reasoning           *int64                       `json:"reasoning"`
+	SummableTokens      *int64                       `json:"summableTokens"`
+	CacheHitRate        *float64                     `json:"cacheHitRate"`
+	CacheHitRatePartial bool                         `json:"cacheHitRatePartial,omitempty"`
+	UnknownEvents       *DashboardTokenUnknownEvents `json:"unknownEvents,omitempty"`
+	Saturated           bool                         `json:"saturated,omitempty"`
+}
+
+// DashboardMeasurement summarizes Track 1 measurement coverage for a dashboard
+// view (derived through the single deriveMeasurementStatus function).
+type DashboardMeasurement struct {
+	Status           string     `json:"status"`
+	UnmeasuredAgents int        `json:"unmeasuredAgents"`
+	StaleAgents      int        `json:"staleAgents"`
+	LastReceiptAt    *time.Time `json:"lastReceiptAt,omitempty"`
+}
+
+// NullableFloatPoint represents a time-series point whose value may be unknown
+// (JSON null), such as daily cache hit rate when input or cacheRead is unknown
+// (including any token-bearing event with unknown cacheRead) or the denominator
+// is zero. Partial is true when at least one token-bearing event had unknown
+// input or cacheWrite on that day, making Value a true upper bound.
+type NullableFloatPoint struct {
+	Timestamp string   `json:"timestamp"`
+	Value     *float64 `json:"value"`
+	Partial   bool     `json:"partial,omitempty"`
+}
+
 // DashboardSummary contains aggregate metric counts for a period.
 type DashboardSummary struct {
 	PeriodDays int `json:"periodDays"`
 	// TimeZone is the resolved IANA zone whose local midnight starts the
-	// period window ("UTC" when the request named no valid zone).
-	TimeZone      string `json:"timeZone"`
+	// period window ("UTC" when the request named no valid zone or when
+	// HubRollupSource falls back to daily UTC rollups).
+	TimeZone string `json:"timeZone"`
+	// Source identifies the backing data source ("cloud_monitoring" or "hub_rollups"),
+	// emitted only when tokenomics.usage_ledger is enabled.
+	Source string `json:"source,omitempty"`
+	// Granularity reports the rollup grain used by HubRollupSource ("hour" or "day").
+	Granularity   string `json:"granularity,omitempty"`
 	TotalSessions int64  `json:"totalSessions"`
 	TotalAPICalls int64  `json:"totalApiCalls"`
 	TotalTokens   int64  `json:"totalTokens"`
 	UniqueAgents  int    `json:"uniqueAgents"`
+	// Tokens carries nullable canonical token buckets when served from Hub rollups.
+	Tokens *DashboardTokenTotals `json:"tokens,omitempty"`
+	// CacheHitRate is cache_read / (input + cache_read + known_cache_write),
+	// or nil when input or cacheRead is unknown (including any token-bearing
+	// event with unknown cacheRead) or the denominator is zero. Token-less
+	// (calls-only) events do not affect the hit rate. When CacheHitRatePartial
+	// is true, at least one token-bearing event had unknown input or cacheWrite
+	// and the rate is a true upper bound.
+	CacheHitRate        *float64 `json:"cacheHitRate,omitempty"`
+	CacheHitRatePartial bool     `json:"cacheHitRatePartial,omitempty"`
+	// Measurement surfaces Track 1 coverage status and agent counts.
+	Measurement *DashboardMeasurement `json:"measurement,omitempty"`
+	// PartialFailure is true when one or more backing sub-queries failed.
+	PartialFailure bool     `json:"partialFailure,omitempty"`
+	PartialErrors  []string `json:"partialErrors,omitempty"`
+	// TelemetryHint surfaces an actionable setup hint when cloud telemetry
+	// cannot export under the current hub/project configuration (for example,
+	// GCP cloud telemetry on in metadata block mode without credentials).
+	TelemetryHint string `json:"telemetryHint,omitempty"`
+
+	// totalSessionsFailed, when true, causes MarshalJSON to serialize
+	// totalSessions as JSON null rather than a fabricated 0.
+	totalSessionsFailed bool
 }
+
+// MarshalJSON preserves the standard struct encoding when totalSessionsFailed
+// is false, and emits "totalSessions": null when the session count query failed
+// so a failed session lookup is never mistaken for 0 sessions.
+func (d DashboardSummary) MarshalJSON() ([]byte, error) {
+	type alias DashboardSummary
+	if !d.totalSessionsFailed {
+		return json.Marshal(alias(d))
+	}
+	return json.Marshal(struct {
+		alias
+		TotalSessions *int64 `json:"totalSessions"`
+	}{
+		alias:         alias(d),
+		TotalSessions: nil,
+	})
+}
+
+const missingGCPTelemetryCredentialsHint = "Cloud telemetry is enabled for GCP, but the default metadata mode is block and the scion-telemetry-gcp-credentials secret is not configured. Agents without an assigned service account cannot export metrics to Cloud Monitoring, so this dashboard will stay empty. Configure the scion-telemetry-gcp-credentials Hub secret, assign a service account (--service-account), or remove provider: gcp and point telemetry.cloud.endpoint at a local OpenTelemetry Collector."
 
 // TimeSeriesPoint represents a single data point in a time series.
 type TimeSeriesPoint struct {
@@ -251,30 +400,56 @@ type LabeledTimeSeries struct {
 type SessionsView struct {
 	PeriodDays int `json:"periodDays"`
 	// TimeZone is the resolved IANA zone the day buckets are calendar days
-	// of ("UTC" when the request named no valid zone).
-	TimeZone     string            `json:"timeZone"`
-	DailyCounts  []TimeSeriesPoint `json:"dailyCounts"`
-	ActiveAgents []TimeSeriesPoint `json:"activeAgents"`
+	// of ("UTC" when the request named no valid zone or when HubRollupSource
+	// falls back to daily UTC rollups).
+	TimeZone       string                `json:"timeZone"`
+	Source         string                `json:"source,omitempty"`
+	Granularity    string                `json:"granularity,omitempty"`
+	DailyCounts    []TimeSeriesPoint     `json:"dailyCounts"`
+	ActiveAgents   []TimeSeriesPoint     `json:"activeAgents"`
+	Truncated      bool                  `json:"truncated,omitempty"`
+	Measurement    *DashboardMeasurement `json:"measurement,omitempty"`
+	PartialFailure bool                  `json:"partialFailure,omitempty"`
+	PartialErrors  []string              `json:"partialErrors,omitempty"`
 }
 
-// ModelCallsView contains API call data grouped by model and harness.
+// ModelCallsView contains API call data grouped by model, harness, and
+// (when served from Hub rollups) optionally by user.
 type ModelCallsView struct {
 	PeriodDays int `json:"periodDays"`
 	// TimeZone is the resolved IANA zone the day buckets are calendar days of.
-	TimeZone  string              `json:"timeZone"`
-	ByModel   []LabeledTimeSeries `json:"byModel"`
-	ByHarness []LabeledTimeSeries `json:"byHarness"`
+	TimeZone       string                `json:"timeZone"`
+	Source         string                `json:"source,omitempty"`
+	Granularity    string                `json:"granularity,omitempty"`
+	GroupBy        string                `json:"groupBy,omitempty"`
+	ByModel        []LabeledTimeSeries   `json:"byModel"`
+	ByHarness      []LabeledTimeSeries   `json:"byHarness"`
+	ByUser         []LabeledTimeSeries   `json:"byUser,omitempty"`
+	Truncated      bool                  `json:"truncated,omitempty"`
+	Measurement    *DashboardMeasurement `json:"measurement,omitempty"`
+	PartialFailure bool                  `json:"partialFailure,omitempty"`
+	PartialErrors  []string              `json:"partialErrors,omitempty"`
 }
 
-// TokensView contains token usage data grouped by model.
+// TokensView contains token usage data grouped by model (or harness/user when
+// requested via groupBy on HubRollupSource).
 type TokensView struct {
 	PeriodDays int `json:"periodDays"`
 	// TimeZone is the resolved IANA zone the day buckets are calendar days of.
-	TimeZone   string              `json:"timeZone"`
-	Input      []LabeledTimeSeries `json:"input"`
-	Output     []LabeledTimeSeries `json:"output"`
-	CacheRead  []LabeledTimeSeries `json:"cacheRead"`
-	CacheWrite []LabeledTimeSeries `json:"cacheWrite"`
+	TimeZone          string                `json:"timeZone"`
+	Source            string                `json:"source,omitempty"`
+	Granularity       string                `json:"granularity,omitempty"`
+	GroupBy           string                `json:"groupBy,omitempty"`
+	Input             []LabeledTimeSeries   `json:"input"`
+	Output            []LabeledTimeSeries   `json:"output"`
+	CacheRead         []LabeledTimeSeries   `json:"cacheRead"`
+	CacheWrite        []LabeledTimeSeries   `json:"cacheWrite"`
+	Totals            *DashboardTokenTotals `json:"totals,omitempty"`
+	DailyCacheHitRate []NullableFloatPoint  `json:"dailyCacheHitRate,omitempty"`
+	Truncated         bool                  `json:"truncated,omitempty"`
+	Measurement       *DashboardMeasurement `json:"measurement,omitempty"`
+	PartialFailure    bool                  `json:"partialFailure,omitempty"`
+	PartialErrors     []string              `json:"partialErrors,omitempty"`
 }
 
 func (s *MetricsDashboardService) getCached(key string) (interface{}, bool) {
@@ -291,14 +466,28 @@ func (s *MetricsDashboardService) setCache(key string, data interface{}) {
 	s.setZonedCache(key, "", data)
 }
 
+func (s *MetricsDashboardService) setCacheForProject(projectID, key string, data interface{}) {
+	s.setZonedCacheForProject(projectID, key, "", data)
+}
+
 // setZonedCache stores a view computed for the resolved zone name zone. It
 // first drops expired entries, so the map does not grow without bound. A
 // zone other than UTC is cached only while fewer than maxCachedZones
 // distinct non-UTC zones have live entries (or this zone already has one);
 // otherwise the view is returned uncached. It reports whether it cached.
 func (s *MetricsDashboardService) setZonedCache(key, zone string, data interface{}) bool {
+	return s.setZonedCacheForProject(s.ProjectID(), key, zone, data)
+}
+
+// setZonedCacheForProject stores a view only if the service is still targeting
+// expectedProjectID, preventing an in-flight query started before a
+// SetProjectID retarget from populating the new project's cache.
+func (s *MetricsDashboardService) setZonedCacheForProject(expectedProjectID, key, zone string, data interface{}) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.projectID != expectedProjectID {
+		return false
+	}
 	now := time.Now()
 	for k, e := range s.cache {
 		if now.Sub(e.fetchedAt) > cacheTTL {
@@ -328,6 +517,9 @@ type queryConfig struct {
 	// Location is the zone whose calendar days the series are bucketed by.
 	// nil means UTC.
 	Location *time.Location
+	// GroupBy requests a breakdown dimension ("model", "harness", "user") on
+	// grouped views (supported by HubRollupSource; empty means default).
+	GroupBy string
 }
 
 // WithProjectID filters metrics to a specific project.
@@ -340,6 +532,11 @@ func WithProjectID(id string) QueryOption {
 // resolveDashboardTimeZone; nil means UTC.
 func WithTimeZone(loc *time.Location) QueryOption {
 	return func(c *queryConfig) { c.Location = loc }
+}
+
+// WithGroupBy requests a specific grouping dimension ("model", "harness", or "user").
+func WithGroupBy(dim string) QueryOption {
+	return func(c *queryConfig) { c.GroupBy = dim }
 }
 
 // location returns the bucketing zone, UTC when none was set.
@@ -441,6 +638,7 @@ func queryGroupedMetricsView[T any](
 	build func([][]LabeledTimeSeries) *T,
 ) (*T, error) {
 	cfg := applyQueryOptions(opts)
+	gcpProject := s.ProjectID()
 	cacheKey := cfg.cacheKey(cachePrefix, periodDays)
 	if cached, ok := s.getCached(cacheKey); ok {
 		return cached.(*T), nil
@@ -461,7 +659,7 @@ func queryGroupedMetricsView[T any](
 		return view, err
 	}
 
-	s.setZonedCache(cacheKey, cfg.zoneName(), view)
+	s.setZonedCacheForProject(gcpProject, cacheKey, cfg.zoneName(), view)
 	return view, nil
 }
 
@@ -488,6 +686,7 @@ func tokenTypeFilter(tokenType string) string {
 // QuerySummary returns aggregate metric counts for the given period.
 func (s *MetricsDashboardService) QuerySummary(ctx context.Context, periodDays int, opts ...QueryOption) (*DashboardSummary, error) {
 	cfg := applyQueryOptions(opts)
+	gcpProject := s.ProjectID()
 	cacheKey := cfg.cacheKey("summary", periodDays)
 	if cached, ok := s.getCached(cacheKey); ok {
 		return cached.(*DashboardSummary), nil
@@ -531,13 +730,14 @@ func (s *MetricsDashboardService) QuerySummary(ctx context.Context, periodDays i
 		return summary, fmt.Errorf("partial query failures: %s", strings.Join(queryErrors, "; "))
 	}
 
-	s.setZonedCache(cacheKey, cfg.zoneName(), summary)
+	s.setZonedCacheForProject(gcpProject, cacheKey, cfg.zoneName(), summary)
 	return summary, nil
 }
 
 // QuerySessions returns daily session counts and active agent counts.
 func (s *MetricsDashboardService) QuerySessions(ctx context.Context, periodDays int, opts ...QueryOption) (*SessionsView, error) {
 	cfg := applyQueryOptions(opts)
+	gcpProject := s.ProjectID()
 	cacheKey := cfg.cacheKey("sessions", periodDays)
 	if cached, ok := s.getCached(cacheKey); ok {
 		return cached.(*SessionsView), nil
@@ -571,7 +771,7 @@ func (s *MetricsDashboardService) QuerySessions(ctx context.Context, periodDays 
 		return view, fmt.Errorf("partial query failures: %s", strings.Join(queryErrors, "; "))
 	}
 
-	s.setZonedCache(cacheKey, cfg.zoneName(), view)
+	s.setZonedCacheForProject(gcpProject, cacheKey, cfg.zoneName(), view)
 	return view, nil
 }
 
@@ -618,7 +818,7 @@ func (s *MetricsDashboardService) fetchTimeSeries(ctx context.Context, metricNam
 	}
 
 	req := &monitoringpb.ListTimeSeriesRequest{
-		Name:   fmt.Sprintf("projects/%s", s.projectID),
+		Name:   fmt.Sprintf("projects/%s", s.ProjectID()),
 		Filter: filter,
 		Interval: &monitoringpb.TimeInterval{
 			StartTime: timestamppb.New(fetchStart),
@@ -928,15 +1128,44 @@ func (s *MetricsDashboardService) queryDailyUniqueCount(ctx context.Context, met
 
 // ProjectMetricsSummary contains lightweight scalar metrics for a project's status bar.
 type ProjectMetricsSummary struct {
-	SessionsCount24h int64  `json:"sessionsCount24h"`
-	APICalls24h      int64  `json:"apiCalls24h"`
-	TokenUsage24h    int64  `json:"tokenUsage24h"`
-	ActiveAgents24h  int    `json:"activeAgents24h"`
-	PeriodLabel      string `json:"periodLabel"`
+	Source              string                `json:"source,omitempty"`
+	Granularity         string                `json:"granularity,omitempty"`
+	SessionsCount24h    int64                 `json:"sessionsCount24h"`
+	APICalls24h         int64                 `json:"apiCalls24h"`
+	TokenUsage24h       int64                 `json:"tokenUsage24h"`
+	ActiveAgents24h     int                   `json:"activeAgents24h"`
+	PeriodLabel         string                `json:"periodLabel"`
+	Tokens              *DashboardTokenTotals `json:"tokens,omitempty"`
+	CacheHitRate        *float64              `json:"cacheHitRate,omitempty"`
+	CacheHitRatePartial bool                  `json:"cacheHitRatePartial,omitempty"`
+	Measurement         *DashboardMeasurement `json:"measurement,omitempty"`
+	PartialFailure      bool                  `json:"partialFailure,omitempty"`
+	PartialErrors       []string              `json:"partialErrors,omitempty"`
+
+	// sessionsFailed, when true, causes MarshalJSON to serialize
+	// sessionsCount24h as JSON null rather than a fabricated 0.
+	sessionsFailed bool
+}
+
+// MarshalJSON preserves the standard struct encoding when sessionsFailed is
+// false, and emits "sessionsCount24h": null when the session count query failed.
+func (p ProjectMetricsSummary) MarshalJSON() ([]byte, error) {
+	type alias ProjectMetricsSummary
+	if !p.sessionsFailed {
+		return json.Marshal(alias(p))
+	}
+	return json.Marshal(struct {
+		alias
+		SessionsCount24h *int64 `json:"sessionsCount24h"`
+	}{
+		alias:            alias(p),
+		SessionsCount24h: nil,
+	})
 }
 
 // QueryProjectSummary returns lightweight scalar metrics for a project over the last 24 hours.
 func (s *MetricsDashboardService) QueryProjectSummary(ctx context.Context, projectID string) (*ProjectMetricsSummary, error) {
+	gcpProject := s.ProjectID()
 	cacheKey := fmt.Sprintf("project-summary:%s", projectID)
 	if cached, ok := s.getCached(cacheKey); ok {
 		return cached.(*ProjectMetricsSummary), nil
@@ -983,8 +1212,140 @@ func (s *MetricsDashboardService) QueryProjectSummary(ctx context.Context, proje
 		return summary, fmt.Errorf("partial query failures: %s", strings.Join(queryErrors, "; "))
 	}
 
-	s.setCache(cacheKey, summary)
+	s.setCacheForProject(gcpProject, cacheKey, summary)
 	return summary, nil
+}
+
+// currentMetricsDashboard returns the active MetricsDashboardService, or nil.
+func (s *Server) currentMetricsDashboard() *MetricsDashboardService {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.metricsDashboard
+}
+
+// newMetricsDashboardService constructs a MetricsDashboardService using the
+// configured factory (or NewMetricsDashboardService in production).
+func (s *Server) newMetricsDashboardService(ctx context.Context, projectID string) (*MetricsDashboardService, error) {
+	if s.metricsDashboardFactory != nil {
+		return s.metricsDashboardFactory(ctx, projectID)
+	}
+	return NewMetricsDashboardService(ctx, projectID)
+}
+
+// applyMetricsDashboardProject updates s.metricsDashboard to target projectID:
+// retargeting an existing service in place (clearing its cache), creating a
+// new service when previously unconfigured, or closing and clearing it when
+// projectID is empty. Callers hold s.settingsApply.mu and must NOT hold s.mu.
+func (s *Server) applyMetricsDashboardProject(projectID string) bool {
+	cur := s.currentMetricsDashboard()
+	curProject := ""
+	if cur != nil {
+		curProject = cur.ProjectID()
+	}
+	if curProject == projectID {
+		return false
+	}
+	if projectID == "" {
+		s.mu.Lock()
+		old := s.metricsDashboard
+		s.metricsDashboard = nil
+		s.mu.Unlock()
+		if old != nil {
+			if err := old.Close(); err != nil {
+				slog.Warn("Failed to close metrics dashboard", "error", err)
+			}
+			slog.Info("Metrics dashboard service disabled (no telemetry project ID)")
+			return true
+		}
+		return false
+	}
+	if cur != nil {
+		cur.SetProjectID(projectID)
+		slog.Info("Metrics dashboard service retargeted", "previous_project", curProject, "project", projectID)
+		return true
+	}
+	metricsSvc, err := s.newMetricsDashboardService(context.Background(), projectID)
+	if err != nil {
+		slog.Warn("Failed to initialize metrics dashboard service", "project", projectID, "error", err)
+		return false
+	}
+	s.mu.Lock()
+	s.metricsDashboard = metricsSvc
+	s.mu.Unlock()
+	slog.Info("Metrics dashboard service initialized", "project", projectID)
+	return true
+}
+
+// requiresHubRollupBreakdown reports whether a dashboard request asks for a
+// breakdown dimension that Cloud Monitoring cannot provide (per-user on any
+// grouped view, or per-harness on the tokens view).
+func requiresHubRollupBreakdown(view, groupBy string) bool {
+	if groupBy == "" {
+		return false
+	}
+	if groupBy == store.UsageGroupByUser {
+		return true
+	}
+	if view == "tokens" && groupBy == store.UsageGroupByHarness {
+		return true
+	}
+	return false
+}
+
+// validateDashboardGroupBy validates the optional groupBy query parameter on
+// metrics dashboard requests.
+func validateDashboardGroupBy(view, raw string) (string, error) {
+	g := strings.TrimSpace(raw)
+	if g == "" {
+		return "", nil
+	}
+	switch g {
+	case store.UsageGroupByModel, store.UsageGroupByHarness, store.UsageGroupByUser:
+	default:
+		return "", fmt.Errorf("invalid groupBy %q: valid values are model, harness, user", g)
+	}
+	if view != "model-calls" && view != "tokens" {
+		return "", fmt.Errorf("groupBy is only supported on model-calls and tokens views")
+	}
+	return g, nil
+}
+
+// selectMetricsDashboardSource chooses the backing MetricsDashboardSource for
+// the given view and optional breakdown dimension using the already-resolved
+// ledgerEnabled flag (resolved once per request):
+//   - When ledgerEnabled is false: Cloud Monitoring only (nil if unconfigured;
+//     callers preserve pre-existing 503 / unavailable behavior).
+//   - When ledgerEnabled is true:
+//     1. Default to HubRollupSource when Cloud Monitoring is unconfigured.
+//     2. Route to HubRollupSource for breakdowns Cloud Monitoring cannot
+//     provide (per-user, or per-harness on tokens), even when Cloud Monitoring
+//     is configured.
+//     3. Otherwise use MetricsDashboardService (Cloud Monitoring).
+func (s *Server) selectMetricsDashboardSource(ledgerEnabled bool, view, groupBy string) MetricsDashboardSource {
+	cm := s.currentMetricsDashboard()
+	if !ledgerEnabled {
+		if cm == nil {
+			return nil
+		}
+		return cm
+	}
+	if cm == nil || requiresHubRollupBreakdown(view, groupBy) {
+		if s.store != nil {
+			src := NewHubRollupSource(s.store)
+			src.hourlyRetentionDays = func() int {
+				return s.usageRetentionConfig().HourlyRollupsDays
+			}
+			src.newCapabilityLookup = func(ctx context.Context) usageCapabilityLookup {
+				return newUsageCapabilityMemo(ctx, s).resolve
+			}
+			return src
+		}
+		if cm == nil {
+			return nil
+		}
+		return cm
+	}
+	return cm
 }
 
 // handleProjectMetricsSummary returns lightweight metrics summary for a project.
@@ -993,6 +1354,10 @@ func (s *Server) handleProjectMetricsSummary(w http.ResponseWriter, r *http.Requ
 
 	if r.Method != http.MethodGet {
 		MethodNotAllowed(w, http.MethodGet)
+		return
+	}
+
+	if !checkAgentReadScope(w, r) {
 		return
 	}
 
@@ -1034,20 +1399,27 @@ func (s *Server) handleProjectMetricsSummary(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	// If metrics service is not configured, return unavailable indicator
-	if s.metricsDashboard == nil {
+	// If no metrics source is available, return unavailable indicator.
+	ledgerEnabled := s.experimentEnabled(experiments.TokenomicsUsageLedger)
+	dashboard := s.selectMetricsDashboardSource(ledgerEnabled, "summary", "")
+	if dashboard == nil {
 		writeJSON(w, http.StatusOK, map[string]interface{}{"available": false})
 		return
 	}
 
-	data, err := s.metricsDashboard.QueryProjectSummary(ctx, projectID)
+	data, err := dashboard.QueryProjectSummary(ctx, projectID)
 	if err != nil {
 		if data == nil {
 			writeError(w, http.StatusInternalServerError, ErrCodeInternalError,
 				"Failed to query project metrics summary", nil)
 			return
 		}
-		slog.Warn("Partial project metrics summary failure", "projectID", projectID, "error", err)
+		slog.Warn("Partial project metrics summary failure", "projectID", projectID, "source", dashboard.Name(), "error", err)
+	}
+	if ledgerEnabled && data != nil && data.Source == "" {
+		cp := *data
+		cp.Source = dashboard.Name()
+		data = &cp
 	}
 	writeJSON(w, http.StatusOK, data)
 }
@@ -1082,6 +1454,10 @@ func (s *Server) handleAdminMetricsDashboard(w http.ResponseWriter, r *http.Requ
 
 // handleProjectMetricsDashboard serves the per-project metrics dashboard.
 func (s *Server) handleProjectMetricsDashboard(w http.ResponseWriter, r *http.Request, projectID, _ string) {
+	if !checkAgentReadScope(w, r) {
+		return
+	}
+
 	ctx := r.Context()
 
 	// Verify project exists
@@ -1132,15 +1508,35 @@ func (s *Server) serveMetricsDashboard(w http.ResponseWriter, r *http.Request, o
 		return
 	}
 
-	if s.metricsDashboard == nil {
+	view := r.URL.Query().Get("view")
+	if view == "" {
+		view = "summary"
+	}
+
+	// Resolve the experiment flag once per request (O2). When off, ignore
+	// groupBy and omit the source field so experiment-off responses stay
+	// byte-for-byte unchanged (O1, O5).
+	ledgerEnabled := s.experimentEnabled(experiments.TokenomicsUsageLedger)
+	var groupBy string
+	if ledgerEnabled {
+		var err error
+		groupBy, err = validateDashboardGroupBy(view, r.URL.Query().Get("groupBy"))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_group_by", err.Error(), nil)
+			return
+		}
+	}
+
+	dashboard := s.selectMetricsDashboardSource(ledgerEnabled, view, groupBy)
+	if dashboard == nil {
 		writeError(w, http.StatusServiceUnavailable, "metrics_unavailable",
 			"Metrics dashboard is not configured (no telemetry project ID)", nil)
 		return
 	}
-
-	view := r.URL.Query().Get("view")
-	if view == "" {
-		view = "summary"
+	if requiresHubRollupBreakdown(view, groupBy) && dashboard.Name() != MetricsSourceHubRollups {
+		writeError(w, http.StatusBadRequest, "invalid_group_by",
+			fmt.Sprintf("groupBy=%s requires the Hub usage ledger", groupBy), nil)
+		return
 	}
 
 	periodStr := r.URL.Query().Get("period")
@@ -1157,59 +1553,87 @@ func (s *Server) serveMetricsDashboard(w http.ResponseWriter, r *http.Request, o
 	// into the caller's backing array.
 	loc := resolveDashboardTimeZone(r.URL.Query().Get("tz"))
 	opts = append(opts[:len(opts):len(opts)], WithTimeZone(loc))
+	if groupBy != "" {
+		opts = append(opts, WithGroupBy(groupBy))
+	}
 
 	ctx := r.Context()
 
 	switch view {
 	case "summary":
-		data, err := s.metricsDashboard.QuerySummary(ctx, periodDays, opts...)
+		data, err := dashboard.QuerySummary(ctx, periodDays, opts...)
 		if err != nil {
 			if data == nil {
 				writeError(w, http.StatusInternalServerError, ErrCodeInternalError,
 					"Failed to query metrics summary", nil)
 				return
 			}
-			slog.Warn("Partial metrics query failure", "view", view, "error", err)
-
+			slog.Warn("Partial metrics query failure", "view", view, "source", dashboard.Name(), "error", err)
+		}
+		var hint string
+		if dashboard.Name() == MetricsSourceCloudMonitoring {
+			hint = s.metricsTelemetryHint(ctx, applyQueryOptions(opts).ProjectID)
+		}
+		if (ledgerEnabled && data.Source == "") || hint != "" {
+			cp := *data
+			if ledgerEnabled && cp.Source == "" {
+				cp.Source = dashboard.Name()
+			}
+			if hint != "" {
+				cp.TelemetryHint = hint
+			}
+			data = &cp
 		}
 		writeJSON(w, http.StatusOK, data)
 
 	case "sessions":
-		data, err := s.metricsDashboard.QuerySessions(ctx, periodDays, opts...)
+		data, err := dashboard.QuerySessions(ctx, periodDays, opts...)
 		if err != nil {
 			if data == nil {
 				writeError(w, http.StatusInternalServerError, ErrCodeInternalError,
 					"Failed to query session metrics", nil)
 				return
 			}
-			slog.Warn("Partial metrics query failure", "view", view, "error", err)
-
+			slog.Warn("Partial metrics query failure", "view", view, "source", dashboard.Name(), "error", err)
+		}
+		if ledgerEnabled && data.Source == "" {
+			cp := *data
+			cp.Source = dashboard.Name()
+			data = &cp
 		}
 		writeJSON(w, http.StatusOK, data)
 
 	case "model-calls":
-		data, err := s.metricsDashboard.QueryModelCalls(ctx, periodDays, opts...)
+		data, err := dashboard.QueryModelCalls(ctx, periodDays, opts...)
 		if err != nil {
 			if data == nil {
 				writeError(w, http.StatusInternalServerError, ErrCodeInternalError,
 					"Failed to query model call metrics", nil)
 				return
 			}
-			slog.Warn("Partial metrics query failure", "view", view, "error", err)
-
+			slog.Warn("Partial metrics query failure", "view", view, "source", dashboard.Name(), "error", err)
+		}
+		if ledgerEnabled && data.Source == "" {
+			cp := *data
+			cp.Source = dashboard.Name()
+			data = &cp
 		}
 		writeJSON(w, http.StatusOK, data)
 
 	case "tokens":
-		data, err := s.metricsDashboard.QueryTokens(ctx, periodDays, opts...)
+		data, err := dashboard.QueryTokens(ctx, periodDays, opts...)
 		if err != nil {
 			if data == nil {
 				writeError(w, http.StatusInternalServerError, ErrCodeInternalError,
 					"Failed to query token metrics", nil)
 				return
 			}
-			slog.Warn("Partial metrics query failure", "view", view, "error", err)
-
+			slog.Warn("Partial metrics query failure", "view", view, "source", dashboard.Name(), "error", err)
+		}
+		if ledgerEnabled && data.Source == "" {
+			cp := *data
+			cp.Source = dashboard.Name()
+			data = &cp
 		}
 		writeJSON(w, http.StatusOK, data)
 
@@ -1217,4 +1641,101 @@ func (s *Server) serveMetricsDashboard(w http.ResponseWriter, r *http.Request, o
 		writeError(w, http.StatusBadRequest, "invalid_view",
 			fmt.Sprintf("Unknown view: %s. Valid views: summary, sessions, model-calls, tokens", view), nil)
 	}
+}
+
+// metricsTelemetryHint returns an actionable dashboard hint when GCP cloud
+// telemetry is enabled, the effective default metadata mode is block, and the
+// scion-telemetry-gcp-credentials secret is not configured.
+func (s *Server) metricsTelemetryHint(ctx context.Context, projectID string) string {
+	tel := s.hubTelemetryDefault()
+	if tel == nil || tel.Cloud == nil || tel.Cloud.Provider != "gcp" {
+		return ""
+	}
+	if tel.Cloud.Enabled != nil && !*tel.Cloud.Enabled {
+		return ""
+	}
+
+	var project *store.Project
+	if projectID != "" && s.store != nil {
+		if p, err := s.store.GetProject(ctx, projectID); err == nil {
+			project = p
+		}
+	}
+	if policy := projectTelemetryPolicy(project); policy != nil {
+		if !*policy {
+			return ""
+		}
+	} else if tel.Enabled != nil && !*tel.Enabled {
+		return ""
+	}
+
+	mode := s.hubAgentDefaults().DefaultGCPIdentityMode
+	if project != nil {
+		if pm := projectSettingsFromAnnotations(project).DefaultGCPIdentityMode; pm != "" {
+			mode = pm
+		}
+	}
+	if mode != "" && mode != store.GCPMetadataModeBlock {
+		return ""
+	}
+	if mode == "" && s.allBrokersKubernetesOnly(ctx) {
+		return ""
+	}
+
+	if s.secretBackend == nil {
+		return ""
+	}
+	meta, err := s.secretBackend.GetMeta(ctx, telemetryGCPCredentialsSecretName, store.ScopeHub, s.hubID)
+	if err == nil && meta != nil && meta.SecretType == store.SecretTypeFile && secret.HubSecretDeliverable(*meta) {
+		return ""
+	}
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return ""
+	}
+	if projectID != "" {
+		pMeta, pErr := s.secretBackend.GetMeta(ctx, telemetryGCPCredentialsSecretName, store.ScopeProject, projectID)
+		if pErr == nil && pMeta != nil && pMeta.SecretType == store.SecretTypeFile {
+			return ""
+		}
+		if pErr != nil && !errors.Is(pErr, store.ErrNotFound) {
+			return ""
+		}
+	}
+	if userIdent := GetUserIdentityFromContext(ctx); userIdent != nil && userIdent.ID() != "" {
+		uMeta, uErr := s.secretBackend.GetMeta(ctx, telemetryGCPCredentialsSecretName, store.ScopeUser, userIdent.ID())
+		if uErr == nil && uMeta != nil && uMeta.SecretType == store.SecretTypeFile {
+			return ""
+		}
+		if uErr != nil && !errors.Is(uErr, store.ErrNotFound) {
+			return ""
+		}
+	}
+
+	return missingGCPTelemetryCredentialsHint
+}
+
+// allBrokersKubernetesOnly reports whether the hub has at least one registered
+// runtime broker and every registered broker profile is a Kubernetes runtime
+// (where an unset GCP identity mode defaults to passthrough rather than block).
+func (s *Server) allBrokersKubernetesOnly(ctx context.Context) bool {
+	if s.store == nil {
+		return false
+	}
+	res, err := s.store.ListRuntimeBrokers(ctx, store.RuntimeBrokerFilter{}, store.ListOptions{})
+	if err != nil || res == nil || len(res.Items) == 0 {
+		return false
+	}
+	sawProfile := false
+	for _, b := range res.Items {
+		if len(b.Profiles) == 0 {
+			return false
+		}
+		for _, p := range b.Profiles {
+			sawProfile = true
+			if !isKubernetesRuntimeType(p.Type) {
+				return false
+			}
+		}
+	}
+	return sawProfile
 }

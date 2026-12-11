@@ -17,6 +17,8 @@ package cmd
 import (
 	"context"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 	"time"
 
@@ -26,15 +28,19 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// scopeInferSentinel is used as NoOptDefVal for --project and --broker flags,
-// allowing bare flag usage (e.g. --project) to infer scope from settings.
-const scopeInferSentinel = "\x00"
+// scopeInferSentinel is used as NoOptDefVal for optional-value flags such as
+// --project and --broker on hub env/secret and --descendants/--ancestors/--lineage
+// on list, allowing bare flag usage (e.g. --project) to infer the target.
+//
+// It must be printable (pflag uses NUL "\x00" as its internal usage column
+// marker, so control bytes corrupt --help output) and angle-bracketed so it
+// cannot collide with valid slugs, names, or UUIDs.
+const scopeInferSentinel = "<inferred>"
 
 var (
 	envProjectScope string
 	envBrokerScope  string
 	envScope        string
-	envOutputJSON   bool
 	envAlways       bool
 	envAsNeeded     bool
 	envSecret       bool
@@ -175,9 +181,6 @@ func init() {
 		cmd.Flags().Lookup("broker").NoOptDefVal = scopeInferSentinel
 	}
 
-	hubEnvGetCmd.Flags().BoolVar(&envOutputJSON, "json", false, "Output in JSON format")
-	hubEnvListCmd.Flags().BoolVar(&envOutputJSON, "json", false, "Output in JSON format")
-
 	// Injection mode and secret flags for set command
 	hubEnvSetCmd.Flags().BoolVar(&envAlways, "always", false, "Always inject this variable at its scope")
 	hubEnvSetCmd.Flags().BoolVar(&envAsNeeded, "as-needed", false, "Only inject when requested by a template (default)")
@@ -285,8 +288,41 @@ func resolveScopeID(ctx context.Context, client hubclient.Client, scope, scopeID
 			return "", err
 		}
 		return broker.ID, nil
+	case "agent":
+		return resolveAgentScopeID(ctx, client, nil, uat, scopeID, os.Stderr)
 	}
 	return scopeID, nil
+}
+
+// resolveAgentScopeID resolves an agent name, slug, or ID to its UUID.
+// When a project can be inferred from settings/context, resolution is scoped
+// to that project (paginating through all agents in the project); otherwise
+// it warns to errOut, paginates across all accessible agents, and detects
+// same-name ambiguity.
+func resolveAgentScopeID(ctx context.Context, client hubclient.Client, settings *config.Settings, uat bool, agentRef string, errOut io.Writer) (string, error) {
+	if _, err := uuid.Parse(agentRef); err == nil {
+		return agentRef, nil
+	}
+	if errOut == nil {
+		errOut = os.Stderr
+	}
+	agentSvc := client.Agents()
+	if projRef, _, err := inferScopeProject(settings); err == nil && projRef != "" {
+		if proj, perr := resolveProjectByNameOrID(ctx, client, projRef, uat); perr == nil && proj != nil && proj.ID != "" {
+			agentSvc = client.ProjectAgents(proj.ID)
+		} else if perr != nil {
+			_, _ = fmt.Fprintf(errOut, "Warning: could not resolve inferred project %q (%v); resolving agent %q across all accessible projects\n", projRef, perr, agentRef)
+		} else {
+			_, _ = fmt.Fprintf(errOut, "Warning: inferred project %q returned no project ID; resolving agent %q across all accessible projects\n", projRef, agentRef)
+		}
+	} else {
+		_, _ = fmt.Fprintf(errOut, "Warning: no project context found; resolving agent %q across all accessible projects\n", agentRef)
+	}
+	agent, err := resolveReferenceAgent(ctx, agentSvc, agentRef)
+	if err != nil {
+		return "", err
+	}
+	return agent.ID, nil
 }
 
 func runEnvSet(cmd *cobra.Command, args []string) error {
@@ -430,7 +466,7 @@ func runEnvGet(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to get environment variable: %w", err)
 	}
 
-	if wantJSON(envOutputJSON) {
+	if isJSONOutput() {
 		return outputJSON(newEnvVarOutput(envVar))
 	}
 
@@ -459,7 +495,7 @@ func runEnvList(cmd *cobra.Command, _ []string) error {
 		return fmt.Errorf("failed to list environment variables: %w", err)
 	}
 
-	if wantJSON(envOutputJSON) {
+	if isJSONOutput() {
 		listScope := resp.Scope
 		if listScope == "" {
 			listScope = scope

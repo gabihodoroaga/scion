@@ -36,13 +36,20 @@ import { LitElement, html, css, nothing } from 'lit';
 import { customElement, state } from 'lit/decorators.js';
 
 import { apiFetch, extractApiError } from '../../client/api.js';
+import { agentParentTrail, current, type Named } from '../../client/crumbs.js';
+import { cachedProjectLabel, projectDisplayName } from '../../client/project-label.js';
 import { showPendingSecretsStartHint } from '../../client/pending-secrets.js';
 import { navigateTo } from '../../client/navigation.js';
 import { lifecycleActionErrorMessage } from '../../client/agent-delete.js';
 import { dispatchPageTitle } from '../../client/page-title.js';
+import {
+  getAgentPageCurrentAgent,
+  setAgentPageCurrentAgent,
+} from '../../client/terminal-workspace-events.js';
 import { GCPServiceAccountsLoader } from '../../client/gcp-sa-accounts-loader.js';
 import { getPublicSettings } from '../../client/server-feature-flags.js';
 import { agentStatusBadge } from '../../shared/agent-state-display.js';
+import { neverSuspendBadge, neverSuspendBadgeStyles } from '../../shared/never-suspend.js';
 import {
   heldReincarnateKeys,
   REINCARNATE_CONFIRM_MESSAGE,
@@ -50,11 +57,17 @@ import {
 import { GcpIdentityState } from '../../shared/gcp-identity-state.js';
 import { assignStatusTarget } from '../../shared/gcp-sa-assign-status.js';
 import { isTargetKubernetesOnly } from '../../shared/runtime-kind.js';
-import { isFeatureEnabled, AGENT_EDIT_FLAG } from '../../utils/feature-flags.js';
+import {
+  isFeatureEnabled,
+  AGENT_EDIT_FLAG,
+  AGENT_SECRETS_FLAG,
+  FEATURE_FLAGS_CHANGED_EVENT,
+} from '../../utils/feature-flags.js';
 import { showToast } from '../../utils/toast.js';
 import { can } from '../../shared/types.js';
 import type {
   Agent,
+  AgentEditability,
   AgentInlineConfig,
   AgentUpdateDisposition,
   RuntimeBroker,
@@ -70,6 +83,7 @@ import type {
 import { showConfirm } from '../shared/confirm-dialog.js';
 import '../shared/agent-config-form.js';
 import '../shared/detail-header.js';
+import '../shared/secret-list.js';
 import '../shared/status-badge.js';
 import './not-found.js';
 
@@ -77,6 +91,8 @@ import './not-found.js';
 interface AgentPatchResponse {
   disposition?: AgentUpdateDisposition;
   warnings?: string[];
+  /** True when suspendPolicy was set to "never" while an auto-suspend was already in flight. */
+  suspensionInFlight?: boolean;
   /** The agent's pending config edits after the save (held edits on). */
   pendingConfig?: { config?: Record<string, unknown> } | null;
 }
@@ -173,6 +189,9 @@ export function agentEditTopValues(agent: Agent, hubAutoExpose = false): AgentCo
     labels: agent.labels ?? {},
     explicitTimezone: applied?.explicitTimezone,
     explicitTimezoneLegacy: applied?.explicitTimezoneLegacy,
+    resolvedTimezone: agent.resolvedTimezone,
+    timezoneSource: agent.timezoneSource,
+    suspendPolicy: agent.suspendPolicy,
     messageMode: agent.messageMode,
     agentRole: applied?.agentRole,
     env: applied?.env,
@@ -196,23 +215,46 @@ export function agentEditTopValues(agent: Agent, hubAutoExpose = false): AgentCo
   };
 }
 
+/** Phases with a live container, or one being created or removed. */
+const LIVE_PHASES: ReadonlySet<string> = new Set([
+  'provisioning',
+  'cloning',
+  'starting',
+  'running',
+  'stopping',
+]);
+
 /**
  * One line summarizing a save's disposition, by when each edit takes
  * effect. pending is the agent's pending config keys after the save (the
  * keys of the response's pendingConfig.config): a heldForReincarnate key
  * that is pending stays pending as a whole through every start, until a
- * reincarnation applies it.
+ * reincarnation applies it. On a live agent, applied keys whose editability
+ * disposition is `now` (such as explicitTimezone) are stored now and take
+ * effect at the next start rather than on the running container.
  */
 export function dispositionSummary(
   d: AgentUpdateDisposition | undefined,
-  pending: readonly string[] = []
+  pending: readonly string[] = [],
+  context?: { phase?: string | undefined; editability?: AgentEditability | null | undefined }
 ): string {
   const short = (k: string) => k.replace(/^config\./, '');
   const names = (keys: string[] | undefined) => (keys ?? []).map(short).join(', ');
   const isPending = new Set(pending);
+  const phase = context?.editability?.phase ?? context?.phase;
+  const isLive = Boolean(phase && LIVE_PHASES.has(phase));
+  const isNextStartApplied = (k: string): boolean => {
+    if (!isLive) return false;
+    const field = context?.editability?.fields?.[k];
+    if (field) return field.disposition === 'now';
+    return k === 'explicitTimezone';
+  };
   const parts: string[] = [];
-  const applied = names(d?.applied);
-  if (applied) parts.push(`Saved ${applied}.`);
+  const appliedKeys = d?.applied ?? [];
+  const appliedImmediate = names(appliedKeys.filter((k) => !isNextStartApplied(k)));
+  const appliedNextStart = names(appliedKeys.filter((k) => isNextStartApplied(k)));
+  if (appliedImmediate) parts.push(`Saved ${appliedImmediate}.`);
+  if (appliedNextStart) parts.push(`Saved ${appliedNextStart}; applies at next start.`);
   const held = names(d?.held);
   if (held) parts.push(`Saved ${held} for the next start.`);
   const reincarnateKeys = d?.heldForReincarnate ?? [];
@@ -227,6 +269,21 @@ export function dispositionSummary(
   return parts.length > 0 ? parts.join(' ') : 'Saved; nothing changed.';
 }
 
+/**
+ * Whether node is ancestor or a descendant of it in the composed tree,
+ * stepping out of each shadow root to its host.
+ */
+function isComposedDescendant(node: Node, ancestor: Node): boolean {
+  for (
+    let n: Node | null = node;
+    n;
+    n = n.parentNode ?? (n instanceof ShadowRoot ? n.host : null)
+  ) {
+    if (n === ancestor) return true;
+  }
+  return false;
+}
+
 @customElement('scion-page-agent-edit')
 export class ScionPageAgentEdit extends LitElement {
   @state() private agentId = '';
@@ -238,13 +295,24 @@ export class ScionPageAgentEdit extends LitElement {
   /** Set when a save was refused because the agent changed (409). */
   @state() private conflict = false;
   @state() private touched: string[] = [];
+  @state() private saveMessage: string | null = null;
   @state() private warnings: string[] = [];
+  @state() private suspensionInFlight = false;
   @state() private grouping: AgentConfigGrouping = loadEditGrouping();
 
   /** The by-tier view and the summary strip are behind web.agent_edit. */
   private get tierView(): boolean {
     return isFeatureEnabled(AGENT_EDIT_FLAG);
   }
+
+  /** Whether the agent-scoped secrets experiment is enabled. */
+  private get agentSecretsEnabled(): boolean {
+    return isFeatureEnabled(AGENT_SECRETS_FLAG);
+  }
+
+  private readonly boundOnFeatureFlagsChanged = (): void => {
+    this.requestUpdate();
+  };
   /** The agent's runtime broker, to tell whether its target is Kubernetes. */
   @state() private targetBroker: RuntimeBroker | null = null;
   /** The hub's auto-expose default (public settings), for an inherited value. */
@@ -276,8 +344,52 @@ export class ScionPageAgentEdit extends LitElement {
     );
   }
 
+  /**
+   * Keyboard focus can land a form control under the sticky actions bar:
+   * the browser scrolls a newly focused control only just into view, and
+   * the bar covers the bottom of the view. So after an unmodified Tab or
+   * Shift+Tab, once the browser has moved focus (a frame later), the page
+   * finds the control that really has focus and, when its bottom edge is
+   * past the bar's top edge, brings it to the middle of the view.
+   *
+   * It walks down from document.activeElement through open shadow roots
+   * (the form, scion-env-editor, a Shoelace input) instead of listening for
+   * focusin: focus moving between two controls inside one shadow root is
+   * retargeted to that root's host at its boundary, where target and
+   * relatedTarget become the same node, so focusin never leaves it. Only
+   * keyboard navigation does this; a pointer click, focus returning to a
+   * select when its popup closes, or the window regaining focus leaves the
+   * page where it is.
+   */
+  private tabFrame = 0;
+
+  private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
+    if (e.key !== 'Tab' || e.ctrlKey || e.altKey || e.metaKey || e.defaultPrevented) return;
+    cancelAnimationFrame(this.tabFrame);
+    this.tabFrame = requestAnimationFrame(() => {
+      this.tabFrame = 0;
+      this.keepFocusClearOfActions();
+    });
+  };
+
+  private keepFocusClearOfActions(): void {
+    const form = this.renderRoot.querySelector('scion-agent-config-form');
+    const bar = this.renderRoot.querySelector<HTMLElement>('.actions');
+    if (!form || !bar) return;
+    let active: Element | null = document.activeElement;
+    while (active?.shadowRoot?.activeElement) active = active.shadowRoot.activeElement;
+    if (!(active instanceof HTMLElement) || !isComposedDescendant(active, form)) return;
+    if (active.getBoundingClientRect().bottom > bar.getBoundingClientRect().top) {
+      active.scrollIntoView({ block: 'center' });
+    }
+  }
+
   override connectedCallback(): void {
     super.connectedCallback();
+    if (typeof window !== 'undefined') {
+      window.addEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.boundOnFeatureFlagsChanged);
+      window.addEventListener('keydown', this.onWindowKeyDown);
+    }
     const match = window.location.pathname.match(/^\/agents\/([^/]+)\/edit$/);
     this.agentId = match ? decodeURIComponent(match[1]) : '';
     if (!this.agentId) {
@@ -286,6 +398,19 @@ export class ScionPageAgentEdit extends LitElement {
       return;
     }
     void this.load();
+  }
+
+  override disconnectedCallback(): void {
+    super.disconnectedCallback();
+    cancelAnimationFrame(this.tabFrame);
+    this.tabFrame = 0;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener(FEATURE_FLAGS_CHANGED_EVENT, this.boundOnFeatureFlagsChanged);
+      window.removeEventListener('keydown', this.onWindowKeyDown);
+    }
+    if (this.agentId && getAgentPageCurrentAgent()?.agentId === this.agentId) {
+      setAgentPageCurrentAgent(null);
+    }
   }
 
   override willUpdate(changed: Map<string, unknown>): void {
@@ -324,6 +449,10 @@ export class ScionPageAgentEdit extends LitElement {
         this.gcp.applyStored(id?.metadataMode, id?.serviceAccountId);
       }
       dispatchPageTitle(this, 'Edit', agent.name || this.agentId);
+      setAgentPageCurrentAgent({
+        agentId: this.agentId,
+        name: agent.name || this.agentId,
+      });
       if (first) {
         void this.loadHubDefaults();
         void this.gcpAccounts.load();
@@ -377,6 +506,10 @@ export class ScionPageAgentEdit extends LitElement {
       this.error = await extractApiError(res, 'This agent changed since the page loaded.');
       return false;
     }
+    if (res.status === 403) {
+      this.error = await extractApiError(res, 'You do not have permission to update this agent.');
+      return false;
+    }
     if (!res.ok) {
       this.error = await extractApiError(res, `HTTP ${res.status}`);
       return false;
@@ -388,10 +521,14 @@ export class ScionPageAgentEdit extends LitElement {
       // An unreadable body still means the save succeeded.
     }
     this.warnings = body.warnings ?? [];
-    showToast(
-      dispositionSummary(body.disposition, Object.keys(body.pendingConfig?.config ?? {})),
-      'success'
+    this.suspensionInFlight = Boolean(body.suspensionInFlight);
+    const summary = dispositionSummary(
+      body.disposition,
+      Object.keys(body.pendingConfig?.config ?? {}),
+      { phase: this.agent.phase, editability: this.agent.editability }
     );
+    this.saveMessage = summary;
+    showToast(summary, 'success');
     form.reset();
     // The saved identity is now the stored one.
     this.gcp.gcpIdentityUserSet = false;
@@ -402,6 +539,7 @@ export class ScionPageAgentEdit extends LitElement {
     if (this.busy) return;
     this.busy = true;
     this.error = null;
+    this.saveMessage = null;
     try {
       if (await this.save()) await this.load();
     } catch (err) {
@@ -420,12 +558,14 @@ export class ScionPageAgentEdit extends LitElement {
     }
     this.busy = true;
     this.error = null;
+    this.saveMessage = null;
     try {
       if (!(await this.save())) return;
       const res = await apiFetch(`/api/v1/agents/${encodeURIComponent(this.agentId)}/start`, {
         method: 'POST',
       });
       if (!res.ok) {
+        this.saveMessage = null;
         this.error = await lifecycleActionErrorMessage(res, 'Saved, but the agent failed to start');
         await this.load();
         return;
@@ -433,6 +573,7 @@ export class ScionPageAgentEdit extends LitElement {
       void showPendingSecretsStartHint();
       navigateTo(`/agents/${encodeURIComponent(this.agentId)}`);
     } catch (err) {
+      this.saveMessage = null;
       this.error = err instanceof Error ? err.message : 'Failed to save and start';
     } finally {
       this.busy = false;
@@ -455,6 +596,7 @@ export class ScionPageAgentEdit extends LitElement {
     if (!confirmed) return;
     this.busy = true;
     this.error = null;
+    this.saveMessage = null;
     try {
       const res = await apiFetch(`/api/v1/agents/${encodeURIComponent(this.agentId)}/reincarnate`, {
         method: 'POST',
@@ -517,8 +659,8 @@ export class ScionPageAgentEdit extends LitElement {
               Reincarnate…
             </sl-button>`
           : nothing}
-        <a href="/agents/${encodeURIComponent(this.agentId)}" class="back" data-testid="back"
-          >Back to agent</a
+        <a href="/agents/${encodeURIComponent(this.agentId)}" class="cancel-link" data-testid="back"
+          >Cancel</a
         >
       </div>
     `;
@@ -541,20 +683,55 @@ export class ScionPageAgentEdit extends LitElement {
     </sl-radio-group>`;
   }
 
+  private projectNamed(): Named | null {
+    const projectId = this.agent?.projectId;
+    if (!projectId) return null;
+    const label =
+      projectDisplayName({
+        name: this.agent?.project,
+        slug: this.agent?.projectSlug,
+      }) || cachedProjectLabel(projectId);
+    return { id: projectId, label: label || projectId };
+  }
+
+  private ancestorCrumbs(allowPending: boolean) {
+    const parent = agentParentTrail(this.projectNamed());
+    if (!this.agentId) return parent;
+    const agentLabel = this.agent?.name || this.agentId;
+    return [
+      ...parent,
+      {
+        label: agentLabel,
+        href: `/agents/${encodeURIComponent(this.agentId)}`,
+        truncate: true,
+        ...(allowPending && !this.agent ? { pending: true } : {}),
+      },
+    ];
+  }
+
   override render() {
     if (this.notFound) return html`<scion-page-404></scion-page-404>`;
     if (this.loading) {
-      return html`<div class="loading"><sl-spinner></sl-spinner></div>`;
+      return html`
+        <scion-breadcrumb .crumbs=${this.ancestorCrumbs(true)}></scion-breadcrumb>
+        <div class="loading"><sl-spinner></sl-spinner></div>
+      `;
     }
     const agent = this.agent;
     if (!agent) {
-      return html`<sl-alert variant="danger" open
-        >${this.error ?? 'Failed to load agent'}</sl-alert
-      >`;
+      return html`
+        <scion-breadcrumb .crumbs=${this.ancestorCrumbs(false)}></scion-breadcrumb>
+        <sl-alert variant="danger" open>${this.error ?? 'Failed to load agent'}</sl-alert>
+      `;
     }
     return html`
       <scion-detail-header heading=${agent.name || this.agentId}>
-        ${agentStatusBadge(agent)}
+        <scion-breadcrumb
+          slot="back"
+          .crumbs=${[...this.ancestorCrumbs(false), current('Edit', false)]}
+        ></scion-breadcrumb>
+        <sl-icon slot="icon" name="cpu"></sl-icon>
+        ${agentStatusBadge(agent)} ${neverSuspendBadge(agent)}
       </scion-detail-header>
       ${this.conflict
         ? html`<sl-alert variant="warning" open data-testid="conflict">
@@ -567,13 +744,68 @@ export class ScionPageAgentEdit extends LitElement {
           </sl-alert>`
         : this.error
           ? html`<sl-alert variant="danger" open data-testid="error">${this.error}</sl-alert>`
-          : nothing}
+          : this.saveMessage
+            ? html`<sl-alert
+                variant="success"
+                open
+                closable
+                data-testid="save-feedback"
+                @sl-after-hide=${(e: Event) => {
+                  if (e.target !== e.currentTarget) return;
+                  this.saveMessage = null;
+                }}
+              >
+                <sl-icon slot="icon" name="check-circle"></sl-icon>
+                ${this.saveMessage}
+              </sl-alert>`
+            : nothing}
+      ${this.suspensionInFlight
+        ? html`<sl-alert
+            variant="warning"
+            open
+            closable
+            data-testid="suspension-in-flight"
+            @sl-after-hide=${(e: Event) => {
+              if (e.target !== e.currentTarget) return;
+              this.suspensionInFlight = false;
+            }}
+          >
+            <sl-icon slot="icon" name="exclamation-triangle"></sl-icon>
+            A suspension was already in progress when Never suspend was enabled. This change does
+            not cancel the in-flight suspension, but the policy is saved and will apply once the
+            agent is running again.
+          </sl-alert>`
+        : nothing}
       ${this.warnings.length > 0
         ? html`<sl-alert variant="primary" open closable data-testid="warnings">
             <sl-icon slot="icon" name="info-circle"></sl-icon>
             ${this.warnings.map((w) => html`<div>${w}</div>`)}
           </sl-alert>`
         : nothing}
+      ${this.agentSecretsEnabled
+        ? html`
+            <sl-tab-group>
+              <sl-tab slot="nav" panel="configuration" active data-testid="agent-edit-config-tab"
+                >Configuration</sl-tab
+              >
+              <sl-tab slot="nav" panel="secrets" data-testid="agent-secrets-tab">Secrets</sl-tab>
+              <sl-tab-panel name="configuration"> ${this.renderConfigForm(agent)} </sl-tab-panel>
+              <sl-tab-panel name="secrets" data-testid="agent-secrets-panel">
+                <scion-secret-list
+                  scope="agent"
+                  scopeId=${agent.id}
+                  compact
+                  ?readonly=${!!agent._capabilities && !can(agent._capabilities, 'update')}
+                ></scion-secret-list>
+              </sl-tab-panel>
+            </sl-tab-group>
+          `
+        : this.renderConfigForm(agent)}
+    `;
+  }
+
+  private renderConfigForm(agent: Agent) {
+    return html`
       ${this.tierView ? this.renderGroupingToggle() : nothing}
       <scion-agent-config-form
         mode="edit"
@@ -588,38 +820,71 @@ export class ScionPageAgentEdit extends LitElement {
         ?disabled=${this.busy}
         @agent-config-change=${(e: CustomEvent<{ touched: string[] }>) => {
           this.touched = e.detail.touched;
+          if (e.detail.touched.length > 0) this.saveMessage = null;
         }}
       ></scion-agent-config-form>
       ${this.renderActions()}
     `;
   }
 
-  static override styles = css`
-    :host {
-      display: block;
-      max-width: 52rem;
-    }
-    .loading {
-      display: flex;
-      justify-content: center;
-      padding: 3rem;
-    }
-    sl-alert {
-      margin-bottom: 1rem;
-    }
-    .grouping {
-      margin-bottom: 1rem;
-    }
-    .actions {
-      display: flex;
-      align-items: center;
-      gap: 0.75rem;
-      margin-top: 1rem;
-    }
-    .back {
-      margin-left: auto;
-    }
-  `;
+  static override styles = [
+    neverSuspendBadgeStyles,
+    css`
+      :host {
+        display: block;
+      }
+      sl-tab-group {
+        --track-color: var(--scion-border, #e2e8f0);
+      }
+      /* Shoelace makes the tab body a scroll container (overflow: auto),
+         which would keep the sticky actions bar from sticking to the page. */
+      sl-tab-group::part(body) {
+        padding-top: 1.25rem;
+        overflow: visible;
+      }
+      .loading {
+        display: flex;
+        justify-content: center;
+        padding: 3rem;
+      }
+      sl-alert {
+        margin-bottom: 1rem;
+      }
+      .grouping {
+        margin-bottom: 1rem;
+      }
+      /* The label sits beside the buttons, not above them. */
+      .grouping::part(form-control) {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.75rem;
+      }
+      .grouping::part(form-control-label) {
+        margin: 0;
+        font-size: var(--sl-font-size-small);
+        color: var(--scion-text-muted, #64748b);
+      }
+      /* Kept in view at the bottom while the user scrolls the sections. */
+      .actions {
+        position: sticky;
+        bottom: 0;
+        z-index: 2;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.75rem;
+        padding: 0.75rem 1.5rem;
+        background: var(--scion-surface, #ffffff);
+        border: 1px solid var(--scion-border, #e2e8f0);
+        border-radius: var(--scion-radius-lg, 0.75rem);
+        box-shadow: var(--scion-shadow);
+      }
+      .cancel-link {
+        margin-left: auto;
+      }
+    `,
+  ];
 }
 
 declare global {

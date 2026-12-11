@@ -31,8 +31,10 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
@@ -110,8 +112,7 @@ func newGCPMintFixtureOn(t *testing.T, name string, srv *Server, s store.Store) 
 	require.NoError(t, err)
 	seedAssignment(t, s, agentRow, userID, saID)
 
-	token, err := srv.agentTokenService.GenerateAgentToken(agentID, projectID, []AgentTokenScope{GCPTokenScopeForSA(saID)}, []string{userID})
-	require.NoError(t, err)
+	token := srv.generateRecordedAgentToken(t, agentID, projectID, []AgentTokenScope{GCPTokenScopeForSA(saID)}, []string{userID})
 
 	return &gcpMintFixture{Server: srv, Store: s, ProjectID: projectID, UserID: userID, AgentID: agentID, SA: sa, Token: token}
 }
@@ -130,6 +131,17 @@ func (f *gcpMintFixture) mutateAgent(t *testing.T, mutate func(*store.Agent)) {
 	a := f.getAgent(t)
 	mutate(a)
 	require.NoError(t, f.Store.UpdateAgent(context.Background(), a))
+}
+
+// softDeleteAgent marks the fixture's agent soft-deleted via FinalizeAgentDeletion.
+func (f *gcpMintFixture) softDeleteAgent(t *testing.T) {
+	t.Helper()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	n, err := f.Store.FinalizeAgentDeletion(context.Background(), f.AgentID, store.DeletionPredicate{}, store.DeletionFinalizeSoft, store.DeletionFields{
+		DeletedAt: &now,
+	}, nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
 }
 
 // mutateSA reloads the fixture's SA row, applies mutate, and writes it back.
@@ -172,8 +184,7 @@ func (f *gcpMintFixture) reassignSA(t *testing.T, scope, scopeID, email string) 
 	})
 	seedAssignment(t, f.Store, f.getAgent(t), f.UserID, saID)
 
-	token, err := f.Server.agentTokenService.GenerateAgentToken(f.AgentID, f.ProjectID, []AgentTokenScope{GCPTokenScopeForSA(saID)}, []string{f.UserID})
-	require.NoError(t, err)
+	token := f.Server.generateRecordedAgentToken(t, f.AgentID, f.ProjectID, []AgentTokenScope{GCPTokenScopeForSA(saID)}, []string{f.UserID})
 
 	f.SA = sa
 	f.Token = token
@@ -230,7 +241,7 @@ func TestAgentGCPToken_BaselineFixtureAdmits(t *testing.T) {
 // it explicitly the same way material_runtime.go does.
 func TestAgentGCPToken_DeletedAgentDenied(t *testing.T) {
 	f := newGCPMintFixture(t, "deleted-agent")
-	f.mutateAgent(t, func(a *store.Agent) { a.DeletedAt = time.Now() })
+	f.softDeleteAgent(t)
 	assertMintDenied(t, f)
 }
 
@@ -242,18 +253,6 @@ func TestAgentGCPToken_MetadataModeNotAssignedDenied(t *testing.T) {
 		a.AppliedConfig.GCPIdentity.MetadataMode = store.GCPMetadataModeBlock
 	})
 	assertMintDenied(t, f)
-}
-
-// TestResolveAgentGCPMintFacts_NilIdentityDenied is a direct unit test of
-// resolveAgentGCPMintFacts: a nil *store.GCPIdentityConfig must deny rather
-// than dereference ServiceAccountID. Both handlers in handlers_gcp_identity.go
-// call resolveAgentGCPMintFacts only after resolveAgentGCPAssignment returns
-// ok == true, which never pairs with a nil config, so this case is exercised
-// here directly rather than through a handler.
-func TestResolveAgentGCPMintFacts_NilIdentityDenied(t *testing.T) {
-	srv, _ := testServer(t)
-	allowed := srv.resolveAgentGCPMintFacts(context.Background(), nil, "some-project", "")
-	require.False(t, allowed)
 }
 
 // TestAgentGCPToken_RequiresCurrentServiceAccountRecord: the
@@ -339,42 +338,6 @@ func TestAgentGCPToken_HubScopedRequiresEnforceMode(t *testing.T) {
 	assertMintAllowed(t, f)
 }
 
-// TestAgentGCPToken_AgentLookupErrorDenied pins that an agent lookup fault
-// ahead of the record recheck denies with the handler's "agent not found"
-// response, rather than falling through as a pass or a 500.
-func TestAgentGCPToken_AgentLookupErrorDenied(t *testing.T) {
-	f := newGCPMintFixture(t, "agent-lookup-err")
-	f.Server.store = &gcpMintFailingStore{Store: f.Store, getAgentErr: errors.New("injected store fault")}
-
-	rec := doRequestWithAgentToken(t, f.Server, http.MethodPost, "/api/v1/agent/gcp-token", nil, f.Token)
-	require.Equal(t, http.StatusForbidden, rec.Code, "body: %s", rec.Body.String())
-	require.Contains(t, rec.Body.String(), "agent not found")
-
-	rec = doRequestWithAgentToken(t, f.Server, http.MethodPost, "/api/v1/agent/gcp-identity-token",
-		map[string]string{"audience": "https://example.com"}, f.Token)
-	require.Equal(t, http.StatusForbidden, rec.Code, "body: %s", rec.Body.String())
-	require.Contains(t, rec.Body.String(), "agent not found")
-}
-
-// TestAgentGCPToken_ServiceAccountLookupErrorDenied: a genuine store fault on
-// the SA lookup (inside resolveAgentGCPMintFacts) must deny, not 500, and
-// reads identically to "no GCP identity assigned" -- the same denial the
-// handler already renders for a missing assignment -- so the fault discloses
-// nothing about the store beneath it.
-func TestAgentGCPToken_ServiceAccountLookupErrorDenied(t *testing.T) {
-	f := newGCPMintFixture(t, "sa-lookup-err")
-	f.Server.store = &gcpMintFailingStore{Store: f.Store, getGCPServiceAccountErr: errors.New("injected store fault")}
-
-	rec := doRequestWithAgentToken(t, f.Server, http.MethodPost, "/api/v1/agent/gcp-token", nil, f.Token)
-	require.Equal(t, http.StatusForbidden, rec.Code, "body: %s", rec.Body.String())
-	require.Contains(t, rec.Body.String(), "no GCP identity assigned")
-
-	rec = doRequestWithAgentToken(t, f.Server, http.MethodPost, "/api/v1/agent/gcp-identity-token",
-		map[string]string{"audience": "https://example.com"}, f.Token)
-	require.Equal(t, http.StatusForbidden, rec.Code, "body: %s", rec.Body.String())
-	require.Contains(t, rec.Body.String(), "no GCP identity assigned")
-}
-
 // TestAgentGCPToken_AnotherServiceAccountScopeDenied is the handler-level half
 // of the scope-mapping requirement: an agent JWT scoped for a DIFFERENT
 // service account than the one it is currently assigned must be denied, even
@@ -382,9 +345,8 @@ func TestAgentGCPToken_ServiceAccountLookupErrorDenied(t *testing.T) {
 // SA is current.
 func TestAgentGCPToken_AnotherServiceAccountScopeDenied(t *testing.T) {
 	f := newGCPMintFixture(t, "wrong-sa-scope")
-	otherToken, err := f.Server.agentTokenService.GenerateAgentToken(
+	otherToken := f.Server.generateRecordedAgentToken(t,
 		f.AgentID, f.ProjectID, []AgentTokenScope{GCPTokenScopeForSA(tid("some-other-sa"))}, []string{f.UserID})
-	require.NoError(t, err)
 	f.Token = otherToken
 	assertMintDenied(t, f)
 }
@@ -394,8 +356,7 @@ func TestAgentGCPToken_AnotherServiceAccountScopeDenied(t *testing.T) {
 // denies.
 func TestAgentGCPToken_NoServiceAccountScopeDenied(t *testing.T) {
 	f := newGCPMintFixture(t, "no-sa-scope")
-	noScopeToken, err := f.Server.agentTokenService.GenerateAgentToken(f.AgentID, f.ProjectID, nil, []string{f.UserID})
-	require.NoError(t, err)
+	noScopeToken := f.Server.generateRecordedAgentToken(t, f.AgentID, f.ProjectID, nil, []string{f.UserID})
 	f.Token = noScopeToken
 	assertMintDenied(t, f)
 }
@@ -450,28 +411,129 @@ func TestGCPServiceAccountUse_MintAndDecisionFollowParentProof(t *testing.T) {
 	assertMintRefusedByAuthority(t, f)
 }
 
-// gcpMintFailingStore wraps a store.Store and injects an error into exactly one
-// of the two record lookups (GetAgent, GetGCPServiceAccount), for the "every
-// lookup error denies" tests above. Kept local to this file: it is specific to
-// the two record lookups on the mint path (GetAgent in the handlers,
-// GetGCPServiceAccount in resolveAgentGCPMintFacts) and is not a general-purpose
-// fixture other test files need.
-type gcpMintFailingStore struct {
-	store.Store
-	getAgentErr             error
-	getGCPServiceAccountErr error
+type recordingIDTokenGenerator struct {
+	mockGCPTokenGenerator
+	idErr        error
+	lastAudience string
 }
 
-func (f *gcpMintFailingStore) GetAgent(ctx context.Context, id string) (*store.Agent, error) {
-	if f.getAgentErr != nil {
-		return nil, f.getAgentErr
+func (g *recordingIDTokenGenerator) GenerateIDToken(_ context.Context, _ string, audience string) (*GCPIDToken, error) {
+	g.lastAudience = audience
+	if g.idErr != nil {
+		return nil, g.idErr
 	}
-	return f.Store.GetAgent(ctx, id)
+	return &GCPIDToken{Token: "test-id-token"}, nil
 }
 
-func (f *gcpMintFailingStore) GetGCPServiceAccount(ctx context.Context, id string) (*store.GCPServiceAccount, error) {
-	if f.getGCPServiceAccountErr != nil {
-		return nil, f.getGCPServiceAccountErr
+// TestHandleAgentGCPIdentityToken_AuditRecordsAudience verifies that issuing
+// (or failing to issue) a GCP OIDC identity credential records the requested
+// audience (capped at maxLoggedAudienceLen) in the emitted GCP token audit
+// event without logging any token material, and that arbitrary audiences
+// continue to be served in full.
+func TestHandleAgentGCPIdentityToken_AuditRecordsAudience(t *testing.T) {
+	f := newGCPMintFixture(t, "id-audit-audience")
+	gen := &recordingIDTokenGenerator{
+		mockGCPTokenGenerator: mockGCPTokenGenerator{email: "hub-sa@test-hub-project.iam.gserviceaccount.com"},
 	}
-	return f.Store.GetGCPServiceAccount(ctx, id)
+	f.Server.SetGCPTokenGenerator(gen)
+
+	for _, audience := range []string{
+		"https://service-a.example.com/api",
+		"api://custom-audience-b",
+	} {
+		t.Run("success/"+audience, func(t *testing.T) {
+			buf := captureAuditLogs(t)
+			f.Server.auditLogger = NewLogAuditLogger("[Test]", false)
+
+			rec := doRequestWithAgentToken(t, f.Server, http.MethodPost, "/api/v1/agent/gcp-identity-token",
+				map[string]string{"audience": audience}, f.Token)
+			require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+			require.Equal(t, audience, gen.lastAudience)
+
+			auditRec := auditRecordWithMsg(t, buf, "GCP token audit event")
+			require.NotNil(t, auditRec, "expected GCP token audit event to be emitted")
+			require.Equal(t, string(GCPTokenEventIdentityToken), auditRec["event_type"])
+			require.Equal(t, true, auditRec["success"])
+			require.Equal(t, f.AgentID, auditRec["agent_id"])
+			require.Equal(t, f.ProjectID, auditRec["project_id"])
+			require.Equal(t, f.SA.Email, auditRec["sa_email"])
+			require.Equal(t, f.SA.ID, auditRec["sa_id"])
+			require.Equal(t, audience, auditRec["audience"])
+			require.NotContains(t, buf.String(), "test-id-token", "audit log must not contain token material")
+		})
+	}
+
+	overlong := "https://overlong.example.com/" + strings.Repeat("a", maxLoggedAudienceLen+100)
+
+	t.Run("success/overlong-truncated", func(t *testing.T) {
+		buf := captureAuditLogs(t)
+		f.Server.auditLogger = NewLogAuditLogger("[Test]", false)
+
+		rec := doRequestWithAgentToken(t, f.Server, http.MethodPost, "/api/v1/agent/gcp-identity-token",
+			map[string]string{"audience": overlong}, f.Token)
+		require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+		require.Equal(t, overlong, gen.lastAudience, "full audience must still be passed to GenerateIDToken")
+
+		auditRec := auditRecordWithMsg(t, buf, "GCP token audit event")
+		require.NotNil(t, auditRec, "expected GCP token audit event to be emitted")
+		require.Equal(t, overlong[:maxLoggedAudienceLen], auditRec["audience"])
+		require.NotContains(t, buf.String(), "test-id-token", "audit log must not contain token material")
+	})
+
+	t.Run("success/overlong-multibyte-utf8-boundary", func(t *testing.T) {
+		// Place a 3-byte UTF-8 rune ("€", 0xE2 0x82 0xAC) starting at byte
+		// maxLoggedAudienceLen-1 so a naive byte slice would split it mid-rune.
+		prefix := strings.Repeat("a", maxLoggedAudienceLen-1)
+		multibyte := prefix + "€tail"
+		buf := captureAuditLogs(t)
+		f.Server.auditLogger = NewLogAuditLogger("[Test]", false)
+
+		rec := doRequestWithAgentToken(t, f.Server, http.MethodPost, "/api/v1/agent/gcp-identity-token",
+			map[string]string{"audience": multibyte}, f.Token)
+		require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+		require.Equal(t, multibyte, gen.lastAudience, "full audience must still be passed to GenerateIDToken")
+
+		auditRec := auditRecordWithMsg(t, buf, "GCP token audit event")
+		require.NotNil(t, auditRec, "expected GCP token audit event to be emitted")
+		got, ok := auditRec["audience"].(string)
+		require.True(t, ok, "audience must be a string")
+		require.LessOrEqual(t, len(got), maxLoggedAudienceLen)
+		require.True(t, utf8.ValidString(got), "truncated audience must be valid UTF-8")
+		require.NotContains(t, got, "\ufffd", "truncated audience must not contain UTF-8 replacement chars")
+		require.Equal(t, prefix, got)
+	})
+
+	t.Run("failure", func(t *testing.T) {
+		gen.idErr = errors.New("iam credentials unavailable")
+		buf := captureAuditLogs(t)
+		f.Server.auditLogger = NewLogAuditLogger("[Test]", false)
+		const audience = "https://failing.example.com"
+
+		rec := doRequestWithAgentToken(t, f.Server, http.MethodPost, "/api/v1/agent/gcp-identity-token",
+			map[string]string{"audience": audience}, f.Token)
+		require.Equal(t, http.StatusBadGateway, rec.Code, "body: %s", rec.Body.String())
+
+		auditRec := auditRecordWithMsg(t, buf, "GCP token audit event")
+		require.NotNil(t, auditRec, "expected GCP token audit event to be emitted on failure")
+		require.Equal(t, "WARN", auditRec["level"])
+		require.Equal(t, string(GCPTokenEventIdentityToken), auditRec["event_type"])
+		require.Equal(t, false, auditRec["success"])
+		require.Equal(t, audience, auditRec["audience"])
+	})
+
+	t.Run("failure/overlong-truncated", func(t *testing.T) {
+		gen.idErr = errors.New("iam credentials unavailable")
+		buf := captureAuditLogs(t)
+		f.Server.auditLogger = NewLogAuditLogger("[Test]", false)
+
+		rec := doRequestWithAgentToken(t, f.Server, http.MethodPost, "/api/v1/agent/gcp-identity-token",
+			map[string]string{"audience": overlong}, f.Token)
+		require.Equal(t, http.StatusBadGateway, rec.Code, "body: %s", rec.Body.String())
+		require.Equal(t, overlong, gen.lastAudience, "full audience must still be passed to GenerateIDToken")
+
+		auditRec := auditRecordWithMsg(t, buf, "GCP token audit event")
+		require.NotNil(t, auditRec, "expected GCP token audit event to be emitted on failure")
+		require.Equal(t, "WARN", auditRec["level"])
+		require.Equal(t, overlong[:maxLoggedAudienceLen], auditRec["audience"])
+	})
 }

@@ -37,6 +37,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -766,7 +767,7 @@ func TestHTTPAgentDispatcher_DispatchAgentReprovision(t *testing.T) {
 		},
 	}
 
-	if err := dispatcher.DispatchAgentReprovision(ctx, agent); err != nil {
+	if err := dispatcher.DispatchAgentReprovision(ctx, agent, ReprovisionOptions{}); err != nil {
 		t.Fatalf("DispatchAgentReprovision failed: %v", err)
 	}
 
@@ -779,11 +780,14 @@ func TestHTTPAgentDispatcher_DispatchAgentReprovision(t *testing.T) {
 	if !mockClient.lastCreateReq.Reprovision {
 		t.Error("expected Reprovision to be true in the request")
 	}
-	if mockClient.lastCreateReq.Config == nil || mockClient.lastCreateReq.Config.TemplateHash != "new-generation-hash" {
-		t.Errorf("expected the new generation's TemplateHash to be sent, got %+v", mockClient.lastCreateReq.Config)
+	if mockClient.lastCreateReq.Config == nil {
+		t.Fatal("expected non-nil Config in CreateAgent request")
 	}
-	if mockClient.lastCreateReq.Config == nil || mockClient.lastCreateReq.Config.Image != "new-generation-image:v2" {
-		t.Errorf("expected the new generation's Image to be sent, got %+v", mockClient.lastCreateReq.Config)
+	if mockClient.lastCreateReq.Config.TemplateHash != "new-generation-hash" {
+		t.Errorf("expected the new generation's TemplateHash to be sent, got %q", mockClient.lastCreateReq.Config.TemplateHash)
+	}
+	if mockClient.lastCreateReq.Config.Image != "new-generation-image:v2" {
+		t.Errorf("expected the new generation's Image to be sent, got %q", mockClient.lastCreateReq.Config.Image)
 	}
 	if mockClient.lastEndpoint != "http://localhost:9800" {
 		t.Errorf("expected endpoint 'http://localhost:9800', got '%s'", mockClient.lastEndpoint)
@@ -844,12 +848,12 @@ func resolvedEnvDispatcher(t *testing.T) (*HTTPAgentDispatcher, *mockRuntimeBrok
 func TestHTTPAgentDispatcher_ReprovisionDoesNotMergeResolvedEnv(t *testing.T) {
 	dispatcher, mockClient, agent := resolvedEnvDispatcher(t)
 
-	require.NoError(t, dispatcher.DispatchAgentReprovision(context.Background(), agent))
+	require.NoError(t, dispatcher.DispatchAgentReprovision(context.Background(), agent, ReprovisionOptions{}))
 
 	require.NotNil(t, mockClient.lastCreateReq)
 	assert.Equal(t, "stored-value", mockClient.lastCreateReq.ResolvedEnv["STORED_VAR"], "the broker must still receive the storage env var")
 	assert.Equal(t, "resolved-value", mockClient.lastCreateReq.ResolvedEnv["RESOLVED_VAR"], "the broker must still receive the environment-type value")
-	assert.Equal(t, map[string]string{"CONFIG_VAR": "config-value"}, agent.AppliedConfig.Env)
+	testutil.AssertEnvMapEqual(t, map[string]string{"CONFIG_VAR": "config-value"}, agent.AppliedConfig.Env)
 }
 
 // TestHTTPAgentDispatcher_ReprovisionSkipHoldsForPlainKeys pins that the
@@ -859,14 +863,14 @@ func TestHTTPAgentDispatcher_ReprovisionDoesNotMergeResolvedEnv(t *testing.T) {
 func TestHTTPAgentDispatcher_ReprovisionSkipHoldsForPlainKeys(t *testing.T) {
 	dispatcher, mockClient, agent := resolvedEnvDispatcher(t)
 
-	require.NoError(t, dispatcher.DispatchAgentReprovision(context.Background(), agent))
+	require.NoError(t, dispatcher.DispatchAgentReprovision(context.Background(), agent, ReprovisionOptions{}))
 
 	require.NotNil(t, mockClient.lastCreateReq)
 	kind, ok := api.ClassifyEnvKey(mockClient.lastCreateReq.EnvClassifications, "STORED_VAR")
 	require.True(t, ok, "STORED_VAR must carry a classification")
 	require.Equal(t, api.EnvKindPlain, kind, "the case only proves the ordering if STORED_VAR is plain")
-	assert.NotContains(t, agent.AppliedConfig.Env, "STORED_VAR")
-	assert.Equal(t, map[string]string{"CONFIG_VAR": "config-value"}, agent.AppliedConfig.Env)
+	testutil.AssertEnvMapNotContainsKey(t, agent.AppliedConfig.Env, "STORED_VAR")
+	testutil.AssertEnvMapEqual(t, map[string]string{"CONFIG_VAR": "config-value"}, agent.AppliedConfig.Env)
 }
 
 // TestHTTPAgentDispatcher_ProvisionMergesResolvedEnv pins the plain provision
@@ -880,7 +884,7 @@ func TestHTTPAgentDispatcher_ProvisionMergesResolvedEnv(t *testing.T) {
 
 	assert.Equal(t, "config-value", agent.AppliedConfig.Env["CONFIG_VAR"])
 	assert.Equal(t, "stored-value", agent.AppliedConfig.Env["STORED_VAR"])
-	assert.NotContains(t, agent.AppliedConfig.Env, "RESOLVED_VAR")
+	testutil.AssertEnvMapNotContainsKey(t, agent.AppliedConfig.Env, "RESOLVED_VAR")
 }
 
 // TestHTTPAgentDispatcher_ReprovisionCarriesAgentEndpointOverride pins that the
@@ -935,7 +939,7 @@ func TestHTTPAgentDispatcher_ReprovisionCarriesAgentEndpointOverride(t *testing.
 				RuntimeBrokerID: tid("host-1"),
 				AppliedConfig:   &store.AgentAppliedConfig{HarnessConfig: "claude"},
 			}
-			require.NoError(t, dispatcher.DispatchAgentReprovision(ctx, agent))
+			require.NoError(t, dispatcher.DispatchAgentReprovision(ctx, agent, ReprovisionOptions{}))
 
 			require.NotNil(t, mockClient.lastCreateReq)
 			assert.True(t, mockClient.lastCreateReq.Reprovision, "the captured request must be the reprovision request")
@@ -992,7 +996,7 @@ func TestHTTPAgentDispatcher_ReprovisionCarriesSkillDispatchMetadata(t *testing.
 	// The provision credential is delivered to the agent under the
 	// delivery credential, which needs its recorded edge.
 	grantLaunchDelivery(t, memStore, dispatcher, agent)
-	require.NoError(t, dispatcher.DispatchAgentReprovision(ctx, agent))
+	require.NoError(t, dispatcher.DispatchAgentReprovision(ctx, agent, ReprovisionOptions{}))
 
 	req := mockClient.lastCreateReq
 	require.NotNil(t, req)
@@ -1041,7 +1045,7 @@ func TestHTTPAgentDispatcher_DispatchAgentReprovision_MissingEchoFails(t *testin
 	}
 	dispatcher := NewHTTPAgentDispatcherWithClient(memStore, mockClient, false, slog.Default())
 
-	if err := dispatcher.DispatchAgentReprovision(ctx, agent); err == nil {
+	if err := dispatcher.DispatchAgentReprovision(ctx, agent, ReprovisionOptions{}); err == nil {
 		t.Fatal("expected DispatchAgentReprovision to fail when the broker's response does not echo Reprovisioned=true")
 	}
 }
@@ -1073,7 +1077,7 @@ func TestHTTPAgentDispatcher_DispatchAgentReprovision_StillMissingEnvFails(t *te
 	}
 	dispatcher := NewHTTPAgentDispatcherWithClient(memStore, mockClient, false, slog.Default())
 
-	err := dispatcher.DispatchAgentReprovision(ctx, agent)
+	err := dispatcher.DispatchAgentReprovision(ctx, agent, ReprovisionOptions{})
 	if err == nil {
 		t.Fatal("expected DispatchAgentReprovision to fail when env is still missing after the retry")
 	}
@@ -1104,7 +1108,7 @@ func TestHTTPAgentDispatcher_DispatchAgentReprovision_NoBroker(t *testing.T) {
 		RuntimeBrokerID: "",
 	}
 
-	if err := dispatcher.DispatchAgentReprovision(ctx, agent); err == nil {
+	if err := dispatcher.DispatchAgentReprovision(ctx, agent, ReprovisionOptions{}); err == nil {
 		t.Fatal("expected error when no runtime broker is assigned")
 	}
 	if mockClient.createCalled {
@@ -4042,7 +4046,7 @@ func TestHTTPAgentDispatcher_DispatchAgentReprovision_PropagatesSharedWorkspace(
 		},
 	}
 
-	if err := dispatcher.DispatchAgentReprovision(ctx, agent); err != nil {
+	if err := dispatcher.DispatchAgentReprovision(ctx, agent, ReprovisionOptions{}); err != nil {
 		t.Fatalf("DispatchAgentReprovision failed: %v", err)
 	}
 
@@ -4310,6 +4314,10 @@ func (m *mockGitHubAppMinter) MintGitHubAppTokenForProject(_ context.Context, _ 
 
 func (m *mockGitHubAppMinter) AuthorizeGitHubTokenSourceProject(context.Context, *store.Agent, *store.Project) error {
 	return nil
+}
+
+func (m *mockGitHubAppMinter) IsGitHubAppConfigured() bool {
+	return true
 }
 
 func TestBuildCreateRequest_UserGitHubTokenPrecedesApp(t *testing.T) {
@@ -5153,6 +5161,26 @@ func TestInjectThinkingLevelEnv(t *testing.T) {
 			cfg:  &store.AgentAppliedConfig{ThinkingLevel: level(7)},
 			want: map[string]string{"SCION_THINKING_LEVEL": "3"},
 		},
+		{
+			name: "alias level beats default thinking level (P2)",
+			env:  map[string]string{},
+			cfg: &store.AgentAppliedConfig{
+				ThinkingLevel:      level(50),
+				ModelThinkingLevel: level(75),
+				CreateInputs:       &store.AgentCreateInputs{},
+			},
+			want: map[string]string{"SCION_THINKING_LEVEL": "75"},
+		},
+		{
+			name: "explicit thinking level beats alias level (P2)",
+			env:  map[string]string{},
+			cfg: &store.AgentAppliedConfig{
+				ThinkingLevel:      level(25),
+				ModelThinkingLevel: level(75),
+				CreateInputs:       &store.AgentCreateInputs{ThinkingLevel: level(25)},
+			},
+			want: map[string]string{"SCION_THINKING_LEVEL": "25"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -5166,6 +5194,122 @@ func TestInjectThinkingLevelEnv(t *testing.T) {
 				if got := tt.env[k]; got != want {
 					t.Errorf("env[%q] = %q, want %q", k, got, want)
 				}
+			}
+		})
+	}
+}
+
+func TestEffectiveThinkingLevel(t *testing.T) {
+	level := func(n int) *int { return &n }
+
+	tests := []struct {
+		name string
+		cfg  *store.AgentAppliedConfig
+		want *int
+	}{
+		{
+			name: "nil config",
+			cfg:  nil,
+			want: nil,
+		},
+		{
+			name: "none + none + CreateInputs non-nil",
+			cfg: &store.AgentAppliedConfig{
+				CreateInputs: &store.AgentCreateInputs{},
+			},
+			want: nil,
+		},
+		{
+			name: "none + alias level + CreateInputs non-nil",
+			cfg: &store.AgentAppliedConfig{
+				ModelThinkingLevel: level(75),
+				CreateInputs:       &store.AgentCreateInputs{},
+			},
+			want: level(75),
+		},
+		{
+			name: "default-only + none + CreateInputs non-nil",
+			cfg: &store.AgentAppliedConfig{
+				ThinkingLevel: level(50),
+				CreateInputs:  &store.AgentCreateInputs{},
+			},
+			want: level(50),
+		},
+		{
+			name: "default-only + alias level -> alias wins (P2)",
+			cfg: &store.AgentAppliedConfig{
+				ThinkingLevel:      level(50),
+				ModelThinkingLevel: level(75),
+				CreateInputs:       &store.AgentCreateInputs{},
+			},
+			want: level(75),
+		},
+		{
+			name: "explicit + none -> explicit",
+			cfg: &store.AgentAppliedConfig{
+				ThinkingLevel: level(25),
+				CreateInputs:  &store.AgentCreateInputs{ThinkingLevel: level(25)},
+			},
+			want: level(25),
+		},
+		{
+			name: "explicit + alias level -> explicit wins (P2)",
+			cfg: &store.AgentAppliedConfig{
+				ThinkingLevel:      level(25),
+				ModelThinkingLevel: level(75),
+				CreateInputs:       &store.AgentCreateInputs{ThinkingLevel: level(25)},
+			},
+			want: level(25),
+		},
+		{
+			name: "explicit zero + alias level -> explicit zero wins",
+			cfg: &store.AgentAppliedConfig{
+				ThinkingLevel:      level(0),
+				ModelThinkingLevel: level(75),
+				CreateInputs:       &store.AgentCreateInputs{ThinkingLevel: level(0)},
+			},
+			want: level(0),
+		},
+		{
+			name: "legacy nil CreateInputs + stored level + no alias -> stored level",
+			cfg: &store.AgentAppliedConfig{
+				ThinkingLevel: level(50),
+			},
+			want: level(50),
+		},
+		{
+			name: "legacy nil CreateInputs + stored level + alias level -> stored treated as explicit",
+			cfg: &store.AgentAppliedConfig{
+				ThinkingLevel:      level(50),
+				ModelThinkingLevel: level(75),
+			},
+			want: level(50),
+		},
+		{
+			name: "legacy nil CreateInputs + no stored level + alias level -> alias level",
+			cfg: &store.AgentAppliedConfig{
+				ModelThinkingLevel: level(75),
+			},
+			want: level(75),
+		},
+		{
+			name: "legacy nil CreateInputs + no stored level + no alias -> nil",
+			cfg:  &store.AgentAppliedConfig{},
+			want: nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := effectiveThinkingLevel(tt.cfg)
+			if tt.want == nil {
+				if got != nil {
+					t.Fatalf("effectiveThinkingLevel() = %d, want nil", *got)
+				}
+				return
+			}
+			if got == nil || *got != *tt.want {
+				t.Fatalf("effectiveThinkingLevel() = %v, want %d", got, *tt.want)
 			}
 		})
 	}

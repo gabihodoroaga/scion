@@ -31,6 +31,8 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/roledefinition"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/store/entadapter"
+	"github.com/GoogleCloudPlatform/scion/pkg/store/enttest"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -205,12 +207,59 @@ func TestBuiltInRoles_HubAdminConstraintPermissions(t *testing.T) {
 }
 
 // TestBuiltInRoles_HubAdminRevision pins the hub-admin revision and its
-// latest additions: revision 10 adds agent.delegation.revoke_all
-// (ptone/scion#2132), revision 9 project.chat_post (ptone/scion#5518),
-// revision 8 project.manage_visitors (ptone/scion#4603).
+// latest additions: revision 20 adds project.manage_pre_start_hooks
+// (ptone/scion#9355), revision 19 adds project.manage_system_one_instances
+// (ptone/scion#8045), revision 18 adds webhook_endpoint.send
+// (ptone/scion#8061), revision 17 adds webhook_endpoint.update
+// (ptone/scion#8060), revision 16 adds broker.manage (ptone/scion#7829),
+// revision 15 adds project.manage_message_policies and
+// project.read_message_policies (ptone/scion#8047), revision 14 adds trigger.*
+// and webhook_endpoint.* (ptone/scion#8028), revision 13 adds
+// system_one_instance.{read,create,delete,execute}
+// (ptone/scion#8044), revision 12 adds template.create_global,
+// template.update_global, and template.delete_global while keeping plain
+// template.* out (ptone/scion#1713), revision 11 adds skill.update_global and
+// skill.delete_global (ptone/scion#1713), revision 10 adds
+// agent.delegation.revoke_all (ptone/scion#2132), revision 9
+// project.chat_post (ptone/scion#5518), revision 8 project.manage_visitors
+// (ptone/scion#4603).
 func TestBuiltInRoles_HubAdminRevision(t *testing.T) {
 	admin := builtInRoleByName(t, store.SystemRoleHubAdmin)
-	assert.Equal(t, 10, admin.Revision)
+	assert.Equal(t, 23, admin.Revision)
+	assert.Contains(t, admin.Permissions, "project.trajectory.force_delete")
+	assert.Contains(t, admin.Permissions, "system_one.evaluate")
+	assert.Contains(t, admin.Permissions, "project.trajectory.read")
+	assert.Contains(t, admin.Permissions, "project.manage_system_one_instances")
+	assert.Contains(t, admin.Permissions, "broker.manage")
+	assert.NotContains(t, admin.Permissions, "broker.update")
+	assert.NotContains(t, admin.Permissions, "broker.delete")
+	assert.NotContains(t, admin.Permissions, "broker.auto_provide")
+	assert.Contains(t, admin.Permissions, "project.manage_message_policies")
+	assert.Contains(t, admin.Permissions, "project.read_message_policies")
+	assert.Contains(t, admin.Permissions, "project.manage_pre_start_hooks")
+	assert.Contains(t, admin.Permissions, "trigger.read")
+	assert.Contains(t, admin.Permissions, "trigger.list")
+	assert.Contains(t, admin.Permissions, "trigger.create")
+	assert.Contains(t, admin.Permissions, "trigger.delete")
+	assert.Contains(t, admin.Permissions, "trigger.update")
+	assert.Contains(t, admin.Permissions, "webhook_endpoint.read")
+	assert.Contains(t, admin.Permissions, "webhook_endpoint.list")
+	assert.Contains(t, admin.Permissions, "webhook_endpoint.create")
+	assert.Contains(t, admin.Permissions, "webhook_endpoint.update")
+	assert.Contains(t, admin.Permissions, "webhook_endpoint.send")
+	assert.Contains(t, admin.Permissions, "webhook_endpoint.delete")
+	assert.Contains(t, admin.Permissions, "system_one_instance.read")
+	assert.Contains(t, admin.Permissions, "system_one_instance.create")
+	assert.Contains(t, admin.Permissions, "system_one_instance.delete")
+	assert.Contains(t, admin.Permissions, "system_one_instance.execute")
+	assert.Contains(t, admin.Permissions, "template.create_global")
+	assert.Contains(t, admin.Permissions, "template.update_global")
+	assert.Contains(t, admin.Permissions, "template.delete_global")
+	assert.NotContains(t, admin.Permissions, "template.create")
+	assert.NotContains(t, admin.Permissions, "template.update")
+	assert.NotContains(t, admin.Permissions, "template.delete")
+	assert.Contains(t, admin.Permissions, "skill.update_global")
+	assert.Contains(t, admin.Permissions, "skill.delete_global")
 	assert.Contains(t, admin.Permissions, "agent.delegation.revoke_all")
 	assert.Contains(t, admin.Permissions, "project.manage_visitors")
 	assert.Contains(t, admin.Permissions, "project.chat_post")
@@ -1051,60 +1100,77 @@ func TestProjectRoleExactPermissionSets(t *testing.T) {
 			name:  "project-owner",
 			perms: projectOwnerPermissionIDs(),
 			want: []string{
-				"artifact.create", "artifact.read", "artifact.steward",
+				"artifact.create", "artifact.read", "artifact.request_review", "artifact.steward",
 				"agent.create", "agent.delete", "agent.lifecycle", "agent.list",
 				"agent.message", "agent.port_access", "agent.read",
 				"agent.set_message_mode", "agent.stop_all", "agent.update",
 				"agent.delegation.credential.revoke", "agent.delegation.list",
 				"agent.delegation.read", "agent.delegation.revoke",
 				"gcp_service_account.assign",
+				"github_trigger.comment", "github_trigger.configure",
 				"harness_config.create", "harness_config.delete",
 				"harness_config.list", "harness_config.read", "harness_config.update",
-				"project.chat_post", "project.delete", "project.list", "project.manage", "project.manage_visitors",
-				"project.read", "project.secret_read", "project.set_messaging_policy", "project.update",
+				"project.chat_post", "project.delete", "project.list", "project.manage", "project.manage_message_policies", "project.manage_system_one_instances", "project.manage_visitors",
+				"project.read", "project.read_message_policies", "project.secret_read", "project.set_messaging_policy", "project.trajectory.force_delete", "project.trajectory.read", "project.update",
 				"scheduled_event.create", "scheduled_event.delete",
 				"scheduled_event.list", "scheduled_event.read", "scheduled_event.update",
 				"skill.create", "skill.delete", "skill.list", "skill.read",
 				"skill.register", "skill.update",
+				"system_one.evaluate",
 				"template.create", "template.delete", "template.list",
 				"template.read", "template.update",
+				"trigger.create", "trigger.delete", "trigger.list",
+				"trigger.read", "trigger.update",
+				"webhook_endpoint.create", "webhook_endpoint.delete",
+				"webhook_endpoint.list", "webhook_endpoint.read",
+				"webhook_endpoint.send", "webhook_endpoint.update",
 			},
 		},
 		{
 			name:  "project-admin",
 			perms: projectAdminPermissionIDs(),
 			want: []string{
-				"artifact.create", "artifact.read",
+				"artifact.create", "artifact.read", "artifact.request_review",
 				"agent.create", "agent.lifecycle", "agent.list",
 				"agent.message", "agent.port_access", "agent.read",
 				"agent.stop_all", "agent.update",
 				"agent.delegation.credential.revoke", "agent.delegation.list",
 				"agent.delegation.read", "agent.delegation.revoke",
 				"gcp_service_account.assign",
+				"github_trigger.comment", "github_trigger.configure",
 				"harness_config.create",
 				"harness_config.list", "harness_config.read", "harness_config.update",
-				"project.chat_post", "project.list", "project.manage", "project.manage_visitors",
-				"project.read", "project.secret_read", "project.update",
+				"project.chat_post", "project.list", "project.manage", "project.manage_message_policies", "project.manage_system_one_instances", "project.manage_visitors",
+				"project.read", "project.read_message_policies", "project.secret_read", "project.trajectory.force_delete", "project.trajectory.read", "project.update",
 				"scheduled_event.create",
 				"scheduled_event.list", "scheduled_event.read", "scheduled_event.update",
 				"skill.create", "skill.list", "skill.read",
 				"skill.register", "skill.update",
+				"system_one.evaluate",
 				"template.create", "template.list",
 				"template.read", "template.update",
+				"trigger.create", "trigger.list", "trigger.read", "trigger.update",
+				"webhook_endpoint.create", "webhook_endpoint.list", "webhook_endpoint.read",
+				"webhook_endpoint.send", "webhook_endpoint.update",
 			},
 		},
 		{
 			name:  "project-member",
 			perms: projectMemberCuratedPermissionIDs(),
 			want: []string{
-				"artifact.create", "artifact.read",
+				"artifact.create", "artifact.read", "artifact.request_review",
 				"agent.create", "agent.list", "agent.read",
 				"gcp_service_account.assign",
+				"github_trigger.comment",
 				"harness_config.create", "harness_config.list", "harness_config.read",
-				"project.chat_post", "project.list", "project.read",
+				"project.chat_post", "project.list", "project.read", "project.read_message_policies",
 				"scheduled_event.create", "scheduled_event.list", "scheduled_event.read",
 				"skill.list", "skill.read",
+				"system_one.evaluate",
 				"template.create", "template.list", "template.read",
+				"trigger.create", "trigger.list", "trigger.read",
+				"webhook_endpoint.create", "webhook_endpoint.list", "webhook_endpoint.read",
+				"webhook_endpoint.send",
 			},
 		},
 		{
@@ -1117,7 +1183,7 @@ func TestProjectRoleExactPermissionSets(t *testing.T) {
 			// project.chat_post, agent.create or agent.message.
 			name:  "project-viewer",
 			perms: projectViewerPermissionIDs(),
-			want:  []string{"agent.list", "agent.read", "project.list", "project.read"},
+			want:  []string{"agent.list", "agent.read", "project.list", "project.read", "project.read_message_policies"},
 		},
 	}
 	for _, tt := range tests {
@@ -1131,11 +1197,11 @@ func TestProjectRoleExactPermissionSets(t *testing.T) {
 // TestProjectRoleRevisions verifies the current revision of each project role.
 func TestProjectRoleRevisions(t *testing.T) {
 	wantRevisions := map[string]int{
-		store.ProjectRoleOwner:   11,
-		store.ProjectRoleAdmin:   9,
-		store.ProjectRoleMember:  6,
+		store.ProjectRoleOwner:   21,
+		store.ProjectRoleAdmin:   19,
+		store.ProjectRoleMember:  12,
 		store.ProjectRoleVisitor: 1,
-		store.ProjectRoleViewer:  1,
+		store.ProjectRoleViewer:  2,
 	}
 	for _, role := range BuiltInRoles() {
 		if role.ScopeType != store.RoleScopeProject {
@@ -1158,11 +1224,11 @@ func TestProjectRoleReconciliationConverges(t *testing.T) {
 		revision    int
 		permissions func() []string
 	}{
-		{store.ProjectRoleOwner, 11, projectOwnerPermissionIDs},
-		{store.ProjectRoleAdmin, 9, projectAdminPermissionIDs},
-		{store.ProjectRoleMember, 6, projectMemberCuratedPermissionIDs},
+		{store.ProjectRoleOwner, 21, projectOwnerPermissionIDs},
+		{store.ProjectRoleAdmin, 19, projectAdminPermissionIDs},
+		{store.ProjectRoleMember, 12, projectMemberCuratedPermissionIDs},
 		{store.ProjectRoleVisitor, 1, projectVisitorPermissionIDs},
-		{store.ProjectRoleViewer, 1, projectViewerPermissionIDs},
+		{store.ProjectRoleViewer, 2, projectViewerPermissionIDs},
 	}
 
 	for _, pr := range projectRoles {
@@ -1589,6 +1655,149 @@ func TestSyncHubRoleGrants_UnsupportedRole(t *testing.T) {
 	assert.Equal(t, before, observeHubRoleGrants(t, s, u.ID), "unsupported role must not change grants")
 }
 
+// TestSyncHubRoleGrants_ExistingMemberInTxDeletesViewerBinding is the
+// end-to-end regression test for ptone/scion#11439: when a user is already a
+// member of hub-members and also carries a hub-viewer role binding, calling
+// syncHubRoleGrants(member) inside WithTx must not poison the transaction on
+// PostgreSQL (SQLSTATE 25P02), so deleteHubViewerBindingsTx commits cleanly.
+// Runs on SQLite by default and on PostgreSQL under -tags integration with
+// SCION_TEST_POSTGRES_URL set.
+func TestSyncHubRoleGrants_ExistingMemberInTxDeletesViewerBinding(t *testing.T) {
+	_, s := testServerWithStore(t, entadapter.NewCompositeStore(enttest.NewClient(t)))
+	ctx := context.Background()
+
+	u := setupHubRoleGrantState(t, s, "sync-existing-member-tx", store.UserRoleMember)
+	// Also give the user a stale hub-viewer binding so deleteHubViewerBindingsTx
+	// must execute a DELETE in the same transaction after ensureHubMembershipTx.
+	viewerRD, err := s.GetRoleDefinitionByName(ctx, store.SystemRoleHubViewer, store.RoleScopeSystem)
+	require.NoError(t, err)
+	_, err = s.CreateRoleBinding(ctx, &store.RoleBinding{
+		RoleDefinitionID: viewerRD.ID,
+		PrincipalType:    store.RoleBindingPrincipalUser,
+		PrincipalID:      u.ID,
+		ScopeType:        store.RoleScopeSystem,
+		CreatedBy:        store.SystemBackfillCreatedBy,
+	})
+	require.NoError(t, err)
+	require.Equal(t, hubRoleGrantState{InHubMembers: true, HubViewerBindings: 1}, observeHubRoleGrants(t, s, u.ID))
+
+	err = s.WithTx(ctx, func(tx store.Store) error {
+		return syncHubRoleGrants(ctx, tx, u.ID, store.UserRoleMember, store.AdminAPICreatedBy)
+	})
+	require.NoError(t, err, "syncHubRoleGrants inside WithTx must not abort on existing hub-members membership")
+
+	assert.Equal(t, hubRoleGrantState{InHubMembers: true, HubViewerBindings: 0}, observeHubRoleGrants(t, s, u.ID))
+}
+
+// TestCreateRoleBindingTxCallers_DuplicateInTxDoesNotPoisonTransaction is the
+// end-to-end hub regression test for ptone/scion#11520: when a user already
+// holds a role binding and an idempotent WithTx caller invokes
+// CreateRoleBinding and ignores store.ErrAlreadyExists, the duplicate must not
+// poison the transaction on PostgreSQL (SQLSTATE 25P02), so subsequent
+// statements in the same transaction commit cleanly.
+// Runs on SQLite by default and on PostgreSQL under -tags integration with
+// SCION_TEST_POSTGRES_URL set.
+func TestCreateRoleBindingTxCallers_DuplicateInTxDoesNotPoisonTransaction(t *testing.T) {
+	srv, s := testServerWithStore(t, entadapter.NewCompositeStore(enttest.NewClient(t)))
+	ctx := context.Background()
+
+	t.Run("createSuperAdminBindingTx", func(t *testing.T) {
+		u := setupHubRoleGrantState(t, s, "dup-superadmin-tx", store.UserRoleMember)
+
+		superRD, err := s.GetRoleDefinitionByName(ctx, store.SystemRoleSuperAdmin, store.RoleScopeSystem)
+		require.NoError(t, err)
+		existingSuper, err := s.CreateRoleBinding(ctx, &store.RoleBinding{
+			RoleDefinitionID: superRD.ID,
+			PrincipalType:    store.RoleBindingPrincipalUser,
+			PrincipalID:      u.ID,
+			ScopeType:        store.RoleScopeSystem,
+			CreatedBy:        store.SystemReconcileCreatedBy,
+		})
+		require.NoError(t, err)
+
+		// Give the user a stale hub-viewer binding so syncHubRoleGrants must
+		// execute a DELETE in the same transaction after createSuperAdminBindingTx.
+		viewerRD, err := s.GetRoleDefinitionByName(ctx, store.SystemRoleHubViewer, store.RoleScopeSystem)
+		require.NoError(t, err)
+		_, err = s.CreateRoleBinding(ctx, &store.RoleBinding{
+			RoleDefinitionID: viewerRD.ID,
+			PrincipalType:    store.RoleBindingPrincipalUser,
+			PrincipalID:      u.ID,
+			ScopeType:        store.RoleScopeSystem,
+			CreatedBy:        store.SystemBackfillCreatedBy,
+		})
+		require.NoError(t, err)
+		require.Equal(t, hubRoleGrantState{InHubMembers: true, HubViewerBindings: 1, SuperAdminBinding: 1}, observeHubRoleGrants(t, s, u.ID))
+
+		err = s.WithTx(ctx, func(tx store.Store) error {
+			if err := srv.createSuperAdminBindingTx(ctx, tx, u.ID, superRD); err != nil {
+				return err
+			}
+			return syncHubRoleGrants(ctx, tx, u.ID, store.UserRoleAdmin, store.AdminAPICreatedBy)
+		})
+		require.NoError(t, err, "createSuperAdminBindingTx inside WithTx must not abort on existing binding")
+
+		assert.Equal(t, hubRoleGrantState{InHubMembers: true, HubViewerBindings: 0, SuperAdminBinding: 1}, observeHubRoleGrants(t, s, u.ID))
+		gotSuper, err := s.GetRoleBinding(ctx, existingSuper.ID)
+		require.NoError(t, err)
+		assert.Equal(t, store.SystemReconcileCreatedBy, gotSuper.CreatedBy)
+	})
+
+	t.Run("createProjectOwnerRoleBindingTx", func(t *testing.T) {
+		u := setupHubRoleGrantState(t, s, "dup-project-owner-tx", store.UserRoleMember)
+
+		projectID := uuid.NewString()
+		require.NoError(t, s.CreateProject(ctx, &store.Project{
+			ID:        projectID,
+			Name:      "Dup Owner Hub Project",
+			Slug:      "dup-owner-hub-project",
+			CreatedBy: u.ID,
+			Created:   time.Now().UTC(),
+			Updated:   time.Now().UTC(),
+		}))
+
+		ownerRD, err := s.GetRoleDefinitionByName(ctx, store.ProjectRoleOwner, store.RoleScopeProject)
+		require.NoError(t, err)
+		existingOwner, err := s.CreateRoleBinding(ctx, &store.RoleBinding{
+			RoleDefinitionID: ownerRD.ID,
+			PrincipalType:    store.RoleBindingPrincipalUser,
+			PrincipalID:      u.ID,
+			ScopeType:        store.RoleScopeProject,
+			ScopeID:          projectID,
+			CreatedBy:        "initial-seed",
+		})
+		require.NoError(t, err)
+
+		// Also create a custom binding to delete in the same transaction after
+		// createProjectOwnerRoleBindingTx hits ErrAlreadyExists.
+		viewerRD, err := s.GetRoleDefinitionByName(ctx, store.SystemRoleHubViewer, store.RoleScopeSystem)
+		require.NoError(t, err)
+		followUpTarget, err := s.CreateRoleBinding(ctx, &store.RoleBinding{
+			RoleDefinitionID: viewerRD.ID,
+			PrincipalType:    store.RoleBindingPrincipalUser,
+			PrincipalID:      u.ID,
+			ScopeType:        store.RoleScopeSystem,
+			CreatedBy:        store.SystemBackfillCreatedBy,
+		})
+		require.NoError(t, err)
+
+		err = s.WithTx(ctx, func(tx store.Store) error {
+			if err := srv.createProjectOwnerRoleBindingTx(ctx, tx, projectID, u.ID); err != nil {
+				return err
+			}
+			return tx.DeleteRoleBinding(ctx, followUpTarget.ID)
+		})
+		require.NoError(t, err, "createProjectOwnerRoleBindingTx inside WithTx must not abort on existing binding")
+
+		_, err = s.GetRoleBinding(ctx, followUpTarget.ID)
+		assert.ErrorIs(t, err, store.ErrNotFound, "subsequent write in the same tx must commit")
+
+		gotOwner, err := s.GetRoleBinding(ctx, existingOwner.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "initial-seed", gotOwner.CreatedBy)
+	})
+}
+
 func TestNormalizedDefaultRole(t *testing.T) {
 	for in, want := range map[string]string{
 		"":                   store.UserRoleMember,
@@ -1914,4 +2123,168 @@ func TestBuiltInMembershipRoleRowsNotSystem_ReportsAndDoesNotChange(t *testing.T
 	rd, err := st.GetRoleDefinitionByName(ctx, store.ProjectRoleMember, store.RoleScopeProject)
 	require.NoError(t, err)
 	assert.False(t, rd.System, "the check never changes the row")
+}
+
+// TestNew_DeferAdminReconciliation_ReconcilesAfterApplySnapshot verifies that
+// ServerConfig.DeferAdminReconciliation skips super-admin reconciliation inside
+// New and defers promotion, demotion, and latching demotionSafe until
+// ReconcileStartupAdminBindings is called after operational settings are
+// applied (ptone/scion#9143).
+func TestNew_DeferAdminReconciliation_ReconcilesAfterApplySnapshot(t *testing.T) {
+	ctx := context.Background()
+	st, _, err := newTestStoreWithClient(t)
+	require.NoError(t, err)
+
+	promoteUser := &store.User{
+		ID:          uuid.NewString(),
+		Email:       "new-admin@example.com",
+		DisplayName: "New Admin",
+		Role:        store.UserRoleMember,
+		Status:      "active",
+	}
+	demoteUser := &store.User{
+		ID:          uuid.NewString(),
+		Email:       "old-admin@example.com",
+		DisplayName: "Old Admin",
+		Role:        store.UserRoleAdmin,
+		Status:      "active",
+	}
+	staleAdmin := &store.User{
+		ID:          uuid.NewString(),
+		Email:       "stale-admin@example.com",
+		DisplayName: "Stale Admin",
+		Role:        store.UserRoleMember,
+		Status:      "active",
+	}
+	require.NoError(t, st.CreateUser(ctx, promoteUser))
+	require.NoError(t, st.CreateUser(ctx, demoteUser))
+	require.NoError(t, st.CreateUser(ctx, staleAdmin))
+
+	// Pass a non-empty ServerConfig.AdminEmails that differs from the snapshot
+	// to prove New() does not run startup reconciliation when deferred.
+	srv, err := New(ServerConfig{
+		DeferAdminReconciliation: true,
+		AdminEmails:              []string{"stale-admin@example.com"},
+	}, st)
+	require.NoError(t, err)
+	defer func() { _ = srv.Shutdown(ctx) }()
+
+	// Reconciliation was deferred: demotionSafe is still false, neither user's
+	// role changed, and staleAdmin received no super-admin binding inside New().
+	assert.False(t, srv.GetDemotionSafe().Load(), "demotionSafe should remain false before deferred reconciliation")
+	gotPromote, err := st.GetUserByEmail(ctx, promoteUser.Email)
+	require.NoError(t, err)
+	assert.Equal(t, store.UserRoleMember, gotPromote.Role)
+	gotDemote, err := st.GetUserByEmail(ctx, demoteUser.Email)
+	require.NoError(t, err)
+	assert.Equal(t, store.UserRoleAdmin, gotDemote.Role)
+	gotStale, err := st.GetUserByEmail(ctx, staleAdmin.Email)
+	require.NoError(t, err)
+	assert.Equal(t, store.UserRoleMember, gotStale.Role)
+	superAdminRD, err := st.GetRoleDefinitionByName(ctx, store.SystemRoleSuperAdmin, store.RoleScopeSystem)
+	require.NoError(t, err)
+	preBindings, err := st.ListRoleBindingsForPrincipal(ctx, store.RoleBindingPrincipalUser, staleAdmin.ID)
+	require.NoError(t, err)
+	for _, b := range preBindings {
+		assert.False(t, b.ScopeType == store.RoleScopeSystem && b.RoleDefinitionID == superAdminRD.ID,
+			"expected no super-admin binding for staleAdmin inside New() when deferred")
+	}
+
+	// Apply operational settings snapshot (as initOperationalSettings does) and
+	// run startup admin reconciliation.
+	ApplySnapshot(srv, Layer1Snapshot{
+		AdminEmails:     []string{"new-admin@example.com"},
+		DefaultUserRole: store.UserRoleViewer,
+	})
+	srv.ReconcileStartupAdminBindings(ctx)
+
+	assert.True(t, srv.GetDemotionSafe().Load(), "demotionSafe should be true after deferred reconciliation matches an existing user")
+	gotPromote, err = st.GetUserByEmail(ctx, promoteUser.Email)
+	require.NoError(t, err)
+	assert.Equal(t, store.UserRoleAdmin, gotPromote.Role)
+	gotDemote, err = st.GetUserByEmail(ctx, demoteUser.Email)
+	require.NoError(t, err)
+	assert.Equal(t, store.UserRoleViewer, gotDemote.Role)
+	gotStale, err = st.GetUserByEmail(ctx, staleAdmin.Email)
+	require.NoError(t, err)
+	assert.Equal(t, store.UserRoleMember, gotStale.Role)
+}
+
+// TestReconcileStartupAdminBindings_PreservesDevUserBinding verifies that when
+// dev-auth is enabled and admin_emails is non-empty (matching a real user so
+// demotionSafe=true), deferred startup reconciliation re-ensures the dev
+// user's system super-admin binding across repeated boots of the same store
+// (ptone/scion#9143 R1).
+func TestReconcileStartupAdminBindings_PreservesDevUserBinding(t *testing.T) {
+	ctx := context.Background()
+	st, _, err := newTestStoreWithClient(t)
+	require.NoError(t, err)
+
+	realAdmin := &store.User{
+		ID:          uuid.NewString(),
+		Email:       "real@example.com",
+		DisplayName: "Real Admin",
+		Role:        store.UserRoleMember,
+		Status:      "active",
+	}
+	require.NoError(t, st.CreateUser(ctx, realAdmin))
+
+	for boot := 1; boot <= 2; boot++ {
+		srv, err := New(ServerConfig{
+			DeferAdminReconciliation: true,
+			DevAuthToken:             "scion_dev_testtoken",
+		}, st)
+		require.NoError(t, err)
+
+		ApplySnapshot(srv, Layer1Snapshot{
+			AdminEmails: []string{"real@example.com"},
+		})
+		srv.ReconcileStartupAdminBindings(ctx)
+
+		assert.True(t, srv.GetDemotionSafe().Load(), "boot %d: demotionSafe should be true", boot)
+
+		superAdminRD, err := st.GetRoleDefinitionByName(ctx, store.SystemRoleSuperAdmin, store.RoleScopeSystem)
+		require.NoError(t, err)
+		bindings, err := st.ListRoleBindingsForPrincipal(ctx, store.RoleBindingPrincipalUser, DevUserID)
+		require.NoError(t, err)
+		var devSuperAdminCount int
+		for _, b := range bindings {
+			if b.ScopeType == store.RoleScopeSystem && b.RoleDefinitionID == superAdminRD.ID {
+				devSuperAdminCount++
+			}
+		}
+		assert.Equal(t, 1, devSuperAdminCount, "boot %d: dev user must retain its system super-admin binding", boot)
+
+		require.NoError(t, srv.Shutdown(ctx))
+	}
+}
+
+// TestNew_DeferAdminReconciliation_EmptyListKeepsDemotionUnsafe verifies that
+// calling ReconcileStartupAdminBindings when effective AdminEmails is still
+// empty preserves the lockout guard (demotionSafe stays false and existing
+// admins are not demoted).
+func TestNew_DeferAdminReconciliation_EmptyListKeepsDemotionUnsafe(t *testing.T) {
+	ctx := context.Background()
+	st, _, err := newTestStoreWithClient(t)
+	require.NoError(t, err)
+
+	existingAdmin := &store.User{
+		ID:          uuid.NewString(),
+		Email:       "existing-admin@example.com",
+		DisplayName: "Existing Admin",
+		Role:        store.UserRoleAdmin,
+		Status:      "active",
+	}
+	require.NoError(t, st.CreateUser(ctx, existingAdmin))
+
+	srv, err := New(ServerConfig{DeferAdminReconciliation: true}, st)
+	require.NoError(t, err)
+	defer func() { _ = srv.Shutdown(ctx) }()
+
+	srv.ReconcileStartupAdminBindings(ctx)
+
+	assert.False(t, srv.GetDemotionSafe().Load(), "demotionSafe must remain false when effective AdminEmails is empty")
+	got, err := st.GetUserByEmail(ctx, existingAdmin.Email)
+	require.NoError(t, err)
+	assert.Equal(t, store.UserRoleAdmin, got.Role, "lockout guard must not demote existing admin when AdminEmails is empty")
 }

@@ -37,6 +37,7 @@ To allow the Hub to dispatch agents to your machine, you must start a Runtime Br
 - `scion runtime-broker register`, `join` and the other Runtime Broker administration commands (`deregister` picks the hub connection from the Runtime Broker's stored connections (with `--name` when there are several), or, with none stored, the registration in the global settings, but sends the deregistration to the Hub the CLI selects, so select that connection's Hub first) talk to the Hub the CLI selects, like any other command: `--hub` (a URL or a hub list nickname), `SCION_HUB_ENDPOINT` or `SCION_HUB_URL`, then, inside a linked project directory, its link entry, then the current Hub. `scion runtime-broker start` does not use the current Hub: the Runtime Broker process reports to the Hub named in its server settings (next item). A Runtime Broker started without a Hub endpoint does not connect after a later `register`; stop and start it again. `register` and `join` refuse a Hub URL with user info, a query or a fragment; pass a plain `http(s)` URL. They also refuse, before sending anything, a plain `http://` Hub URL whose host is not loopback, and so does the Runtime Broker process: use the Hub's `https://` URL. A Hub whose TLS ends at a proxy on another host must list the proxy in `server.trusted_proxies`; a proxy on the Hub's own host is trusted while the setting is not set, and `[]` trusts no proxy. See [Runtime Broker transport and trusted proxies](/scion/reference/server-config/#runtime-broker-transport-and-trusted-proxies).
 - The Runtime Broker process itself reports to the Hub named by `server.broker.hub_endpoint` (or `SCION_SERVER_RUNTIMEBROKER_HUBENDPOINT`). `register` and `join` save that setting when it is unset (except on a host that runs a workstation Hub). While it is unset, the Runtime Broker falls back to `hub.endpoint` and logs a deprecation warning at startup; set `server.broker.hub_endpoint` in `~/.scion/settings.yaml` to avoid it. See [The server's own hub endpoint](/scion/hosted/user/multiple-hubs/#the-servers-own-hub-endpoint).
 - Configure an image registry (`scion config set --global image_registry <registry>`): `scion runtime-broker start` refuses to start without one.
+- **Synchronized clocks (NTP):** Keep the Runtime Broker host's clock synchronized with the Hub (for example via NTP or `chrony`). Signed Hub↔Runtime Broker requests reject timestamps skewed beyond ±5 minutes, and fenced agent delete dispatches carry a `notAfter` deadline with a 5-second clock-skew allowance: a Runtime Broker clock running ahead of the Hub's refuses in-time deletes with `409 stale_dispatch` (safe to retry, or clear with `force=true`), while one running behind can accept a late delete after the Hub's delete lease has lapsed.
 - `scion runtime-broker start`, `register` and `join` work outside a project directory; no `--global` is needed.
 
 ### 1. Start the Broker
@@ -66,6 +67,14 @@ scion runtime-broker register
 ```
 
 This command checks that the local broker server is running, then exchanges credentials with the Hub, linking your machine's broker to your Hub user account. Each Hub connection is saved to `~/.scion/hub-credentials/<name>.json`, one file per connection (`--name`, derived from the Hub endpoint by default; registration does not write `hub_connections` into settings files, and `scion config set` refuses `hub_connections` keys as not writable). List the connections with `scion runtime-broker hubs`.
+
+#### Re-registering a broker that is online
+
+Re-registering a broker replaces its credentials, which disconnects the running broker. The Hub therefore refuses to re-register a broker that is currently online (connected to the Hub, or reported online with a heartbeat in the last few minutes) unless the request sets `force`. It answers `409` with code `broker_online`, and `error.details` names the broker (`brokerId`, `brokerName`, `status`).
+
+On a terminal, `scion runtime-broker register` asks before it takes over the online broker (default No). Without a terminal it fails, even with `--yes`, and tells you to re-run with `--force` to take over the broker's identity, or with `--broker-name` to register a separate broker under another name. `--force` skips the question.
+
+Re-minting a join token that keeps the broker's settings (`scion hub brokers join-token create`) does not need `force`: the running broker stays connected until the new token is redeemed.
 
 ### 3. Provide Compute for a Project
 
@@ -100,6 +109,7 @@ scion hub brokers join-token create build-host-3 --ttl 30m
 The token is printed on stdout and the instructions, including the broker ID, on stderr. `--json` prints `brokerId`, `brokerName`, `joinToken`, `expiresAt`, `hubEndpoint` and `reissued` as one JSON object.
 
 - You need the `broker.create` permission (see [Broker Registration Permission](/scion/hosted/ha/runtime-broker/#broker-registration-permission)), and you become the broker's owner. Sign in with `scion hub auth login`, or use a hub-boundary [user access token](/scion/hosted/user/personal-access-tokens/) that carries `broker:create`; the broker then belongs to the token's user.
+- `--admin-managed` registers the new Runtime Broker as admin-managed (requires `broker.manage` with an interactive sign-in or dev credential — not a user access token — and the `hub.admin_managed_brokers` experiment). When [`broker_policy.admin_managed_only`](/scion/reference/security/#7-admin-managed-runtime-brokers) is active, new registrations require `--admin-managed`, and user access tokens are refused: mint the join token with `--admin-managed` from a signed-in admin machine, then redeem it with `scion runtime-broker join` on the host as usual.
 - `--ttl` sets how long the token is valid, from `5m` to `24h`. The default is `1h`.
 - The token is single use.
 - Running the command again for the same broker issues a new token, and the previous unused one stops working. Only the broker's owner, or a super-admin with a sign-in, can do this; a token does this only for a broker its user created.
@@ -156,9 +166,9 @@ See [Brokers behind IAP](/scion/hosted/ha/auth-proxy-iap/#brokers-behind-iap) fo
 
 ## In-Cluster Runtime Broker for the Substrate Runtime
 
-The `substrate` runtime runs each agent as an [Agent Substrate](https://github.com/agent-substrate/substrate) actor on GKE. Because Substrate's control API (`ateapi`) and inbound router (`atenet-router`) have no authorization of their own, the Runtime Broker for this runtime must run **inside** the GKE cluster rather than reaching in over a LoadBalancer or Ingress. Inside each actor, `sciontool substrate-serve` runs as PID 1 and serves the Runtime Broker's bootstrap, exec and health requests with the enforced privilege drop in place. Agent egress is limited to the Hub, git, model and telemetry hosts plus any public hostnames the operator lists in the runtime's `egress_allow`. The agent image must be pinned by digest.
+The `substrate` runtime runs each agent as an [Agent Substrate](https://github.com/agent-substrate/substrate) actor on GKE. Because Substrate's control API (`ateapi`) authenticates callers with in-cluster Kubernetes ServiceAccount `TokenRequest` credentials and its inbound router (`atenet-router`) enforces TLS 1.3 mTLS with cluster SPIFFE pod identities, the Runtime Broker for this runtime runs **inside** the GKE cluster rather than exposing `ateapi` or `atenet-router` through a LoadBalancer or Ingress. Inside each actor, `sciontool substrate-serve` runs as PID 1 and serves the Runtime Broker's bootstrap, exec and health requests with the enforced privilege drop in place. Agent egress is limited to the Hub, git, model and telemetry hosts plus any public hostnames the operator lists in the runtime's `egress_allow`. The agent image must be pinned by digest.
 
-Configure it with a runtime entry of `type: substrate` and a `substrate:` block (`api_endpoint`, `router_endpoint`, `sandbox_class`, `worker_selector`, `snapshot_storage`, `egress_allow`, …). The cluster prerequisites, Runtime Broker manifest, example settings and day-2 operations live in [`deploy/substrate/`](https://github.com/GoogleCloudPlatform/scion/tree/main/deploy/substrate).
+Configure it with a runtime entry of `type: substrate` and a `substrate:` block (`api_endpoint`, `router_endpoint`, `router_client_cert_file`, `worker_selector`, `snapshot_storage`, `egress_allow`, …). The cluster prerequisites, Runtime Broker manifest, example settings and day-2 operations live in [`deploy/substrate/`](https://github.com/GoogleCloudPlatform/scion/tree/main/deploy/substrate).
 
 ## Security & Isolation
 
@@ -176,16 +186,19 @@ Registering a Runtime Broker, or re-minting its join token, requires the `broker
 Viewer-role users could previously register brokers; they now receive a 403. The `hub-member` role is reconciled to revision 3 on Hub start to add `broker.create`, so no manual migration is needed for members.
 :::
 
+When [`broker_policy.admin_managed_only`](/scion/reference/security/#7-admin-managed-runtime-brokers) is active (behind the `hub.admin_managed_brokers` [experiment](/scion/reference/experiments/)), `broker.create` alone is not enough to register a new Runtime Broker: the caller must pass `--admin-managed` (`adminManaged: true`), hold `broker.manage` (`hub-admin` or `super-admin`), and authenticate with an interactive sign-in or dev credential (all user access tokens are refused while the policy is on; for headless hosts, mint a join token with `scion hub brokers join-token create <broker-name> --admin-managed` from a signed-in admin machine). Re-registering an existing Runtime Broker that is not admin-managed is also refused (`403 broker_policy_admin_managed_only`).
+
 ## Broker Ownership
 
 The user who registers a Runtime Broker becomes its owner. Registration admits a CLI or Web UI sign-in, or a hub-boundary [user access token](/scion/hosted/user/personal-access-tokens/) that carries `broker:create`; a Runtime Broker request acting on behalf of a user is not admitted. A broker registered with a token belongs to the token's user.
 
 | Operation | Who may perform it |
 |---|---|
-| Register a new broker | A user who holds `broker.create` (sign-in, or hub token with `broker:create`). |
-| Re-register a broker (new join token) | The same credentials, and the user must be the broker's owner, or a super-admin with a sign-in. This includes the embedded broker's registration path. |
+| Register a new broker | A user who holds `broker.create` (sign-in, or hub token with `broker:create`). When `broker_policy.admin_managed_only` is active, requires `--admin-managed`, `broker.manage`, and a sign-in or dev credential (no UAT). |
+| Re-register a broker (new join token) | The same credentials, and the user must be the broker's owner, or a super-admin with a sign-in. This includes the embedded broker's registration path. When `broker_policy.admin_managed_only` is active, refused if the existing Runtime Broker is not admin-managed, and UATs are refused. |
 | Rotate the broker's HMAC secret | The broker itself (HMAC, and only for its own secret), or its owner or a super-admin with a sign-in. No user access token can rotate a secret. |
 | Turn on auto-provide | Additionally requires `broker.auto_provide`, held by super-admins. |
+| Approve or revoke admin-managed status | A user who holds `broker.manage` (`hub-admin` or `super-admin`) with a sign-in or dev credential (`PATCH /api/v1/runtime-brokers/{id}` `{"adminManaged": true\|false}`, or `scion runtime-broker update <broker> --admin-managed=true\|false`). No user access token is admitted, and Runtime Broker owners cannot self-approve. Requires experiment `hub.admin_managed_brokers` (`412` when off). |
 
 Registering a broker never associates it with a project. Brokers registered before ownership was recorded get an owner assigned automatically when the Hub boots.
 
@@ -208,6 +221,7 @@ Fields set through the update API (`PATCH /api/v1/runtime-brokers/{id}`) persist
 - **GCP host service account and project.** They are written together (`gcpHostServiceAccountEmail` and `gcpHostProjectId`). Registration fills them only while they are unset; a value set or cleared through the update API stays until the next update. Send `gcpHostPinned: false` in an update to hand them back to registration. Setting or changing the host service account or project in an update needs a user principal; an agent or Runtime Broker credential is refused. When [`gcp_iam_check_mode`](/scion/reference/server-config/#gcp-iam-check-mode) is `enforce`, the user must also hold `iam.serviceAccounts.actAs` on the requested service account, and a Hub with no GCP token generator refuses the change. Leaving the pair unchanged or clearing the email needs neither. Registration applies the same rules when it will write the pair (a new Runtime Broker, or an existing one whose host service account and project are unset and not pinned). A refusal returns `403 Forbidden` before any write. Updates write the pair with a compare-and-set against the stored pair the `actAs` decision was evaluated against (`409 Conflict` if a concurrent registration or update changed it).
 - **Name.** Registration keeps the stored name.
 - **Labels.** Labels a registration sends are added when the key is absent; an existing key keeps its value.
+- **Admin-managed status (`adminManaged`).** Writable only by a signed-in (or dev-credential) holder of `broker.manage` when `hub.admin_managed_brokers` is enabled (via `PATCH /api/v1/runtime-brokers/{id}` or `scion runtime-broker update --admin-managed=true|false`, or at registration with `--admin-managed`). Never set by Runtime Broker HMAC requests, heartbeats, or labels, and changes are audited with old and new values.
 
 A registration response lists any requested value that was kept (`keptSettings`), and `scion runtime-broker register` prints one line per kept value. The register audit event records them, and changes made through the update API are audited too.
 
@@ -219,10 +233,14 @@ The Hub sets the `scion.io/plugin` and `scion.io/broker-role` labels itself; val
 
 To register a broker on a machine where you cannot sign in interactively (a build host or a VM), mint a short-lived hub-boundary token on a machine where you are signed in, then use it on the host.
 
+:::note
+While [`broker_policy.admin_managed_only`](/scion/reference/security/#7-admin-managed-runtime-brokers) is active, user access tokens cannot register or re-register Runtime Brokers (even an admin's token). Use [Headless Registration with a Join Token](#headless-registration-with-a-join-token) with `--admin-managed` from a signed-in admin machine instead.
+:::
+
 1. **Mint a hub token.** You must be a hub member, which grants `broker.create`. Include `broker:read` as well, so that `register` can check its existing registration:
 
    ```bash
-   scion hub token create --boundary hub --name build-host-3 \
+   scion --global hub token create --boundary hub --name build-host-3 \
      --scopes broker:create,broker:read --expires 2h
    ```
 
@@ -264,6 +282,7 @@ Related rules:
 - **Default broker:** a project's default runtime broker must already be a provider of the project. Provide the broker first, then set it as the default (`scion runtime-broker provide --make-default`).
 - **Withdrawing:** a provider can be removed by anyone with `project.update`, or by the broker's owner (or a super-admin) for that broker without update permission on the project: `scion runtime-broker withdraw --project <project>`, or `DELETE /api/v1/projects/{id}/providers/{brokerId}`. Removal admits a sign-in or a user access token; a Runtime Broker request acting on behalf of a user is not admitted. A withdrawn standalone Runtime Broker keeps its project directory when the project is later deleted (see [What remains after a project delete](/scion/hosted/ha/kubernetes/#what-remains-after-a-project-delete)).
 - **Auto-provide:** an auto-provide broker is linked to every new project and is usable by every user. Turning it on requires `broker.auto_provide`.
+- **Admin-managed policy:** when [`broker_policy.admin_managed_only`](/scion/reference/security/#7-admin-managed-runtime-brokers) is active, attaching a non-managed Runtime Broker to a project is refused across every attach path with `403 broker_policy_admin_managed_only` (`operation: "attach"`), including for the Runtime Broker's owner and for super-admins. Approve the Runtime Broker first (`scion runtime-broker update <broker> --admin-managed=true`). Withdrawing (`DELETE`) remains allowed.
 
 ## Scaling a Broker Host: inotify Limits
 
@@ -296,7 +315,7 @@ The Hub monitors Runtime Broker health via a recurring heartbeat timeout schedul
 
 On a co-located server, the Runtime Broker detail shows the host identity state: whether the configured GCP host service account matches the identity the host reports. `mismatch` and `pinned_absent` (configured, but the host reports no account) mark the Runtime Broker as needing attention in the health summary. The configured value is used either way.
 
-Each Runtime Broker also reports its binary `version` on registration, join, and heartbeat (`POST /api/v1/runtime-brokers/:id/heartbeat`), and the Hub returns `versionStatus` (`match`, `mismatch`, or `unknown`) and `hubVersion` on Runtime Broker list and detail endpoints. When a Runtime Broker's version differs from the Hub's, the Web Dashboard shows a warning badge on the Runtime Broker list and detail pages and in the admin health summary (see [Version mismatch](/scion/workstation/dashboard/#version-mismatch)).
+Each Runtime Broker also reports its binary `version` on registration, join, and heartbeat (`POST /api/v1/runtime-brokers/:id/heartbeat`), and the Hub returns `versionStatus` (`match`, `mismatch`, or `unknown`) and `hubVersion` on Runtime Broker list and detail endpoints. When a Runtime Broker's version differs from the Hub's, or when an online Runtime Broker reports no usable version while the Hub has a single known version, the Web Dashboard shows a warning indicator on the Runtime Broker list and detail pages and adds a warning item (`broker_version_mismatch` or `broker_version_unknown`) to the admin health summary (see [Version mismatch](/scion/workstation/dashboard/#version-mismatch)).
 
 ## Unregistering a Broker
 

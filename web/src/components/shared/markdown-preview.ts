@@ -33,7 +33,8 @@ export class ScionMarkdownPreview extends LitElement {
 
   /**
    * Show only images served by this page's origin (relative, same-origin
-   * and data: images); others are replaced by their alt text.
+   * and data: images); off-origin http(s) images are replaced by openable
+   * links (or plain text if nested in a link or using another scheme).
    */
   @property({ type: Boolean, attribute: 'same-origin-images' })
   sameOriginImages = false;
@@ -111,7 +112,7 @@ export class ScionMarkdownPreview extends LitElement {
       font-size: 0.85em;
       background: var(--scion-bg-subtle, #f8fafc);
       padding: 0.15em 0.35em;
-      border-radius: 0.25rem;
+      border-radius: var(--scion-radius-sm);
       border: 1px solid var(--scion-border, #e2e8f0);
     }
 

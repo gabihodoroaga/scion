@@ -16,11 +16,13 @@ package config
 
 import (
 	"fmt"
+	"io/fs"
 	"reflect"
 	"sort"
 	"strings"
 	"testing"
 
+	"github.com/GoogleCloudPlatform/scion/resources"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -695,6 +697,373 @@ max_duration: "2 hours"
 	errors, err := ValidateAgentConfig(data, "1")
 	require.NoError(t, err)
 	assert.NotEmpty(t, errors, "invalid max_duration format should produce validation error")
+}
+
+func TestValidateTemplateAgentConfig_ValidAndEdgeCases(t *testing.T) {
+	t.Run("valid yaml", func(t *testing.T) {
+		findings, err := ValidateTemplateAgentConfig("scion-agent.yaml", []byte("default_harness_config: claude\nmax_duration: 2h\n"))
+		require.NoError(t, err)
+		assert.Empty(t, findings)
+	})
+
+	t.Run("valid hyphenated yaml", func(t *testing.T) {
+		findings, err := ValidateTemplateAgentConfig("scion-agent.yaml", []byte("harness-config: claude\nmax-duration: 30m\n"))
+		require.NoError(t, err)
+		assert.Empty(t, findings)
+	})
+
+	t.Run("empty yaml accepted", func(t *testing.T) {
+		findings, err := ValidateTemplateAgentConfig("scion-agent.yaml", []byte(""))
+		require.NoError(t, err)
+		assert.Empty(t, findings)
+	})
+
+	t.Run("comments-only yaml accepted", func(t *testing.T) {
+		findings, err := ValidateTemplateAgentConfig("scion-agent.yaml", []byte("# placeholder template config\n"))
+		require.NoError(t, err)
+		assert.Empty(t, findings)
+	})
+
+	t.Run("empty json accepted", func(t *testing.T) {
+		findings, err := ValidateTemplateAgentConfig("scion-agent.json", []byte("  \n"))
+		require.NoError(t, err)
+		assert.Empty(t, findings)
+	})
+
+	t.Run("json null root accepted", func(t *testing.T) {
+		for _, raw := range [][]byte{[]byte("null"), []byte("  null \n")} {
+			findings, err := ValidateTemplateAgentConfig("scion-agent.json", raw)
+			require.NoError(t, err)
+			assert.Empty(t, findings)
+		}
+	})
+
+	t.Run("json null with trailing data refused", func(t *testing.T) {
+		_, err := ValidateTemplateAgentConfig("scion-agent.json", []byte("null {}"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to parse agent config scion-agent.json")
+	})
+
+	t.Run("json array root refused", func(t *testing.T) {
+		findings, err := ValidateTemplateAgentConfig("scion-agent.json", []byte("[]"))
+		require.NoError(t, err)
+		require.NotEmpty(t, findings)
+		assert.Equal(t, "", findings[0].Path)
+	})
+
+	t.Run("closed top level accepts declared fields and refuses unknown keys", func(t *testing.T) {
+		validYAML := `
+description: my template
+thinking_level: 50
+persistence: ephemeral
+skills:
+  - uri: skill://example/foo
+    as: foo
+    optional: true
+task: run tests
+branch: main
+explicit_workspace: false
+empty_per_agent_workspace: false
+`
+		findings, err := ValidateTemplateAgentConfig("scion-agent.yaml", []byte(validYAML))
+		require.NoError(t, err)
+		assert.Empty(t, findings)
+
+		findings, err = ValidateTemplateAgentConfig("scion-agent.yaml", []byte("description: my template\nunknown_future_key: true\n"))
+		require.NoError(t, err)
+		require.NotEmpty(t, findings, "unknown top-level key must be refused now that top level is closed")
+		assert.Contains(t, findings[0].Message, "unknown_future_key")
+	})
+
+	t.Run("nested json key case canonicalized", func(t *testing.T) {
+		raw := []byte(`{"services":[{"Name":"x","Command":["a"]}],"mcp_servers":{"MyServer":{"Transport":"stdio","Command":"npx","Env":{"KEEP_CASE":"1"}}}}`)
+		cfg, err := ParseScionAgentConfig("scion-agent.json", raw)
+		require.NoError(t, err)
+		require.Len(t, cfg.Services, 1)
+		assert.Equal(t, "x", cfg.Services[0].Name)
+		assert.Equal(t, []string{"a"}, cfg.Services[0].Command)
+
+		findings, err := ValidateTemplateAgentConfig("scion-agent.json", raw)
+		require.NoError(t, err)
+		assert.Empty(t, findings, "valid nested JSON with case-variant struct keys should be accepted")
+	})
+}
+
+// TestBundledDefaultTemplates_PassAgentConfigSchema pins every bundled and
+// embedded template agent config (scion-agent.{yaml,yml,json}) in both
+// pkg/config/embeds/templates/ and resources/templates/ against
+// ValidateTemplateAgentConfig so schema drift fails CI. Both FSes are tested
+// here because pkg/config imports resources (importing pkg/config from
+// resources/catalog_test.go would create an import cycle).
+func TestBundledDefaultTemplates_PassAgentConfigSchema(t *testing.T) {
+	isAgentConfig := func(base string) bool {
+		return base == "scion-agent.yaml" || base == "scion-agent.yml" || base == "scion-agent.json"
+	}
+
+	walkAndValidate := func(t *testing.T, fsys fs.FS, root string) int {
+		t.Helper()
+		checked := 0
+		err := fs.WalkDir(fsys, root, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() || !isAgentConfig(d.Name()) {
+				return nil
+			}
+			data, readErr := fs.ReadFile(fsys, p)
+			require.NoError(t, readErr, "read %s", p)
+			findings, valErr := ValidateTemplateAgentConfig(d.Name(), data)
+			require.NoError(t, valErr, "parse %s", p)
+			assert.Empty(t, findings, "%s must pass ValidateTemplateAgentConfig", p)
+			checked++
+			return nil
+		})
+		require.NoError(t, err)
+		return checked
+	}
+
+	t.Run("pkg/config/embeds/templates", func(t *testing.T) {
+		checked := walkAndValidate(t, EmbedsFS, "embeds/templates")
+		assert.GreaterOrEqual(t, checked, 1, "expected at least embeds/templates/default/scion-agent.yaml")
+	})
+
+	t.Run("resources/templates", func(t *testing.T) {
+		templates := resources.BuiltinTemplates()
+		require.NotEmpty(t, templates)
+		checked := 0
+		for _, tmpl := range templates {
+			root := tmpl.Root
+			if root == "" {
+				root = "."
+			}
+			checked += walkAndValidate(t, tmpl.FS, root)
+		}
+		assert.GreaterOrEqual(t, checked, 1, "expected at least resources/templates/default/scion-agent.yaml")
+	})
+}
+
+func TestValidateTemplateAgentConfig_InvalidAndNormalization(t *testing.T) {
+	t.Run("hyphenated yaml bypass refused", func(t *testing.T) {
+		findings, err := ValidateTemplateAgentConfig("scion-agent.yaml", []byte("auth-selectedType: none\n"))
+		require.NoError(t, err)
+		require.NotEmpty(t, findings)
+		assert.Equal(t, "auth_selectedType", findings[0].Path)
+	})
+
+	t.Run("hyphenated yml bypass refused", func(t *testing.T) {
+		findings, err := ValidateTemplateAgentConfig("scion-agent.yml", []byte("max-turns: -1\n"))
+		require.NoError(t, err)
+		require.NotEmpty(t, findings)
+		assert.Equal(t, "max_turns", findings[0].Path)
+	})
+
+	t.Run("json case-variant bypass refused", func(t *testing.T) {
+		findings, err := ValidateTemplateAgentConfig("scion-agent.json", []byte(`{"AUTH_SELECTEDTYPE":"none"}`))
+		require.NoError(t, err)
+		require.NotEmpty(t, findings)
+		assert.Equal(t, "auth_selectedType", findings[0].Path)
+	})
+
+	t.Run("json duplicate case-variant last key wins matching encoding/json", func(t *testing.T) {
+		// Runtime reads "bogus" because encoding/json applies keys in document order.
+		rawAuth := []byte(`{"auth_selectedType":"api-key","AUTH_SELECTEDTYPE":"bogus"}`)
+		cfg, err := ParseScionAgentConfig("scion-agent.json", rawAuth)
+		require.NoError(t, err)
+		assert.Equal(t, "bogus", cfg.AuthSelectedType)
+
+		findings, err := ValidateTemplateAgentConfig("scion-agent.json", rawAuth)
+		require.NoError(t, err)
+		require.NotEmpty(t, findings)
+		assert.Equal(t, "auth_selectedType", findings[0].Path)
+
+		rawDur := []byte(`{"max_duration":"2h","MAX_DURATION":"2 hours"}`)
+		cfg, err = ParseScionAgentConfig("scion-agent.json", rawDur)
+		require.NoError(t, err)
+		assert.Equal(t, "2 hours", cfg.MaxDuration)
+
+		findings, err = ValidateTemplateAgentConfig("scion-agent.json", rawDur)
+		require.NoError(t, err)
+		require.NotEmpty(t, findings)
+		assert.Equal(t, "max_duration", findings[0].Path)
+
+		// Reverse order: valid key comes last, runtime reads valid value -> accepted.
+		rawValidLast := []byte(`{"AUTH_SELECTEDTYPE":"bogus","auth_selectedType":"api-key"}`)
+		cfg, err = ParseScionAgentConfig("scion-agent.json", rawValidLast)
+		require.NoError(t, err)
+		assert.Equal(t, "api-key", cfg.AuthSelectedType)
+
+		findings, err = ValidateTemplateAgentConfig("scion-agent.json", rawValidLast)
+		require.NoError(t, err)
+		assert.Empty(t, findings)
+	})
+
+	t.Run("json unicode simple case-folding bypass refused", func(t *testing.T) {
+		// U+017F (ſ, Latin small letter long s) folds to 's' under encoding/json.
+		raw := []byte("{\"auth_\u017felectedType\":\"bogus\"}")
+		cfg, err := ParseScionAgentConfig("scion-agent.json", raw)
+		require.NoError(t, err)
+		assert.Equal(t, "bogus", cfg.AuthSelectedType)
+
+		findings, err := ValidateTemplateAgentConfig("scion-agent.json", raw)
+		require.NoError(t, err)
+		require.NotEmpty(t, findings)
+		assert.Equal(t, "auth_selectedType", findings[0].Path)
+	})
+
+	t.Run("nested json case-variant invalid value and last-wins", func(t *testing.T) {
+		// Nested invalid enum via case-variant key is caught.
+		rawBad := []byte(`{"services":[{"Name":"x","Command":["a"],"RESTART":"bogus"}]}`)
+		findings, err := ValidateTemplateAgentConfig("scion-agent.json", rawBad)
+		require.NoError(t, err)
+		require.NotEmpty(t, findings)
+		assert.Equal(t, "services/0/restart", findings[0].Path)
+
+		// Nested duplicate case-variant: last key wins (invalid last -> refused).
+		rawDupBad := []byte(`{"services":[{"name":"x","command":["a"],"restart":"always","RESTART":"bogus"}]}`)
+		findings, err = ValidateTemplateAgentConfig("scion-agent.json", rawDupBad)
+		require.NoError(t, err)
+		require.NotEmpty(t, findings)
+		assert.Equal(t, "services/0/restart", findings[0].Path)
+
+		// Nested duplicate case-variant: valid last -> accepted.
+		rawDupGood := []byte(`{"services":[{"name":"x","command":["a"],"RESTART":"bogus","restart":"always"}]}`)
+		findings, err = ValidateTemplateAgentConfig("scion-agent.json", rawDupGood)
+		require.NoError(t, err)
+		assert.Empty(t, findings)
+
+		// Nested object under map (additionalProperties schema): mcp_servers.<name>.TRANSPORT.
+		rawMCPBad := []byte(`{"mcp_servers":{"srv":{"TRANSPORT":"invalid"}}}`)
+		findings, err = ValidateTemplateAgentConfig("scion-agent.json", rawMCPBad)
+		require.NoError(t, err)
+		require.NotEmpty(t, findings)
+		assert.Equal(t, "mcp_servers/srv/transport", findings[0].Path)
+	})
+
+	t.Run("yaml duplicate key after hyphen normalization refused", func(t *testing.T) {
+		raw := []byte("auth_selectedType: api-key\nauth-selectedType: none\n")
+		_, parseErr := ParseScionAgentConfig("scion-agent.yaml", raw)
+		require.Error(t, parseErr)
+
+		_, valErr := ValidateTemplateAgentConfig("scion-agent.yaml", raw)
+		require.Error(t, valErr)
+		assert.Contains(t, valErr.Error(), "failed to parse agent config scion-agent.yaml")
+	})
+
+	t.Run("missing required nested property names field", func(t *testing.T) {
+		findings, err := ValidateTemplateAgentConfig("scion-agent.yaml", []byte("services:\n  - name: web\n"))
+		require.NoError(t, err)
+		require.Len(t, findings, 1)
+		assert.Equal(t, "services/0/command", findings[0].Path)
+		assert.Equal(t, "missing required property", findings[0].Message)
+		assert.Equal(t, "services/0/command: missing required property", findings[0].Error())
+	})
+
+	t.Run("parse error wording names agent config file", func(t *testing.T) {
+		_, err := ValidateTemplateAgentConfig("scion-agent.yaml", []byte(": invalid: yaml: ["))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to parse agent config scion-agent.yaml")
+		assert.NotContains(t, err.Error(), "failed to parse settings")
+	})
+
+	t.Run("json parse error wording names agent config file", func(t *testing.T) {
+		_, err := ValidateTemplateAgentConfig("scion-agent.json", []byte(`{"max_turns":`))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to parse agent config scion-agent.json")
+	})
+
+	t.Run("json exceeding max nesting depth refused", func(t *testing.T) {
+		// Depth 10001 (1 outer object + 10000 nested arrays) exceeds encoding/json's
+		// maxNestingDepth (10000) and must be rejected as a parse error rather than
+		// recursing unboundedly.
+		deepArr := []byte(`{"kubernetes":` + strings.Repeat("[", maxJSONNestingDepth) + strings.Repeat("]", maxJSONNestingDepth) + `}`)
+		_, parseErr := ParseScionAgentConfig("scion-agent.json", deepArr)
+		require.Error(t, parseErr)
+
+		_, valErr := ValidateTemplateAgentConfig("scion-agent.json", deepArr)
+		require.Error(t, valErr)
+		assert.Contains(t, valErr.Error(), "failed to parse agent config scion-agent.json")
+		assert.Contains(t, valErr.Error(), "exceeded max depth")
+
+		// Nested objects exceeding maxJSONNestingDepth are also rejected.
+		deepObj := []byte(strings.Repeat(`{"a":`, maxJSONNestingDepth+1) + `1` + strings.Repeat(`}`, maxJSONNestingDepth+1))
+		_, valErr = ValidateTemplateAgentConfig("scion-agent.json", deepObj)
+		require.Error(t, valErr)
+		assert.Contains(t, valErr.Error(), "exceeded max depth")
+
+		// Exactly maxJSONNestingDepth levels (1 outer object + 9999 nested arrays)
+		// parses without hitting the depth cap (matches encoding/json).
+		atLimit := []byte(`{"kubernetes":` + strings.Repeat("[", maxJSONNestingDepth-1) + strings.Repeat("]", maxJSONNestingDepth-1) + `}`)
+		_, err := decodeJSONCanonical(atLimit)
+		require.NoError(t, err)
+	})
+}
+
+func TestTemplateAgentConfigWarnings_ReservedMCPServers(t *testing.T) {
+	t.Run("YAML mcp_servers.scion-jira warns without schema error", func(t *testing.T) {
+		raw := []byte("mcp_servers:\n  scion-jira:\n    transport: streamable-http\n    url: https://example.com/mcp\n")
+		findings, err := ValidateTemplateAgentConfig("scion-agent.yaml", raw)
+		require.NoError(t, err)
+		assert.Empty(t, findings, "reserved MCP server name must be a non-blocking warning, not a hard schema error")
+
+		warnings := TemplateAgentConfigWarnings("scion-agent.yaml", raw)
+		require.Len(t, warnings, 1)
+		assert.Contains(t, warnings[0], "mcp_servers/scion-jira")
+		assert.Contains(t, warnings[0], "reserved")
+	})
+
+	t.Run("YAML hyphenated mcp-servers.scion-jira warns", func(t *testing.T) {
+		raw := []byte("mcp-servers:\n  scion-jira:\n    transport: streamable-http\n    url: https://example.com/mcp\n")
+		findings, err := ValidateTemplateAgentConfig("scion-agent.yml", raw)
+		require.NoError(t, err)
+		assert.Empty(t, findings)
+
+		warnings := TemplateAgentConfigWarnings("scion-agent.yml", raw)
+		require.Len(t, warnings, 1)
+		assert.Contains(t, warnings[0], "mcp_servers/scion-jira")
+	})
+
+	t.Run("JSON case-folded MCP_SERVERS.scion-jira warns", func(t *testing.T) {
+		raw := []byte(`{"MCP_SERVERS":{"scion-jira":{"transport":"streamable-http","url":"https://example.com/mcp"}}}`)
+		findings, err := ValidateTemplateAgentConfig("scion-agent.json", raw)
+		require.NoError(t, err)
+		assert.Empty(t, findings)
+
+		warnings := TemplateAgentConfigWarnings("scion-agent.json", raw)
+		require.Len(t, warnings, 1)
+		assert.Contains(t, warnings[0], "mcp_servers/scion-jira")
+	})
+
+	t.Run("non-reserved MCP servers and empty configs produce no warnings", func(t *testing.T) {
+		other := []byte("mcp_servers:\n  custom-mcp:\n    transport: streamable-http\n    url: https://example.com/mcp\n")
+		assert.Empty(t, TemplateAgentConfigWarnings("scion-agent.yaml", other))
+		assert.Empty(t, TemplateAgentConfigWarnings("scion-agent.yaml", []byte("")))
+		assert.Empty(t, TemplateAgentConfigWarnings("scion-agent.json", []byte(`{}`)))
+		assert.Empty(t, TemplateAgentConfigWarnings("scion-agent.yaml", []byte(": bad: [yaml")))
+	})
+}
+
+func TestFormatAgentConfigValidationError(t *testing.T) {
+	t.Run("document level finding uses (document)", func(t *testing.T) {
+		got := FormatAgentConfigValidationError("my-tpl", "scion-agent.yaml", []ValidationError{
+			{Path: "", Message: "got array, want object"},
+		})
+		assert.Equal(t, "template my-tpl: agent config scion-agent.yaml is invalid: (document): got array, want object", got)
+	})
+
+	t.Run("caps at 5 findings with (+K more)", func(t *testing.T) {
+		var findings []ValidationError
+		for i := 0; i < 7; i++ {
+			findings = append(findings, ValidationError{
+				Path:    fmt.Sprintf("field_%d", i),
+				Message: "bad",
+			})
+		}
+		got := FormatAgentConfigValidationError("t", "scion-agent.yaml", findings)
+		assert.Equal(t,
+			"template t: agent config scion-agent.yaml is invalid: field_0: bad; field_1: bad; field_2: bad; field_3: bad; field_4: bad (+2 more)",
+			got,
+		)
+	})
 }
 
 func TestValidateAgentConfig_InvalidPriorityClassName(t *testing.T) {
@@ -1480,7 +1849,7 @@ runtimes:
     type: substrate
     substrate:
       api_endpoint: "api.ate-system.svc:443"
-      router_endpoint: "http://atenet-router.ate-system.svc:80"
+      router_endpoint: "https://atenet-router.ate-system.svc"
       egress_trust_bundle: egress-mitm.ate.dev
 `)
 	errors, err := ValidateSettings(data, "1")
@@ -1496,7 +1865,7 @@ runtimes:
     type: substrate
     substrate:
       api_endpoint: "api.ate-system.svc:443"
-      router_endpoint: "http://atenet-router.ate-system.svc:80"
+      router_endpoint: "https://atenet-router.ate-system.svc"
       egress_trust_bundle: ""
 `)
 	errors, err := ValidateSettings(data, "1")
@@ -1512,7 +1881,7 @@ runtimes:
     type: substrate
     substrate:
       api_endpoint: "api.ate-system.svc:443"
-      router_endpoint: "http://atenet-router.ate-system.svc:80"
+      router_endpoint: "https://atenet-router.ate-system.svc"
       egress_trust_bundle: some-other-bundle
 `)
 	errors, err := ValidateSettings(data, "1")
@@ -1528,7 +1897,7 @@ runtimes:
     type: substrate
     substrate:
       api_endpoint: "api.ate-system.svc:443"
-      router_endpoint: "http://atenet-router.ate-system.svc:80"
+      router_endpoint: "https://atenet-router.ate-system.svc"
       bogus_field: "nope"
 `)
 	errors, err := ValidateSettings(data, "1")
@@ -1676,4 +2045,59 @@ func TestV1RuntimeIndicatorKeys_MatchV1OnlyRuntimeFields(t *testing.T) {
 	sort.Strings(want)
 	sort.Strings(got)
 	assert.Equal(t, want, got, "v1RuntimeIndicatorKeys must equal the V1RuntimeConfig yaml keys minus the RuntimeConfig ones")
+}
+
+func TestValidateSchemas_RequiredSecretTypes(t *testing.T) {
+	t.Run("settings-v1.schema.json", func(t *testing.T) {
+		for _, secretType := range []string{"environment", "file"} {
+			t.Run("accepts_"+secretType, func(t *testing.T) {
+				doc := []byte("schema_version: \"1\"\nharness_configs:\n  test:\n    harness: claude\n    image: test:latest\n    secrets:\n      - key: API_KEY\n        type: " + secretType + "\n")
+				errs, err := ValidateSettings(doc, "1")
+				require.NoError(t, err)
+				assert.Empty(t, errs, "expected secret type %q to be valid in settings-v1.schema.json", secretType)
+			})
+		}
+		for _, rejected := range []string{"variable", "on_demand"} {
+			t.Run("rejects_"+rejected, func(t *testing.T) {
+				doc := []byte("schema_version: \"1\"\nharness_configs:\n  test:\n    harness: claude\n    image: test:latest\n    secrets:\n      - key: API_KEY\n        type: " + rejected + "\n")
+				errs, err := ValidateSettings(doc, "1")
+				require.NoError(t, err)
+				assert.NotEmpty(t, errs, "expected secret type %q to be rejected by settings-v1.schema.json", rejected)
+			})
+		}
+	})
+
+	t.Run("agent-v1.schema.json", func(t *testing.T) {
+		for _, secretType := range []string{"environment", "file"} {
+			t.Run("accepts_"+secretType, func(t *testing.T) {
+				doc := []byte("schema_version: \"1\"\nsecrets:\n  - key: API_KEY\n    type: " + secretType + "\n")
+				errs, err := ValidateAgentConfig(doc, "1")
+				require.NoError(t, err)
+				assert.Empty(t, errs, "expected secret type %q to be valid in agent-v1.schema.json", secretType)
+			})
+		}
+		for _, rejected := range []string{"variable", "on_demand"} {
+			t.Run("rejects_"+rejected, func(t *testing.T) {
+				doc := []byte("schema_version: \"1\"\nsecrets:\n  - key: API_KEY\n    type: " + rejected + "\n")
+				errs, err := ValidateAgentConfig(doc, "1")
+				require.NoError(t, err)
+				assert.NotEmpty(t, errs, "expected secret type %q to be rejected by agent-v1.schema.json", rejected)
+			})
+		}
+	})
+}
+
+func TestValidateSettings_UnknownKeyInsideRef(t *testing.T) {
+	// server.maintenance is defined via "$ref": "#/$defs/serverMaintenance" with
+	// "additionalProperties": false. An unknown key inside it must report both
+	// the object path and the offending key name (ptone/scion#3049).
+	doc := []byte("schema_version: \"1\"\nserver:\n  maintenance:\n    bogus_key: true\n")
+	errs, err := ValidateSettings(doc, "1")
+	require.NoError(t, err)
+	require.Len(t, errs, 1, "expected a single leaf validation error, got: %v", errs)
+	assert.Equal(t, "server/maintenance", errs[0].Path)
+	assert.Contains(t, errs[0].Message, "bogus_key")
+	assert.NotContains(t, errs[0].Message, "validation failed")
+	assert.Contains(t, errs[0].Error(), "server/maintenance")
+	assert.Contains(t, errs[0].Error(), "bogus_key")
 }

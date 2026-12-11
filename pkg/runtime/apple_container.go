@@ -53,11 +53,25 @@ func (r *AppleContainerRuntime) Name() string {
 	return appleContainerRuntimeName
 }
 
+// HomeReadableByBroker implements BrokerReadableHomeRuntime: Apple Container
+// mounts the broker-local agent home into the container.
+func (r *AppleContainerRuntime) HomeReadableByBroker() bool {
+	return true
+}
+
+var _ BrokerReadableHomeRuntime = (*AppleContainerRuntime)(nil)
+
 func (r *AppleContainerRuntime) ExecUser() string {
 	return "scion"
 }
 
 func (r *AppleContainerRuntime) Run(ctx context.Context, config RunConfig) (string, error) {
+	// macOS has no host tmpfs, so project SSH git keys cannot be delivered
+	// strictly in memory without passing key material via argv/env or disk.
+	// Fail fast with a typed launch failure.
+	if hasGitSSH(config.GitSSH) {
+		return "", newGitSSHUnsupportedByRuntimeFailure(appleContainerRuntimeName)
+	}
 	if err := prepareContainerSecretEnv(&config); err != nil {
 		return "", err
 	}
@@ -155,7 +169,14 @@ func (r *AppleContainerRuntime) Run(ctx context.Context, config RunConfig) (stri
 			rollbackCancelledCreate(r.Command, config.Name, config.Labels[api.LabelRunID])
 			return "", ctx.Err()
 		}
-		return "", fmt.Errorf("container run failed: %w (output: %s)", err, out)
+		runErr := fmt.Errorf("container run failed: %w (output: %s)", err, out)
+		if code, step := classifyAppleContainerRunError(out, err); code != "" {
+			if step == api.LaunchStepImagePull {
+				hooks.progress(api.LaunchStepImagePull)
+			}
+			return "", newLaunchFailure(code, step, "", runErr)
+		}
+		return "", runErr
 	}
 
 	// The output of 'container run -d' is the container ID
@@ -537,6 +558,7 @@ func (r *AppleContainerRuntime) List(ctx context.Context, labelFilter map[string
 		}
 
 		info := api.AgentInfo{
+			ID:              c.Configuration.Labels[api.LabelAgentID],
 			ContainerID:     c.Configuration.ID,
 			RunID:           c.Configuration.Labels[api.LabelRunID],
 			Name:            c.Configuration.Labels["scion.name"],
@@ -592,7 +614,7 @@ func (r *AppleContainerRuntime) Attach(ctx context.Context, id string) error {
 
 	// Check if running
 	if a.Phase != string(state.PhaseRunning) {
-		return fmt.Errorf("agent '%s' is not running (status: %s), use 'scion start %s' to resume it", id, a.ContainerStatus, id)
+		return fmt.Errorf("agent '%s' is not running (status: %s), use 'scion resume %s' to resume it", id, a.ContainerStatus, id)
 	}
 
 	// Ensure tmux uses the latest client's terminal size so the session
@@ -616,7 +638,13 @@ func (r *AppleContainerRuntime) ImageExists(ctx context.Context, image string) (
 		if isImageNotFoundOutput(out) {
 			return false, nil
 		}
+		if ctx.Err() == nil && isAppleContainerDaemonConnectError(out) {
+			return false, newLaunchFailure(api.LaunchCodeRuntimeUnavailable, api.LaunchStepLaunching, "", err)
+		}
 		return false, err
+	}
+	if ctx.Err() == nil && isRuntimeBinaryNotFound(err) {
+		return false, newLaunchFailure(api.LaunchCodeRuntimeUnavailable, api.LaunchStepLaunching, "", err)
 	}
 	return false, err
 }
@@ -632,29 +660,36 @@ func (r *AppleContainerRuntime) RemoveImage(ctx context.Context, image string) e
 }
 
 func (r *AppleContainerRuntime) PullImage(ctx context.Context, image string) error {
+	reportLaunchProgress(ctx, api.LaunchStepImagePull)
 	out, err := runSimpleCommand(ctx, r.Command, "image", "pull", image)
 	if err != nil {
+		var pullErr error
 		if trimmed := strings.TrimSpace(out); trimmed != "" {
-			return fmt.Errorf("pull %q: %w\n%s", image, err, trimmed)
+			pullErr = fmt.Errorf("pull %q: %w\n%s", image, err, trimmed)
+		} else {
+			pullErr = fmt.Errorf("pull %q: %w", image, err)
 		}
-		return fmt.Errorf("pull %q: %w", image, err)
+		if ctx.Err() == nil {
+			if code := classifyAppleContainerPullError(image, out, err); code != "" {
+				return newLaunchFailure(code, api.LaunchStepImagePull, "", pullErr)
+			}
+		}
+		return pullErr
 	}
 	return nil
-}
-
-func (r *AppleContainerRuntime) Sync(ctx context.Context, id string, direction SyncDirection) error {
-
-	// Apple container runtime uses bind mounts (if configured), so sync is likely automatic/noop
-
-	return nil
-
 }
 
 func (r *AppleContainerRuntime) Exec(ctx context.Context, id string, cmd []string) (string, error) {
 	// Resolve slug/name to actual container ID (container names include the
 	// project prefix, e.g. "myproject--agent", so the bare slug won't match).
-	if agents, err := r.List(ctx, nil); err == nil {
-		id = resolveContainerID(agents, id)
+	if !resolvedContainerID(ctx) {
+		if agents, err := r.List(ctx, nil); err == nil {
+			resolved, err := resolveContainerID(agents, id)
+			if err != nil {
+				return "", err
+			}
+			id = resolved
+		}
 	}
 	args := append([]string{"exec", "--user", "scion", id}, cmd...)
 	out, err := runCombinedCommand(ctx, r.Command, args...)
@@ -667,11 +702,21 @@ func (r *AppleContainerRuntime) Exec(ctx context.Context, id string, cmd []strin
 // given reader. The -i flag is required for `container exec` to attach
 // stdin, mirroring Docker/Podman's exec semantics. See #1355.
 func (r *AppleContainerRuntime) ExecWithStdin(ctx context.Context, id string, cmd []string, stdin io.Reader) (string, error) {
-	if agents, err := r.List(ctx, nil); err == nil {
-		id = resolveContainerID(agents, id)
+	if !resolvedContainerID(ctx) {
+		if agents, err := r.List(ctx, nil); err == nil {
+			resolved, err := resolveContainerID(agents, id)
+			if err != nil {
+				return "", err
+			}
+			id = resolved
+		}
 	}
 	args := append([]string{"exec", "-i", "--user", "scion", id}, cmd...)
-	return runSimpleCommandWithStdin(ctx, stdin, r.Command, args...)
+	out, err := runSimpleCommandWithStdin(ctx, stdin, r.Command, args...)
+	// Classify only strictly pre-start not-found errors as
+	// ErrContainerNotFound; mid-exec removals ("container with ID ... not found")
+	// pass through unchanged (ptone/scion#10631).
+	return out, appleExecStdinNotFound.classifyExecErr(ctx, err, out, id, r.List)
 }
 
 // appleMaskMinVersion is the first apple/container release whose nested
@@ -747,15 +792,6 @@ func (r *AppleContainerRuntime) GetWorkspacePath(ctx context.Context, id string)
 			// Check for workspace path in labels
 			if workspacePath, ok := agent.Labels["scion.workspace_path"]; ok && workspacePath != "" {
 				return workspacePath, nil
-			}
-			// Fall back to project path worktree pattern
-			if agent.ProjectPath != "" && agent.Name != "" {
-				// Worktrees are typically at: {parent}/.scion_worktrees/{project}/{agent}
-				projectName := agent.Project
-				if projectName == "" {
-					projectName = "default"
-				}
-				return fmt.Sprintf("%s/../.scion_worktrees/%s/%s", agent.ProjectPath, projectName, agent.Name), nil
 			}
 			break
 		}

@@ -23,8 +23,6 @@ import (
 	"reflect"
 	"sort"
 	"strings"
-
-	"github.com/GoogleCloudPlatform/scion/pkg/config"
 )
 
 // The DB-backed server-config PUT must never answer 200 "saved" for a key it
@@ -53,10 +51,24 @@ import (
 // server.federation is the same case: the request type has a federation
 // block under server, which classifies as the Layer-1 federation section,
 // but only the top-level federation field is mapped.
+//
+// server.scim decodes as well (V1ServerConfig carries it for settings.yaml),
+// but only PUT /api/v1/admin/scim/config writes the scim section:
+// rejectSCIMSettingsWrite refuses it before this list is consulted. It is
+// listed so the request census stays complete.
+//
+// server.hub.experiments decodes via V1ServerHubConfig for startup seeding
+// from settings.yaml, while live experiment overrides are managed through
+// /api/v1/admin/experiments (the DB-only experiments section). Listing it here
+// ensures PUT /api/v1/admin/server-config rejects non-echo writes in every
+// mode rather than silently dropping them or routing them to settings.yaml.
 var dbUnwrittenLayer1Paths = [][]string{
 	{"default_max_agent_role"},
 	{"default_agent_role"},
+	{"default_installation_agent_role"},
 	{"server", "federation"},
+	{"server", "scim"},
+	{"server", "hub", "experiments"},
 }
 
 // dbFileOnlyRequestPaths lists ServerConfigUpdateRequest JSON paths that
@@ -67,18 +79,36 @@ var dbFileOnlyRequestPaths = [][]string{
 	{"auto_inject_gcloud_adc"},
 	{"server", "maintenance"},
 	{"server", "scheduler"},
+	// Cross-broker move-bundle limits (ptone/scion#8960): Layer 0, read at startup.
+	{"server", "reincarnate"},
 	{"server", "oidc_login"},
 	{"server", "oidc"},
 	{"server", "hub", "agent_endpoint"},
 	{"server", "hub", "missing_agent_grace"},
+	{"server", "hub", "message_ready_hold"},
 	{"server", "hub", "conduit"},
 	{"server", "hub", "port_proxy"},
 	{"server", "hub", "sse"},
 	{"server", "hub", "platform_request_timeout"},
 	// Web chat search limits (ptone/scion#7586): Layer 0, read at startup.
 	{"server", "hub", "chat"},
+	// System One rule evaluation ceiling (ptone/scion#8044): Layer 0, read at startup.
+	{"server", "hub", "system_one"},
+	// Recurring schedule limits: Layer 0, read at startup.
+	{"server", "hub", "schedules"},
+	// Project template bundle limits (ptone/scion#10271): Layer 0, read at startup.
+	{"server", "hub", "project_bundles"},
+	// Default message mode of new agents: Layer 0, read at startup.
+	{"server", "hub", "default_message_mode"},
+	// Hub-wide egress firewall policy: Layer 0, read at startup.
+	{"server", "hub", "init_firewall"},
 	{"server", "hub", "disable_legacy_storage_fallback"},
 	{"server", "relay"},
+	// MCP listener (ptone/scion#9662): Layer 0, read at startup.
+	// Note: server.mcp.hub_endpoint is never API-writable:
+	// rejectGateProtectedSettingsKeys refuses it before this list is consulted,
+	// so it is never routed to settings.yaml (ptone/scion#9666).
+	{"server", "mcp"},
 	// server.keyring_file is never API-writable: rejectGateProtectedSettingsKeys
 	// refuses it before this list is consulted, so it is never routed to
 	// settings.yaml. It is listed so the request census stays complete.
@@ -87,6 +117,12 @@ var dbFileOnlyRequestPaths = [][]string{
 	{"server", "keyring_file_allow_world_readable"},
 	// Likewise server.trusted_proxies (never API-writable).
 	{"server", "trusted_proxies"},
+	// Likewise server.hub.internal_url (never API-writable; ptone/scion#555).
+	{"server", "hub", "internal_url"},
+	// Likewise server.hub.public_ingress (never API-writable; ptone/scion#11037).
+	{"server", "hub", "public_ingress"},
+	// Likewise server.hub.allowed_import_sources (never API-writable; ptone/scion#8651).
+	{"server", "hub", "allowed_import_sources"},
 	{"server", "auth", "username"},
 	{"server", "auth", "display_name"},
 	{"server", "auth", "email"},
@@ -164,16 +200,15 @@ func (s *Server) rejectUnpersistedKeys(ctx context.Context, w http.ResponseWrite
 // the ServerConfigUpdateRequest decode would drop, unless that key is a
 // no-op echo of the file-mode GET view. It runs before settings.yaml is
 // read for the merge, so a rejected request writes nothing. done is true
-// if the response has been written. startup is passed to the GET view
-// (buildServerConfigFileResponse).
-func rejectUnknownFileConfigKeys(w http.ResponseWriter, rawBody []byte, startup *config.V1ServerConfig) (done bool) {
+// if the response has been written.
+func (s *Server) rejectUnknownFileConfigKeys(ctx context.Context, w http.ResponseWriter, rawBody []byte) (done bool) {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(rawBody, &top); err != nil {
 		return false
 	}
 	candidates := unknownSettingsKeys(top, reflect.TypeOf(ServerConfigUpdateRequest{}), reflect.TypeOf(ServerConfigResponse{}))
 	rejected, err := rejectedSettingsKeys(candidates, func() (map[string]any, error) {
-		return serverConfigFileView(startup)
+		return s.serverConfigFileView(ctx)
 	})
 	if err != nil {
 		slog.Error("PUT server-config: failed to build GET view for echo check", "error", err)
@@ -238,11 +273,12 @@ func writeUnpersistedKeysRejected(w http.ResponseWriter, rejected []string) {
 
 // serverConfigFileView returns the file-mode GET /api/v1/admin/server-config
 // body as a generic JSON value, the reference for echo detection.
-func serverConfigFileView(startup *config.V1ServerConfig) (map[string]any, error) {
-	resp, err := buildServerConfigFileResponse(startup)
+func (s *Server) serverConfigFileView(ctx context.Context) (map[string]any, error) {
+	resp, err := buildServerConfigFileResponse(s.config.StartupServerSettings)
 	if err != nil {
 		return nil, err
 	}
+	s.populateDefaultUserRoleView(ctx, resp)
 	return toJSONView(resp)
 }
 

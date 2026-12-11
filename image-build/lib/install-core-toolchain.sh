@@ -151,11 +151,23 @@ ensure_google_keyring() {
 # suites (libpython3.x-stdlib depends on it): a configured agent TZ only takes
 # effect if /usr/share/zoneinfo exists, and glibc silently treats an unknown
 # zone as UTC, so losing it to a dependency change would fail without a trace.
+#
+# ffmpeg backs Playwright video recording (VP8/VP9 WebM) and post-processing
+# (MP4/GIF/voice-over) without a runtime download (step_playwright_ffmpeg wires
+# Playwright's browser registry to it). Its codec graph largely overlaps
+# chromium and playwright-deps, so --no-install-recommends adds ~3 MiB on
+# core-base.
+#
+# The shellcheck linter checks shell scripts locally in agent containers
+# (matching CI's shellcheck job) without rootless downloads or CI round-trips;
+# it adds 0 new transitive dependencies on Debian trixie (~34 MiB installed on
+# amd64).
 COMMON_PACKAGES="
   tmux ca-certificates libexpat1 zlib1g python3 python3-venv make g++ man-db
   curl wget dnsutils less jq bc unzip rsync ripgrep procps psmisc lsof socat
   sudo fzf zsh gnupg2 iptables ipset iproute2 aggregate nano vim openssh-client
   lsb-release dbus-x11 gnome-keyring libsecret-1-0 libsecret-tools tzdata
+  ffmpeg shellcheck
 "
 
 step_apt_common() {
@@ -426,6 +438,17 @@ step_gcloud() {
 }
 
 step_kubectl() {
+  if [ -n "${KUBECTL_VERSION:-}${KUBECTL_SHA256_AMD64:-}${KUBECTL_SHA256_ARM64:-}" ]; then
+    local want="${KUBECTL_VERSION:-}" sha
+    case "$(deb_arch)" in
+    amd64) sha="${KUBECTL_SHA256_AMD64:-}" ;;
+    arm64) sha="${KUBECTL_SHA256_ARM64:-}" ;;
+    *) echo "FAIL: unsupported architecture for pinned kubectl" >&2; return 1 ;;
+    esac
+    install_pinned_tool kubectl "$want" "$sha" \
+      "https://dl.k8s.io/release/v${want}/bin/linux/$(deb_arch)/kubectl" ""
+    return
+  fi
   if command -v kubectl >/dev/null 2>&1; then
     skip "kubectl already present ($(command -v kubectl))"
     return 0
@@ -538,6 +561,19 @@ helm_version_of() {
 }
 
 step_golangci_lint() {
+  if [ -n "${GOLANGCI_LINT_VERSION:-}${GOLANGCI_LINT_SHA256_AMD64:-}${GOLANGCI_LINT_SHA256_ARM64:-}" ]; then
+    local want="${GOLANGCI_LINT_VERSION:-}" sha arch
+    arch="$(deb_arch)"
+    case "$arch" in
+    amd64) sha="${GOLANGCI_LINT_SHA256_AMD64:-}" ;;
+    arm64) sha="${GOLANGCI_LINT_SHA256_ARM64:-}" ;;
+    *) echo "FAIL: unsupported architecture for pinned golangci-lint" >&2; return 1 ;;
+    esac
+    install_pinned_tool golangci-lint "$want" "$sha" \
+      "https://github.com/golangci/golangci-lint/releases/download/v${want}/golangci-lint-${want}-linux-${arch}.tar.gz" \
+      "golangci-lint-${want}-linux-${arch}/golangci-lint"
+    return
+  fi
   if command -v golangci-lint >/dev/null 2>&1; then
     skip "golangci-lint already present"
     return 0
@@ -547,16 +583,165 @@ step_golangci_lint() {
     sh -s -- -b /usr/local/bin
 }
 
+# Optional manifest-derived pins are exact, even if another version is present.
+install_pinned_tool() {
+  local name="$1" want="$2" sha="$3" url="$4" member="$5" download_dir source
+  if [[ ! "$want" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ ! "$sha" =~ ^[a-f0-9]{64}$ ]]; then
+    echo "FAIL: pinned $name requires a concrete version and architecture SHA256" >&2
+    return 1
+  fi
+  download_dir="$(mktemp -d)"
+  source="$download_dir/download"
+  if ! curl -fsSL "$url" -o "$source" ||
+    ! printf '%s  %s\n' "$sha" "$source" | sha256sum -c - >/dev/null; then
+    echo "FAIL: download or SHA256 verification failed for pinned $name $want" >&2
+    rm -r "$download_dir"
+    return 1
+  fi
+  if [ -n "$member" ]; then
+    if ! tar -xzf "$source" -C "$download_dir" "$member"; then
+      echo "FAIL: extracting pinned $name $want" >&2
+      rm -r "$download_dir"
+      return 1
+    fi
+    source="$download_dir/$member"
+  fi
+  if ! install -o root -g root -m 0755 "$source" "/usr/local/bin/$name"; then
+    echo "FAIL: installing pinned $name $want" >&2
+    rm -r "$download_dir"
+    return 1
+  fi
+  rm -r "$download_dir"
+}
+
 step_npm_global() {
   log "creating npm global prefix"
   mkdir -p /usr/local/share/npm-global
 }
 
+# Pinned @playwright/cli version and the Playwright major.minor line it targets.
+# @playwright/cli uses its own 0.1.x release series (not Playwright's 1.x.y);
+# 0.1.17 is the latest release whose playwright/playwright-core dependency
+# tracks the 1.62 line pinned in web/package-lock.json (1.62.1).
+# Keep PLAYWRIGHT_CLI_PLAYWRIGHT_MINOR in sync with web/package-lock.json
+# (enforced by TestToolchainPlaywrightCLIPin in cmd/toolchain_script_contract_test.go).
+PLAYWRIGHT_CLI_VERSION="${PLAYWRIGHT_CLI_VERSION-0.1.17}"
+# shellcheck disable=SC2034 # verified against web/package-lock.json by TestToolchainPlaywrightCLIPin
+PLAYWRIGHT_CLI_PLAYWRIGHT_MINOR="${PLAYWRIGHT_CLI_PLAYWRIGHT_MINOR-1.62}"
+
+# resolve_playwright_cli_version [ver] — validate and print the pinned
+# @playwright/cli semver version. Fails clearly on empty, floating (e.g.
+# "latest", "next"), or non-semver values rather than falling back to @latest.
+resolve_playwright_cli_version() {
+  local ver
+  if [ "$#" -gt 0 ]; then
+    ver="$1"
+  else
+    ver="${PLAYWRIGHT_CLI_VERSION:-}"
+  fi
+  if [ -z "$ver" ]; then
+    echo "FAIL: @playwright/cli version is not set (set PLAYWRIGHT_CLI_VERSION to a concrete semver like 0.1.17)." >&2
+    return 1
+  fi
+  if [[ ! "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+    echo "FAIL: @playwright/cli version '${ver}' must be a concrete semver pin (not a floating tag like 'latest')." >&2
+    return 1
+  fi
+  printf '%s\n' "$ver"
+}
+
 # Global npm tooling. NPM_CONFIG_PREFIX must already be exported by the
 # Dockerfile (ENV cannot be set from here) or these land in the wrong place.
 step_npm_tools() {
-  log "installing global npm tooling"
-  npm install -g chrome-devtools-mcp @playwright/cli@latest
+  local pw_cli_ver
+  if [ "$#" -gt 0 ]; then
+    pw_cli_ver="$(resolve_playwright_cli_version "$1")" || return 1
+  else
+    pw_cli_ver="$(resolve_playwright_cli_version)" || return 1
+  fi
+  log "installing global npm tooling (@playwright/cli@${pw_cli_ver})"
+  npm install -g chrome-devtools-mcp "@playwright/cli@${pw_cli_ver}"
+}
+
+# Baseline Playwright ffmpeg registry revisions: covers Playwright 1.40 (1009)
+# through 1.66 (1013), including web/package-lock.json (1.62 -> 1011) and
+# newer Playwright lines (1.66 -> 1013). step_playwright_ffmpeg also inspects
+# the installed @playwright/cli browsers.json so a bumped @playwright/cli
+# revision is wired automatically at image-build time.
+PLAYWRIGHT_FFMPEG_REVISIONS="1009 1010 1011 1012 1013"
+
+# Seed an immutable 0755 root:root Playwright ffmpeg tree at
+# /usr/local/share/scion-playwright-ffmpeg.
+#
+# Playwright's VideoRecorder does not consult PATH or an ffmpeg-specific env
+# var; it resolves <registry>/ffmpeg-<rev>/ffmpeg-linux on both linux-x64 and
+# linux-arm64. Agent images intentionally leave PLAYWRIGHT_BROWSERS_PATH unset
+# so runtime browser downloads (`npx playwright install webkit firefox`) land in
+# the persistent agent home (~/.cache/ms-playwright) rather than the ephemeral
+# container layer. Because /home/scion is bind-mounted at container start, the
+# image bakes the read-only ffmpeg-<rev> directories here and `sciontool init`
+# symlinks them (plus .links/scion-ffmpeg-<rev> GC back-references) into the
+# persistent home registry on every container start and resume.
+step_playwright_ffmpeg() {
+  local ffmpeg_bin ffmpeg_ver
+  ffmpeg_bin="$(command -v ffmpeg 2>/dev/null || true)"
+  if [ -z "$ffmpeg_bin" ]; then
+    echo "FAIL: ffmpeg not found on PATH; run apt-common before playwright-ffmpeg." >&2
+    exit 1
+  fi
+  ffmpeg_ver="$(probe_version "$ffmpeg_bin" -version)"
+  if [ -z "$ffmpeg_ver" ]; then
+    echo "FAIL: ffmpeg at $ffmpeg_bin does not run ('ffmpeg -version' failed)." >&2
+    exit 1
+  fi
+
+  local seed_dir="${SCION_PLAYWRIGHT_FFMPEG_SEED_DIR:-/usr/local/share/scion-playwright-ffmpeg}"
+  local npm_prefix="${NPM_CONFIG_PREFIX:-/usr/local/share/npm-global}"
+  local cli_browsers="${npm_prefix}/lib/node_modules/@playwright/cli/node_modules/playwright-core/browsers.json"
+
+  local extra_revs=""
+  if [ -f "$cli_browsers" ]; then
+    if command -v jq >/dev/null 2>&1; then
+      extra_revs="$(jq -r '.browsers[]? | select(.name == "ffmpeg") | .revision // empty' "$cli_browsers" 2>/dev/null || true)"
+    elif command -v node >/dev/null 2>&1; then
+      extra_revs="$(node -e '
+        const b = require(process.argv[1]).browsers || [];
+        for (const x of b) if (x.name === "ffmpeg" && x.revision) console.log(x.revision);
+      ' "$cli_browsers" 2>/dev/null || true)"
+    fi
+  fi
+
+  local unique_revs="" rev
+  for rev in $PLAYWRIGHT_FFMPEG_REVISIONS $extra_revs; do
+    case "$rev" in
+    '' | *[!0-9]*) continue ;;
+    esac
+    case " $unique_revs " in
+    *" $rev "*) ;;
+    *) unique_revs="${unique_revs:+$unique_revs }$rev" ;;
+    esac
+  done
+
+  log "seeding Playwright ffmpeg (${ffmpeg_bin}, revisions: ${unique_revs}) in ${seed_dir}"
+  mkdir -p "${seed_dir}"
+  chmod 0755 "${seed_dir}"
+
+  local rev_dir
+  for rev in $unique_revs; do
+    rev_dir="${seed_dir}/ffmpeg-${rev}"
+    mkdir -p "$rev_dir"
+    chmod 0755 "$rev_dir"
+    ln -sf "$ffmpeg_bin" "${rev_dir}/ffmpeg-linux"
+    : >"${rev_dir}/INSTALLATION_COMPLETE"
+    : >"${rev_dir}/DEPENDENCIES_VALIDATED"
+    printf '{"browsers":[{"name":"ffmpeg","revision":"%s"}]}\n' "$rev" >"${rev_dir}/browsers.json"
+    printf '{"name":"scion-system-ffmpeg","version":"0.0.0"}\n' >"${rev_dir}/package.json"
+    chmod 0644 \
+      "${rev_dir}/INSTALLATION_COMPLETE" \
+      "${rev_dir}/DEPENDENCIES_VALIDATED" \
+      "${rev_dir}/browsers.json" \
+      "${rev_dir}/package.json"
+  done
 }
 
 # Free uid 1000 for the scion user that scion-base creates. Matched by uid
@@ -625,10 +810,11 @@ main() {
   golangci-lint) step_golangci_lint "$@" ;;
   npm-global) step_npm_global "$@" ;;
   npm-tools) step_npm_tools "$@" ;;
+  playwright-ffmpeg) step_playwright_ffmpeg "$@" ;;
   free-uid-1000) step_free_uid_1000 "$@" ;;
   *)
     echo "unknown step: $step" >&2
-    echo "steps: apt-common chromium playwright-deps go gcsfuse gcloud kubectl gh helm golangci-lint npm-global npm-tools free-uid-1000" >&2
+    echo "steps: apt-common chromium playwright-deps go gcsfuse gcloud kubectl gh helm golangci-lint npm-global npm-tools playwright-ffmpeg free-uid-1000" >&2
     exit 2
     ;;
   esac

@@ -28,15 +28,6 @@ import (
 // agent halted by the platform (ptone/scion#4853).
 const NotificationStatusHalted = "HALTED"
 
-// reportOfOtherRun reports whether a status report from run reportRunID is
-// about a run other than the agent's current run rowRunID. The store then
-// applies nothing of it but the last-seen time (AgentStatusUpdate.ReportRunID),
-// so the handlers skip their own phase-driven side effects for it too. A
-// report without a run (an older broker or token) is not one.
-func reportOfOtherRun(reportRunID, rowRunID string) bool {
-	return reportRunID != "" && reportRunID != rowRunID
-}
-
 // haltedDispatchTimeout bounds one halt's notifications and hooks: well
 // above a subscriber agent's 30s delivery retry and the hooks' own
 // timeouts, so only a stuck store or delivery hits it.
@@ -67,6 +58,7 @@ func (s *Server) onAgentHalted(ctx context.Context, agent *store.Agent, haltedFr
 		close(done)
 		return done
 	}
+	s.expireHeldMessagesForAgent(ctx, agent.ID, holdFailReasonAgentStopped)
 	s.agentLifecycleLog.Warn("agent halted by the platform",
 		"agent_id", agent.ID, "agent", agent.Slug, "project_id", agent.ProjectID,
 		"exit_reason", agent.ExitReason, "halted_from", haltedFrom)
@@ -86,7 +78,7 @@ func (s *Server) onAgentHalted(ctx context.Context, agent *store.Agent, haltedFr
 		defer func() {
 			if rec := recover(); rec != nil {
 				s.agentLifecycleLog.Error("halted agent notification panicked",
-					"agent_id", snapshot.ID, "panic", fmt.Sprint(rec))
+					"agent_id", snapshot.ID, "panic_type", fmt.Sprintf("%T", rec))
 			}
 		}()
 		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), haltedDispatchTimeout)
@@ -109,7 +101,7 @@ func (s *Server) onAgentHalted(ctx context.Context, agent *store.Agent, haltedFr
 // agent's free-text message is not included: the sentence is attributed to
 // the platform, so it holds only values the hub controls.
 func haltedNotificationMessage(agent *store.Agent) string {
-	return fmt.Sprintf("%s was halted by the platform (%s). %s. Resume: scion start %s.",
+	return fmt.Sprintf("%s was halted by the platform (%s). %s. Resume: scion resume %s.",
 		agent.Slug, state.ExitReason(agent.ExitReason).Label(), haltedWorkspaceWording(agent), agent.Slug)
 }
 
@@ -137,6 +129,9 @@ func haltedWorkspaceWording(agent *store.Agent) string {
 // notifyHaltedCreator).
 func (nd *NotificationDispatcher) dispatchHalted(ctx context.Context, agent *store.Agent, haltedFrom string) {
 	if nd == nil || agent == nil || agent.ID == "" {
+		return
+	}
+	if nd.watchedAgentDeletedOrDeleting(ctx, agent.ID) {
 		return
 	}
 	agentSubs, err := nd.store.GetNotificationSubscriptions(ctx, agent.ID)

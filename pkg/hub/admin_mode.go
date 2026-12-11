@@ -17,11 +17,17 @@ package hub
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/config"
+	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/scim"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/trigger"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
 
@@ -105,6 +111,25 @@ func adminModeMiddleware(state *MaintenanceState) func(http.Handler) http.Handle
 				return
 			}
 
+			// SCIM 2.0 endpoints must return RFC 7644 application/scim+json
+			// 503 with Retry-After during maintenance mode so IdP provisioning
+			// engines back off and retry.
+			if isSCIMPath(r.URL.Path) {
+				w.Header().Set("Retry-After", strconv.Itoa(shutdownRetryAfterSeconds))
+				scim.WriteError(w, &scim.ProtocolError{
+					Status: http.StatusServiceUnavailable,
+					Detail: state.Message(),
+				})
+				return
+			}
+
+			// Allow unauthenticated public settings GET so /login JS boot, Vite
+			// dev, and CLI auth login can read branding during maintenance mode.
+			if r.Method == http.MethodGet && r.URL.Path == "/api/v1/settings/public" {
+				next.ServeHTTP(w, r)
+				return
+			}
+
 			// Allow agents through — system operations must continue.
 			if agent := GetAgentIdentityFromContext(r.Context()); agent != nil {
 				next.ServeHTTP(w, r)
@@ -117,8 +142,11 @@ func adminModeMiddleware(state *MaintenanceState) func(http.Handler) http.Handle
 				return
 			}
 
-			// Allow admin users through.
-			if user := GetUserIdentityFromContext(r.Context()); IsUnscopedLocalPlatformAdmin(user) {
+			// Allow admin users through. Maintenance admission uses real (stored)
+			// admin status (ptone/scion#8648 D4, RealByDesign) so an admin in
+			// view-as-member mode stays admitted and can always reach Exit;
+			// downstream handlers still evaluate effective member authority.
+			if user := GetUserIdentityFromContext(r.Context()); IsUnscopedLocalPlatformAdmin(unclampedUserForMaintenance(user)) {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -134,6 +162,46 @@ func adminModeMiddleware(state *MaintenanceState) func(http.Handler) http.Handle
 	}
 }
 
+// isMaintenanceBypassRoute reports whether path is exempt from the web
+// maintenance-mode gate, applying the same escaped/decoded path normalization
+// as isPublicRoute so middleware classification agrees with http.ServeMux.
+func isMaintenanceBypassRoute(path string) bool {
+	raw, decoded, ok := normalizePublicRoutePath(path)
+	if !ok {
+		return false
+	}
+	// Allow Hub API and SCIM 2.0 routes through — they have their own admin
+	// mode middleware via the Hub's applyMiddleware chain.
+	if strings.HasPrefix(raw, "/api/v1/") || raw == "/scim/v2" || strings.HasPrefix(raw, "/scim/v2/") {
+		return true
+	}
+	if strings.Contains(decoded, "\\") || cleanStaticPath(decoded) != decoded {
+		return false
+	}
+	switch {
+	case strings.HasPrefix(raw, "/auth/") || raw == "/login":
+		// Allow auth routes so admins can log in.
+		return true
+	case raw == "/healthz":
+		// Allow health checks.
+		return true
+	case (isStaticAssetPath(raw) && isStaticAssetPath(decoded)) || strings.HasPrefix(raw, "/brand/") || isAppIconPath(raw):
+		// Allow static assets and branding assets (required for login and maintenance pages).
+		return true
+	default:
+		return false
+	}
+}
+
+// isMaintenanceBypassRequest reports whether r targets a maintenance-exempt
+// web route, checking the escaped request path that http.ServeMux routes on.
+func isMaintenanceBypassRequest(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	return isMaintenanceBypassRoute(r.URL.EscapedPath())
+}
+
 // adminModeWebMiddleware restricts web frontend access to admin users only
 // when maintenance mode is enabled. Auth routes and health checks are always
 // allowed through so admins can log in. Non-admin users see a self-contained
@@ -145,44 +213,26 @@ func (ws *WebServer) adminModeWebMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		path := r.URL.Path
-
-		// Allow auth routes so admins can log in.
-		if strings.HasPrefix(path, "/auth/") || path == "/login" {
+		if isMaintenanceBypassRequest(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
 
-		// Allow health checks.
-		if path == "/healthz" {
-			next.ServeHTTP(w, r)
-			return
-		}
-
-		// Allow static assets (required for login page).
-		if strings.HasPrefix(path, "/assets/") || strings.HasPrefix(path, "/shoelace/") || isAppIconPath(path) {
-			next.ServeHTTP(w, r)
-			return
-		}
-
-		// Allow Hub API routes through — they have their own admin mode
-		// middleware via the Hub's applyMiddleware chain.
-		if strings.HasPrefix(path, "/api/v1/") {
-			next.ServeHTTP(w, r)
-			return
-		}
-
-		// Allow admin users through.
-		if user := getWebSessionUser(r.Context()); user != nil && user.Role == "admin" {
-			next.ServeHTTP(w, r)
-			return
+		// Allow admin users through. Maintenance admission uses real (stored)
+		// admin status (ptone/scion#8648 D4, RealByDesign) so an admin in
+		// view-as-member mode stays admitted and can always reach Exit.
+		if user := getWebSessionUser(r.Context()); user != nil {
+			if realRole := user.realRole(); realRole == "admin" {
+				next.ServeHTTP(w, r)
+				return
+			}
 		}
 
 		// Block everyone else with a maintenance page.
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = fmt.Fprint(w, maintenancePageHTML(ws.maintenance.Message()))
+		_, _ = fmt.Fprint(w, maintenancePageHTMLWithBranding(ws.resolvedBranding(), ws.maintenance.Message()))
 	})
 }
 
@@ -264,6 +314,43 @@ func (s *Server) handleAdminMaintenance(w http.ResponseWriter, r *http.Request) 
 	}
 }
 
+// AdminDurableQueueStatus reports one durable queue kind's depth, active lease
+// count, and oldest-item age in GET /api/v1/admin/scheduler (§6.5).
+type AdminDurableQueueStatus struct {
+	Kind             string  `json:"kind"`
+	Pending          int64   `json:"pending"`
+	Leased           int64   `json:"leased"`
+	OldestAgeSeconds float64 `json:"oldestAgeSeconds"`
+}
+
+func (s *Server) adminDurableQueues(r *http.Request, now time.Time) ([]AdminDurableQueueStatus, bool) {
+	if !s.experimentEnabled(experiments.Triggers) {
+		return nil, false
+	}
+	dqs, ok := s.store.(store.DurableQueueStore)
+	if !ok || dqs == nil {
+		return nil, false
+	}
+	stats, err := dqs.DurableQueueStats(r.Context(), trigger.EventQueueKind, "", now)
+	if err != nil {
+		slog.Warn("admin scheduler: failed to sample durable queue stats",
+			"kind", trigger.EventQueueKind, "error", err)
+		return nil, false
+	}
+	oldestAgeSec := 0.0
+	if stats.Oldest != nil {
+		if age := now.Sub(*stats.Oldest); age > 0 {
+			oldestAgeSec = age.Seconds()
+		}
+	}
+	return []AdminDurableQueueStatus{{
+		Kind:             trigger.EventQueueKind,
+		Pending:          stats.Pending,
+		Leased:           stats.Leased,
+		OldestAgeSeconds: oldestAgeSec,
+	}}, true
+}
+
 // handleAdminScheduler handles GET /api/v1/admin/scheduler.
 // Returns the scheduler's current status including recurring handlers,
 // event handlers, and active one-shot timer count.
@@ -301,16 +388,30 @@ func (s *Server) handleAdminScheduler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	writeJSON(w, http.StatusOK, map[string]interface{}{
+	now := time.Now().UTC()
+
+	// Exec argv is never shown here (D3): the admin view reveals nothing.
+	rev := s.noExecRevealer(r.Context())
+	resp := map[string]interface{}{
 		"scheduler":          status,
-		"scheduledEvents":    events,
-		"recurringSchedules": schedules,
-		"serverTime":         time.Now().UTC(),
-	})
+		"scheduledEvents":    s.scheduledEventResponses(r.Context(), rev, events),
+		"recurringSchedules": scheduleResponses(rev, schedules),
+		"serverTime":         now,
+	}
+	if queues, ok := s.adminDurableQueues(r, now); ok {
+		resp["durableQueues"] = queues
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
-// maintenancePageHTML returns a self-contained HTML maintenance page,
-// using the shared renderErrorPage template.
+// maintenancePageHTML returns a self-contained HTML maintenance page using
+// stock Scion branding.
 func maintenancePageHTML(message string) string {
-	return renderErrorPage("Scion - Maintenance", "&#128295;", "maintenance", "Under Maintenance", message)
+	return maintenancePageHTMLWithBranding(nil, message)
+}
+
+// maintenancePageHTMLWithBranding returns a self-contained HTML maintenance
+// page with Hub branding applied, using the shared renderErrorPage template.
+func maintenancePageHTMLWithBranding(b *config.ResolvedBranding, message string) string {
+	return renderErrorPageWithBranding(b, brandPageTitle(b, "Maintenance"), "&#128295;", "maintenance", "Under Maintenance", message)
 }

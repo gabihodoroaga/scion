@@ -16,9 +16,12 @@
 package messages
 
 import (
+	"encoding/json"
 	"fmt"
 	"regexp"
+	"slices"
 	"time"
+	"unicode/utf8"
 )
 
 // Schema version for the structured message format.
@@ -96,18 +99,45 @@ const (
 	// (same as TypeInstruction — a reply to an agent is still a request).
 	TypeReply = "reply"
 
-	// TypeChoicePrompt is an agent message that carries one or more
-	// decisions (choices.go). TypeChoiceResponse records an answer to one
+	// TypeDecisionPrompt is an agent message that carries one or more
+	// decisions (choices.go). TypeDecisionResponse records an answer to one
 	// of them. Both are hub-minted: see IsHubMintedType.
-	TypeChoicePrompt   = "choice-prompt"
-	TypeChoiceResponse = "choice-response"
+	TypeDecisionPrompt   = "decision-prompt"
+	TypeDecisionResponse = "decision-response"
+
+	// TypeSecretRequest is an agent message asking a user to supply one or
+	// more agent-scoped secrets. TypeSecretResponse notifies the agent when
+	// a request is fulfilled or dismissed. Both are hub-minted: see
+	// IsHubMintedType.
+	TypeSecretRequest  = "secret-request"
+	TypeSecretResponse = "secret-response"
+
+	// TypeCommandRequest is an agent message proposing a command for a named
+	// human to approve and run in their execution container. TypeCommandResponse
+	// delivers the run outcome back to the requesting agent. Both are hub-minted:
+	// see IsHubMintedType.
+	TypeCommandRequest  = "command-request"
+	TypeCommandResponse = "command-response"
+
+	// TypeReaction is a hub-minted conversation history entry recording an
+	// emoji reaction add or remove on a native chat message (ptone/scion#1039).
+	// Hub-minted: see IsHubMintedType.
+	TypeReaction = "reaction"
+
+	// TypeReactionNotice is a hub-minted per-recipient agent notice recording
+	// an emoji reaction add or remove on a message the recipient sent or got
+	// (ptone/scion#1039). Hub-minted: see IsHubMintedType.
+	TypeReactionNotice = "reaction-notice"
 )
 
 // IsHubMintedType reports whether t is a message type only the hub may set.
 // Every client send path must reject a caller-supplied type for which it
 // returns true.
 func IsHubMintedType(t string) bool {
-	return t == TypeChoicePrompt || t == TypeChoiceResponse
+	return t == TypeDecisionPrompt || t == TypeDecisionResponse ||
+		t == TypeSecretRequest || t == TypeSecretResponse ||
+		t == TypeCommandRequest || t == TypeCommandResponse ||
+		t == TypeReaction || t == TypeReactionNotice
 }
 
 // System message category constants identify the origin of a system message.
@@ -120,47 +150,71 @@ const (
 	// deferred their message instead of dispatching it — distinct from
 	// SystemCategoryDeliveryFailed: the message was saved, not dropped.
 	SystemCategoryDeliveryDeferred = "delivery-deferred"
+	// SystemCategoryDeliveryUnconfirmed marks the notice sent to an agent
+	// sender when a message row expired in dispatch_state="pending" without
+	// dispatch confirmation (ptone/scion#7405): delivery may already have
+	// occurred, so the sender should check before resending.
+	SystemCategoryDeliveryUnconfirmed = "delivery-unconfirmed"
 	// SystemCategoryArtifactReview marks the notice sent to an artifact's
 	// owner when a review version of the artifact was published.
 	SystemCategoryArtifactReview = "artifact-review"
+	// SystemCategoryArtifactOwnershipTransferred marks the notice sent to an
+	// artifact's new and former owner agents when its ownership is transferred.
+	SystemCategoryArtifactOwnershipTransferred = "artifact-ownership-transferred"
+	// SystemCategoryTrigger marks a system event delivered by an event trigger.
+	SystemCategoryTrigger = "trigger"
 )
 
 // validTypes is the set of valid message types.
 var validTypes = map[string]bool{
-	TypeInstruction:    true,
-	TypeInputNeeded:    true,
-	TypeStateChange:    true,
-	TypeAssistantReply: true,
-	TypeGroupSet:       true,
-	TypeMention:        true,
-	TypeSystem:         true,
-	TypeChat:           true,
-	TypeReply:          true,
-	TypeChoicePrompt:   true,
-	TypeChoiceResponse: true,
+	TypeInstruction:      true,
+	TypeInputNeeded:      true,
+	TypeStateChange:      true,
+	TypeAssistantReply:   true,
+	TypeGroupSet:         true,
+	TypeMention:          true,
+	TypeSystem:           true,
+	TypeChat:             true,
+	TypeReply:            true,
+	TypeDecisionPrompt:   true,
+	TypeDecisionResponse: true,
+	TypeSecretRequest:    true,
+	TypeSecretResponse:   true,
+	TypeCommandRequest:   true,
+	TypeCommandResponse:  true,
+	TypeReaction:         true,
+	TypeReactionNotice:   true,
 }
 
 // StructuredMessage represents a formatted Scion message.
 type StructuredMessage struct {
-	Version        int               `json:"version"`
-	Timestamp      string            `json:"timestamp"`
-	Sender         string            `json:"sender"`
-	SenderID       string            `json:"sender_id,omitempty"`
-	Recipient      string            `json:"recipient"`
-	RecipientID    string            `json:"recipient_id,omitempty"`
-	Recipients     string            `json:"recipients,omitempty"`
-	Msg            string            `json:"msg"`
-	Type           string            `json:"type"`
-	Plain          bool              `json:"plain,omitempty"`
-	Urgent         bool              `json:"urgent,omitempty"`
-	Broadcasted    bool              `json:"broadcasted,omitempty"`
-	ObserverOnly   bool              `json:"observer_only,omitempty"`
-	Status         string            `json:"status,omitempty"`
-	Attachments    []string          `json:"attachments,omitempty"`
-	Metadata       map[string]string `json:"metadata,omitempty"`
-	Channel        string            `json:"channel,omitempty"`
-	ThreadID       string            `json:"thread_id,omitempty"`
-	ConversationID string            `json:"conversation_id,omitempty"`
+	Version     int    `json:"version"`
+	Timestamp   string `json:"timestamp"`
+	Sender      string `json:"sender"`
+	SenderID    string `json:"sender_id,omitempty"`
+	Recipient   string `json:"recipient,omitempty"`
+	RecipientID string `json:"recipient_id,omitempty"`
+	// Recipients is hub-internal group fan-out bookkeeping; never serialized
+	// on the wire or accepted from client JSON.
+	Recipients  string `json:"-"`
+	Msg         string `json:"msg"`
+	Type        string `json:"type"`
+	Plain       bool   `json:"plain,omitempty"`
+	Urgent      bool   `json:"urgent,omitempty"`
+	Broadcasted bool   `json:"broadcasted,omitempty"`
+	// ObserverOnly is hub-internal loop prevention for observer copies; never
+	// serialized on the wire or accepted from client JSON.
+	ObserverOnly bool              `json:"-"`
+	Status       string            `json:"status,omitempty"`
+	Attachments  []string          `json:"attachments,omitempty"`
+	Metadata     map[string]string `json:"metadata,omitempty"`
+	// Channel is the hub-computed delivery channel (target spoke ID, including
+	// reply affinity). Never client-set on agent/user message ingress.
+	Channel        string `json:"channel,omitempty"`
+	ConversationID string `json:"conversation_id,omitempty"`
+	// Conversation carries the resolved conversation metadata for broker
+	// plugin routing (surface, external_ref, parent_ref, display_name, kind).
+	Conversation *Conversation `json:"conversation,omitempty"`
 
 	// ConversationAsserted records that ConversationID was NAMED BY THE CALLER
 	// and authorized, rather than derived by the hub from message fields.
@@ -195,6 +249,13 @@ type StructuredMessage struct {
 	PersistMessageID string    `json:"-"`
 	PersistCreatedAt time.Time `json:"-"`
 
+	// MentionedUserIDs, when set, are the resolved human project member IDs
+	// @mentioned in a thread message that the sending handler already computed
+	// so the persisting subscriber can record mention rows before publishing
+	// SSE without re-querying project members. Hub-internal like
+	// PersistMessageID: never rendered, never accepted from request JSON.
+	MentionedUserIDs []string `json:"-"`
+
 	// AttachmentDeliveries are the attachments stored as artifacts, bound to
 	// a stored message, that the hub delivers into the recipient agent's
 	// home with this dispatch (ptone/scion#4596). Set by the hub's send path
@@ -217,11 +278,25 @@ type StructuredMessage struct {
 	// never serialized.
 	AttachmentMounts map[string]string `json:"-"`
 
+	// Event carries the structured EventBody JSON for TypeSystem deliveries
+	// (such as trigger fires) through the legacy StructuredMessage path.
+	Event json.RawMessage `json:"event,omitempty"`
+
 	// DeliveryText is the fully rendered agent-facing envelope, produced by
 	// the hub. When set, the broker delivers it verbatim and performs no
 	// formatting. Phase 13 deletes this field along with the rest of
 	// StructuredMessage.
 	DeliveryText string `json:"delivery_text,omitempty"`
+}
+
+// Conversation carries the resolved conversation metadata on a
+// StructuredMessage for broker plugin routing (Phase 11).
+type Conversation struct {
+	Surface     string `json:"surface,omitempty"`
+	ExternalRef string `json:"external_ref,omitempty"`
+	ParentRef   string `json:"parent_ref,omitempty"`
+	DisplayName string `json:"display_name,omitempty"`
+	Kind        string `json:"kind,omitempty"`
 }
 
 // LogTypeOther is what LogType returns for a type outside the closed enum.
@@ -282,9 +357,6 @@ func (m *StructuredMessage) Validate() error {
 		if len(v) > MaxMetadataValueSize {
 			return fmt.Errorf("metadata value for key %q exceeds maximum size of %d bytes", k, MaxMetadataValueSize)
 		}
-	}
-	if m.ThreadID != "" && m.Channel == "" {
-		return fmt.Errorf("thread_id requires channel to be set")
 	}
 	if m.Channel != "" {
 		if len(m.Channel) > MaxChannelLength {
@@ -372,43 +444,151 @@ func NewSystemMessage(sender, recipient, msg, category string) *StructuredMessag
 // even if a new call site forgets to strip the key after consuming it,
 // LogAttrs will not emit it.
 var logMetadataSkipKeys = map[string]bool{
-	AttachmentsMetadataKey: true, // internal attachment-ref transport; see pkg/hub/attachments_agent.go
+	AttachmentsMetadataKey:      true, // internal attachment-ref transport; see pkg/hub/attachments_agent.go
+	"command_run_reason":        true, // private to approver and asking agent (design §4.9, §15)
+	"command_run_output_status": true, // private to approver and asking agent (design §4.9, §15)
+}
+
+// MaxLogContentBytes bounds the message_content attribute emitted by LogAttrs
+// so large message bodies never emit oversized log lines that stall log
+// pipelines or exceed Cloud Logging entry limits (ptone/scion#10624).
+const MaxLogContentBytes = 1024
+
+// MaxLogAttrValueBytes bounds each non-content string attribute value emitted
+// by LogAttrs (such as sender, recipient, recipients, channel, IDs, and meta_*
+// values) so oversized fields cannot produce unbounded log lines
+// (ptone/scion#10653).
+const MaxLogAttrValueBytes = 256
+
+// MaxLogAttrKeyBytes bounds each metadata key emitted as a meta_<key>
+// attribute by LogAttrs (ptone/scion#10653).
+const MaxLogAttrKeyBytes = 64
+
+// MaxLogMetaTotalBytes bounds the combined byte length of all emitted meta_*
+// attribute keys and values in a single LogAttrs call (ptone/scion#10653).
+const MaxLogMetaTotalBytes = 1024
+
+const (
+	logContentTruncatedSuffix = "...[truncated]"
+	logAttrKeyTruncatedSuffix = "_trunc"
+)
+
+// truncateLogWithSuffix returns s unchanged when len(s) <= maxBytes; otherwise
+// it returns a UTF-8 rune-aligned prefix of s of at most maxBytes bytes (empty
+// when maxBytes <= 0) followed by suffix.
+func truncateLogWithSuffix(s string, maxBytes int, suffix string) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return suffix
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + suffix
+}
+
+// truncateLogContent returns s unchanged when len(s) <= maxBytes; otherwise it
+// returns a UTF-8 rune-aligned prefix of s of at most maxBytes bytes (empty
+// when maxBytes <= 0) followed by logContentTruncatedSuffix.
+func truncateLogContent(s string, maxBytes int) string {
+	return truncateLogWithSuffix(s, maxBytes, logContentTruncatedSuffix)
+}
+
+// truncateLogAttrKey bounds a metadata key name using an alphanumeric/underscore
+// suffix so truncated slog field keys remain safe for structured logging
+// backends (such as Cloud Logging, BigQuery, and Elasticsearch).
+func truncateLogAttrKey(k string, maxBytes int) string {
+	return truncateLogWithSuffix(k, maxBytes, logAttrKeyTruncatedSuffix)
 }
 
 // LogAttrs returns slog attributes for structured logging of this message.
 func (m *StructuredMessage) LogAttrs() []any {
-	attrs := []any{
-		"sender", m.Sender,
-		"recipient", m.Recipient,
-		"msg_type", m.Type,
-		"message_content", m.Msg,
+	// Pre-allocate for base attributes plus emitted metadata entries, capped
+	// against MaxLogMetaTotalBytes so untrusted metadata maps cannot force an
+	// unbounded slice allocation.
+	const maxEmittedMetaEntries = MaxLogMetaTotalBytes / len("meta_")
+	metaCap := 0
+	if len(m.Metadata) > 0 {
+		n := min(len(m.Metadata), maxEmittedMetaEntries)
+		metaCap = n * 2
+		if len(m.Metadata) > n {
+			metaCap += 4 // meta_truncated + meta_omitted_count
+		}
+	}
+	attrs := make([]any, 0, 18+metaCap)
+	attrs = append(attrs,
+		"sender", truncateLogContent(m.Sender, MaxLogAttrValueBytes),
+		"recipient", truncateLogContent(m.Recipient, MaxLogAttrValueBytes),
+		"msg_type", truncateLogContent(m.Type, MaxLogAttrValueBytes),
+	)
+	if m.Type == TypeCommandRequest || m.Type == TypeCommandResponse {
+		// Command request messages embed the proposed script in their Markdown
+		// fallback body, and command response messages may embed a shared
+		// output tail; never emit either to slog (ptone/scion#9278 G7/S9/S12).
+		attrs = append(attrs,
+			"message_content_omitted", true,
+			"message_content_len", len(m.Msg),
+		)
+	} else if len(m.Msg) > MaxLogContentBytes {
+		attrs = append(attrs,
+			"message_content", truncateLogContent(m.Msg, MaxLogContentBytes),
+			"message_content_truncated", true,
+			"message_content_len", len(m.Msg),
+		)
+	} else {
+		attrs = append(attrs, "message_content", m.Msg)
+	}
+	attrs = append(attrs,
 		"urgent", m.Urgent,
 		"broadcasted", m.Broadcasted,
 		"plain", m.Plain,
-	}
+	)
 	if m.SenderID != "" {
-		attrs = append(attrs, "sender_id", m.SenderID)
+		attrs = append(attrs, "sender_id", truncateLogContent(m.SenderID, MaxLogAttrValueBytes))
 	}
 	if m.RecipientID != "" {
-		attrs = append(attrs, "recipient_id", m.RecipientID)
+		attrs = append(attrs, "recipient_id", truncateLogContent(m.RecipientID, MaxLogAttrValueBytes))
 	}
 	if m.Recipients != "" {
-		attrs = append(attrs, "recipients", m.Recipients)
+		attrs = append(attrs, "recipients", truncateLogContent(m.Recipients, MaxLogAttrValueBytes))
 	}
 	if m.Channel != "" {
-		attrs = append(attrs, "channel", m.Channel)
-	}
-	if m.ThreadID != "" {
-		attrs = append(attrs, "thread_id", m.ThreadID)
+		attrs = append(attrs, "channel", truncateLogContent(m.Channel, MaxLogAttrValueBytes))
 	}
 	if m.ConversationID != "" {
-		attrs = append(attrs, "conversation_id", m.ConversationID)
+		attrs = append(attrs, "conversation_id", truncateLogContent(m.ConversationID, MaxLogAttrValueBytes))
 	}
-	for k, v := range m.Metadata {
-		if logMetadataSkipKeys[k] {
-			continue
+	if len(m.Metadata) > 0 {
+		metaKeys := make([]string, 0, len(m.Metadata))
+		for k := range m.Metadata {
+			if logMetadataSkipKeys[k] {
+				continue
+			}
+			metaKeys = append(metaKeys, k)
 		}
-		attrs = append(attrs, "meta_"+k, v)
+		slices.Sort(metaKeys)
+		metaBytes := 0
+		omitted := 0
+		for i, k := range metaKeys {
+			mk := "meta_" + truncateLogAttrKey(k, MaxLogAttrKeyBytes)
+			mv := truncateLogContent(m.Metadata[k], MaxLogAttrValueBytes)
+			entryBytes := len(mk) + len(mv)
+			if metaBytes+entryBytes > MaxLogMetaTotalBytes {
+				omitted = len(metaKeys) - i
+				break
+			}
+			metaBytes += entryBytes
+			attrs = append(attrs, mk, mv)
+		}
+		if omitted > 0 {
+			attrs = append(attrs,
+				"meta_truncated", true,
+				"meta_omitted_count", omitted,
+			)
+		}
 	}
 	return attrs
 }
@@ -434,12 +614,6 @@ type AttachmentDelivery struct {
 	MimeType   string
 	Size       int64
 	SHA256     string
-	// ProjectedPath, when set, is the container path of the attachment's
-	// projection into shared dir ProjectedMount (the scratchpad,
-	// ptone/scion#5830), where sibling agents of the project find it. It is
-	// listed after the inbox path, never instead of it.
-	ProjectedPath  string
-	ProjectedMount string
 }
 
 // Attachment plan states (ptone/scion#4596): what the hub decided, for one
@@ -467,12 +641,6 @@ type AttachmentPlanEntry struct {
 	// Name is the hub-reduced file name.
 	Name  string
 	State string
-	// ProjectedPath and ProjectedMount are the delivery's projection into a
-	// shared dir (AttachmentDelivery.ProjectedPath), set for every state
-	// but withheld. The envelope lists the projection as a second,
-	// self-describing entry after the inbox path.
-	ProjectedPath  string
-	ProjectedMount string
 }
 
 // WireAttachment is one attachment of a message request the hub sends to

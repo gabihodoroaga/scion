@@ -86,7 +86,7 @@ func TestProvision_SecretResolutionError_StillProvisions(t *testing.T) {
 			return f.d.DispatchAgentProvision(ctx, f.agent)
 		}},
 		{"reprovision", func(ctx context.Context, f *runDispatchFixture) error {
-			return f.d.DispatchAgentReprovision(ctx, f.agent)
+			return f.d.DispatchAgentReprovision(ctx, f.agent, ReprovisionOptions{})
 		}},
 	}
 	for _, tc := range cases {
@@ -154,7 +154,7 @@ func TestFinalizeEnvHandler_SecretResolutionError_503KeepsRecord(t *testing.T) {
 	rec := doRequest(t, srv, http.MethodPost, "/api/v1/projects/"+agent.ProjectID+"/agents/"+agent.Slug+"/env",
 		map[string]interface{}{"env": map[string]string{"A_KEY": "v"}})
 	require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
-	code, _ := errorBody(t, rec)
+	code := decodeAPIError(t, rec.Body.Bytes()).Error.Code
 	assert.Equal(t, ErrCodeUnavailable, code)
 	assert.Contains(t, rec.Body.String(), fixedCreateSecretMessage)
 	assertNoSecretResolutionDetail(t, rec.Body.String(), "the API body")

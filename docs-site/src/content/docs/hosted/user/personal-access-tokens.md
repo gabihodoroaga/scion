@@ -27,7 +27,9 @@ non-interactive authentication. Every token has a **boundary** and a list of **s
 
 A token never grants more than your account holds: each request is checked against your
 current access (see [Live access and reduced permissions](#live-access-and-reduced-permissions)).
-You can create and manage both kinds in the web UI and with the CLI.
+User access tokens are valid only for active human user accounts, matching web session validation
+(non-human accounts are rejected with `401`). You can create and manage both kinds in the web UI
+and with the CLI.
 
 **Note on legacy keys:** the legacy `sk_live_*` API keys have been completely removed. All users
 must migrate to `scion_pat_*` tokens.
@@ -46,14 +48,14 @@ permissions). Available scopes:
 | `project:manage` | Manage project membership through your own project role, under the same governance rules as a signed-in session; hub role-binding authority is not used through a token. A role is granted only when the token also carries a scope for every permission of that role. It is not a read/write alias and does not include `project:read` or `project:list` |
 | `project:create` | Create and register projects. Hub tokens only; your user must hold `project.create`, and the token must also carry a scope for every permission of the project owner role |
 | `project:chat_post` | Keep `project.chat_post` on the token so it can grant roles that include it, such as the built-in `project-member` role through `project:manage`. It does not post: a token posts in, or mutates, a project's chat threads and groups with `inbox:write`, and your own account must hold `project.chat_post` there (without `inbox:write`, chat `_capabilities` withholds write actions, including `delete_own`, with `reason` set to `token_scope`) |
-| `project:clone` | Clone a project, together with `project:read` and `project:create` on a hub token; your user must be able to read the source project and hold `project.create`. Selecting this scope needs `project.clone`, which the built-in super-admin role carries |
+| `project:clone` | Clone a project, together with `project:update` and `project:create` on a hub token; your user must hold `project.update` on the source project (its owners and admins do) and `project.create`. Selecting this scope needs `project.clone`, which the built-in super-admin role carries |
 | `agent:create` | Create agents |
 | `agent:read` | Read agent status/metadata |
 | `agent:list` | List agents |
 | `agent:lifecycle` | Start, stop, suspend, restart, restore, and reincarnate agents |
 | `agent:delete` | Delete agents |
 | `agent:message` | Send messages to agents |
-| `agent:attach` | Attach to agent sessions (terminal, exec, env, reset-auth) — your own agents and their descendants |
+| `agent:attach` | Attach to agent sessions (terminal, exec, env, reset-auth) — with the built-in project roles, your own agents and their descendants; also any agent where a binding grants `agent.attach` (such as a system-scope `super-admin` binding or a custom project role granting `agent.attach`) |
 | `agent:port_access` | Access agent forwarded ports — your own agents and their descendants, plus agents in projects where your role grants `agent.port_access` (project owners and admins). Registering, deleting or clearing an agent's exposed ports also needs `agent.port_access` at hub level for the token's holder |
 | `agent:update` | Update an agent's metadata and configuration, report its status, and sync its workspace |
 | `agent:stop_all` | Stop all agents of a project (any boundary that contains it), or of the whole hub (hub-bound tokens only) |
@@ -152,8 +154,112 @@ user record, and your user must also hold the matching permission:
 - A forced delete with a token also needs `agent.delete` on each of the user's agents through
   the token: the token's scopes must include `agent:delete`.
 - Changing your own profile or role still needs a sign-in. No credential can change your own
-  status, delete your own account, or activate an invited user. The last super-admin,
+  status, delete your own account, or change an invited user's status. The last super-admin,
   last-project-owner and blocker rules of a delete apply to tokens as to sign-in sessions.
+
+### Hub-boundary tokens for global catalog authoring
+
+A CI job can publish skills and templates to the global (hub) catalog with a hub token, without
+an administrator account. The token's user needs the `global-catalog-author` role (an
+administrator grants it; see
+[Global catalog authoring](/scion/hosted/ha/permissions/#global-catalog-authoring)). The role
+and the token cover global records only: they give no authority over project- or user-scoped
+skills and templates.
+
+Mint the token from a sign-in session as that user. Outside a Scion project, `scion hub token`
+commands need the root `--global` flag (see [Hub-bound tokens](#hub-bound-tokens)):
+
+```bash
+scion --global hub token create --boundary hub \
+  --name catalog-ci \
+  --scopes skill:list,skill:read,skill:create_global,skill:update_global,skill:delete_global \
+  --scopes template:list,template:read,template:create_global,template:update_global,template:delete_global
+```
+
+| Scope | Boundary | Used for |
+|-------|----------|----------|
+| `skill:list`, `skill:read` | Project or hub | Find the skill to publish to and read it. With `--scope`, `skills publish` stops with an error if this lookup fails, rather than creating a skill. |
+| `skill:create_global` | Hub only | Create a global skill on its first publish. |
+| `skill:update_global` | Hub only | Publish a new version of a global skill (create, upload and finalize the version), update its metadata, deprecate a version. |
+| `skill:delete_global` | Hub only | Delete (archive) a global skill. |
+| `template:list`, `template:read` | Project or hub | Find, compare and download templates. |
+| `template:create_global` | Hub only | Create a global template, import templates into the global catalog, refresh a global template from its source. |
+| `template:update_global` | Hub only | Upload changed files to an existing global template. |
+| `template:delete_global` | Hub only | Delete a global template. |
+
+The `*_global` scopes are not part of `skill:manage` or `template:manage`: list them
+explicitly. Leave out the ones the job does not need, for example the `*:delete_global` scopes
+for a job that only publishes.
+
+Use it from the CI job with `SCION_HUB_TOKEN`, and make the Hub the current hub once with
+`scion hub add <name> <url> --use`, so every step below uses it:
+
+```bash
+export SCION_HUB_TOKEN="scion_pat_..."
+scion hub add catalog https://scion.example.com --use
+
+# Publish a skill version to the global catalog (creates the skill on first publish)
+scion --global skills publish ./skills/deploy-checklist --version 1.2.0 --scope global
+
+# Create or update a global template from a template directory (push is an alias)
+scion --global templates sync ./templates/code-reviewer
+scion --global templates push ./templates/reviewer-v2 --name reviewer
+
+# Delete a global template on the Hub (--non-interactive confirms without a terminal)
+scion --global --non-interactive templates delete old-reviewer --hub
+
+# Copy a global template into the local global templates directory
+scion --global templates clone code-reviewer code-reviewer-v2 --hub
+
+# Refresh a global template that was imported from GitHub, from its recorded source
+scion templates update github-reviewer --scope global
+```
+
+- Without a terminal, a command that asks for confirmation (such as `templates delete`) answers
+  No unless you pass `--yes` or `--non-interactive`. `--non-interactive` also makes ambiguous
+  prompts fail instead of waiting, which suits CI. `templates delete` defaults to `project`
+  scope, so deleting a global template requires `--scope global` or `--global`.
+- `scion skills publish --scope global` adds the version to an existing skill only when it is a
+  global skill of that name; a project or user skill of the same name is not reused.
+- The commands above do not link, register or look up a project, so the job needs no linked
+  checkout and no `project:read` or `project:list`. Outside a Scion project (for example in a
+  plain CI checkout), `hub token create`, `skills publish` and the `templates` commands other
+  than `update`, `delete`, `sync` and `push` with `--scope global` (or `--scope user`) need the
+  root `--global` flag, as above; inside a linked project, `skills publish --scope global` works
+  without it. `templates update`, `templates delete`, `templates sync` and `templates push` take
+  `--scope global` or `--global`; `--global` together with a different `--scope` is rejected.
+- `templates update` refreshes only templates that have a recorded GitHub source URL, such as
+  templates imported into the global catalog from a GitHub folder (the web UI's **Load
+  Templates**, or `POST /api/v1/resources/import`). A template created with `templates sync` has
+  no source URL, so `templates update` skips or refuses it; see
+  [Refreshing a Hub template from its source](/scion/local/templates/#refreshing-a-hub-template-from-its-source).
+- `scion --global templates clone <src> <dest>` copies a Hub template into your local global
+  templates directory, which needs only `template:read`; sync the copy to publish it. Cloning a
+  template into the global scope on the Hub itself (the web UI's clone, or
+  `POST /api/v1/templates/{id}/clone`) needs `template:read` and `template:create_global`.
+- Importing templates into the global catalog, and refreshing (reimporting) a global template,
+  need only `template:create_global` (with `template:read` to refresh), also when the template
+  already exists: an import overwrites the files of an existing global template of the same
+  name. A token with `template:create_global` can therefore replace the content of existing
+  global templates through import or refresh, even without `template:update_global`.
+- A token minted before this release whose scopes are plain `skill:update`, `skill:delete` or
+  `template:*` (including a hub admin's token) no longer writes global records. Mint a new token
+  with the `*_global` scopes.
+
+**Limits of this recipe:**
+
+- **Selecting the Hub.** A command takes its Hub from the root `--hub <name-or-url>` flag, then
+  `SCION_HUB_ENDPOINT`, then the hub of a linked project, then the current hub (`scion use`), so inside a linked checkout the project's hub wins over the current hub.
+  `scion templates delete` and `scion templates clone` cannot take the root `--hub <url>`: they
+  define their own `--hub` switch ("only search the Hub"), which shadows it. Select the Hub
+  with the current hub (as above) or `SCION_HUB_ENDPOINT` so that every step, including these
+  two, reaches the same Hub.
+- **Commands that still look up a project.** Under a token with only these skill and template
+  scopes, from an environment with no linked project, the following commands look up a project
+  first, which this token cannot pass: `scion templates list`, `show`, `pull` and `status`, and `scion skills list`,
+  `show`, `versions`, `resolve`, `deprecate` and `delete`. A CI step that lists or cleans up
+  skills (`skills deprecate` or `skills delete`) therefore does not work with this token from a
+  fresh environment.
 
 ### Scopes are restrictions, not grants
 
@@ -164,7 +270,7 @@ authority on the specific target, every time the token is used.
 This matters most for `agent:attach` and `agent:port_access`: you may select either scope for a
 project before you have created a single agent in it. The token gains no access from selection
 alone — each later attach or port request is independently checked against the specific agent.
-An attach request succeeds only for your own agents and their descendants. A port request also
+With the built-in project roles, an attach request succeeds only for your own agents and their descendants; other bindings that grant `agent.attach` (such as a system-scope `super-admin` binding or a custom project role granting `agent.attach`) also authorize it. A port request also
 succeeds for any agent in a project where your role grants `agent.port_access`, which the
 built-in `project-owner` and `project-admin` roles do. Losing project access (for example,
 being removed from the project) makes every request against that project fail immediately, even
@@ -196,6 +302,9 @@ the token or create a new one:
   request that needs it is refused.
 - **Account suspended**: every request is refused with `403` (`user_suspended`). When the account
   is reactivated, the token works again within the same limits.
+- **Non-human account**: user access tokens are valid only for human user accounts, matching web
+  session validation. Tokens belonging to non-human accounts (such as test identities or federated
+  accounts) are refused with `401`.
 - **Token revoked or expired**: every request is refused with `401`.
 
 The same rules apply to project tokens: a project token works only while you can access its
@@ -212,7 +321,7 @@ refused with `403` and `details.reason` `CREDENTIAL_MANAGEMENT`.
 ```bash
 scion hub auth login
 scion hub token scopes --project my-project
-scion hub token scopes --boundary hub
+scion --global hub token scopes --boundary hub
 ```
 
 `--project` alone means the project boundary. `--boundary hub` takes no `--project`; passing both
@@ -300,10 +409,13 @@ In the web UI, open **Access Tokens** in your profile, select **Create Token**, 
 project choice, clears the scopes you had selected, and lists the scopes with their hub-boundary
 eligibility.
 
-With the CLI, pass `--boundary hub` and no `--project`:
+With the CLI, pass `--boundary hub` and no `--project`. Outside a Scion project directory,
+`scion hub token` commands (including `create`, `list` and `scopes`) stop with "not in a scion
+project" unless you pass `--project` or the root `--global` flag; for a hub token, use
+`--global`:
 
 ```bash
-scion hub token create --boundary hub \
+scion --global hub token create --boundary hub \
   --name health-check \
   --scopes hub_health:read,broker:read,agent:list \
   --expires 30d
@@ -396,7 +508,7 @@ The same per-request checks apply, with these limits:
   interactive sign-in. Naming an existing project by id also needs `project:update` on it.
   Registering a project with an embedded broker needs an interactive sign-in; a token registers
   brokers with `POST /api/v1/brokers`.
-  Cloning a project also needs `project:read` on the source project and `project:clone`;
+  Cloning a project also needs `project:update` on the source project and `project:clone`;
   selecting `project:clone` needs `project.clone`, which the built-in super-admin role carries.
 - **Roles, role bindings and access constraints.** These admit only a hub token. Creating,
   importing or duplicating a custom role needs `role:create`, updating one `role:update`, and
@@ -425,10 +537,15 @@ The same per-request checks apply, with these limits:
   token can list your injected skills. User- and Hub-scope environment variables and secrets
   (`scope=user` and `scope=hub` on `/api/v1/env` and `/api/v1/secrets`) never accept a token of
   any boundary or scope: they require an interactive login (`403`, `details.reason: "CREDENTIAL_MANAGEMENT"`).
-- **Global catalog and skill registries.** Creating a global skill needs `skill:create_global`,
-  and managing skill registries needs `skill:register`; both can be selected only on a hub
-  token. Importing or discovering templates or harness configurations for the global catalog
-  needs `template:create` or `harness_config:create` on a hub token. Discovering skills for a
+- **Global catalog and skill registries.** Global skills and templates need the `*_global`
+  scopes on a hub token: `skill:create_global`, `skill:update_global` and
+  `skill:delete_global` for skills, and `template:create_global`, `template:update_global` and
+  `template:delete_global` for templates. The plain `skill:update`, `skill:delete` and
+  `template:*` scopes do not authorize writes on global records. Managing skill registries needs
+  `skill:register`, also only on a hub token. Importing or discovering templates for the global
+  catalog, and refreshing a global template from its source, need `template:create_global`;
+  for harness configurations they need `harness_config:create`. See
+  [Hub-boundary tokens for global catalog authoring](#hub-boundary-tokens-for-global-catalog-authoring). Discovering skills for a
   project needs `skill:create` on a token whose boundary contains the project; discovering
   them with no project needs `skill:create_global` on a hub token. Resolving `gh://` skill
   references with no project needs `skill:read` on a hub token.

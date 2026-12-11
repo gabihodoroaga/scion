@@ -53,6 +53,10 @@ func (m *recordingGitHubAppMinter) AuthorizeGitHubTokenSourceProject(context.Con
 	return errors.New("token source project not authorized")
 }
 
+func (m *recordingGitHubAppMinter) IsGitHubAppConfigured() bool {
+	return true
+}
+
 func TestInjectLifecycleGitHubToken(t *testing.T) {
 	ctx := t.Context()
 	st := createTestStore(t)
@@ -93,7 +97,7 @@ func TestInjectLifecycleGitHubToken(t *testing.T) {
 	}
 	labelledEnv := make(map[string]string)
 	var labelledClassifications map[string]api.EnvKind
-	own := dispatcher.injectLifecycleGitHubToken(ctx, labelled, labelledEnv, &labelledClassifications, "DispatchAgentStart")
+	_, _, own := dispatcher.deliverGitHubToken(ctx, labelled, labelledEnv, &labelledClassifications, nil, nil, "DispatchAgentStart")
 	assert.False(t, minter.called, "no token may be minted for a project named by a label")
 	assert.Empty(t, own, "no own App token is returned")
 	for _, key := range []string{"GITHUB_TOKEN", "SCION_GITHUB_APP_ENABLED", "SCION_GITHUB_TOKEN_EXPIRY", "SCION_GITHUB_TOKEN_PATH"} {
@@ -106,7 +110,7 @@ func TestInjectLifecycleGitHubToken(t *testing.T) {
 	resolvedEnv := make(map[string]string)
 	var classifications map[string]api.EnvKind
 
-	dispatcher.injectLifecycleGitHubToken(ctx, agent, resolvedEnv, &classifications, "DispatchAgentStart")
+	dispatcher.deliverGitHubToken(ctx, agent, resolvedEnv, &classifications, nil, nil, "DispatchAgentStart")
 
 	assert.True(t, minter.called)
 	assert.Equal(t, sourceProject.ID, minter.projectID)
@@ -145,7 +149,7 @@ func TestInjectLifecycleGitHubTokenPreservesUserToken(t *testing.T) {
 	resolvedEnv := map[string]string{"GITHUB_TOKEN": "user-token"}
 	var classifications map[string]api.EnvKind
 
-	dispatcher.injectLifecycleGitHubToken(ctx, &store.Agent{ProjectID: project.ID}, resolvedEnv, &classifications, "DispatchAgentRestart")
+	dispatcher.deliverGitHubToken(ctx, &store.Agent{ProjectID: project.ID}, resolvedEnv, &classifications, nil, nil, "DispatchAgentRestart")
 
 	assert.False(t, minter.called)
 	assert.Equal(t, "user-token", resolvedEnv["GITHUB_TOKEN"])
@@ -153,4 +157,58 @@ func TestInjectLifecycleGitHubTokenPreservesUserToken(t *testing.T) {
 	assert.Equal(t, "true", resolvedEnv["SCION_GITHUB_APP_ENABLED"])
 	assert.Equal(t, api.EnvKindPlain, classifications["SCION_USER_GITHUB_TOKEN"])
 	assert.Equal(t, api.EnvKindPlain, classifications["SCION_GITHUB_APP_ENABLED"])
+}
+
+func TestGitHubInstallationIDFromInjection(t *testing.T) {
+	ctx := t.Context()
+	st := createTestStore(t)
+	installID := int64(54321)
+	require.NoError(t, st.CreateGitHubInstallation(ctx, &store.GitHubInstallation{
+		InstallationID: installID,
+		AccountLogin:   "test-org",
+		AccountType:    "Organization",
+		AppID:          1,
+		Status:         store.GitHubInstallationStatusActive,
+	}))
+	project := &store.Project{
+		ID:                   tid("github-inst-id-proj"),
+		Name:                 "inst-id-proj",
+		Slug:                 "inst-id-proj",
+		GitHubInstallationID: &installID,
+	}
+	require.NoError(t, st.CreateProject(ctx, project))
+
+	minter := &recordingGitHubAppMinter{}
+	dispatcher := NewHTTPAgentDispatcherWithClient(st, &mockRuntimeBrokerClient{}, false, slog.Default())
+	dispatcher.SetGitHubAppMinter(minter)
+
+	// App token minted -> installation ID is surfaced via TokenScope.
+	injReq := CredentialInjectionRequest{
+		Agent:       &store.Agent{ProjectID: project.ID},
+		Operation:   "buildCreateRequest",
+		ResolvedEnv: make(map[string]string),
+	}
+	res := dispatcher.runCredentialInjectors(ctx, &injReq)
+	assert.Equal(t, installID, githubInstallationIDFromInjection(res))
+
+	// User PAT takes precedence -> installation ID is 0 (cooldown must not be
+	// keyed to the installation when GITHUB_TOKEN is a user PAT).
+	patReq := CredentialInjectionRequest{
+		Agent:       &store.Agent{ProjectID: project.ID},
+		Operation:   "buildCreateRequest",
+		ResolvedEnv: map[string]string{"GITHUB_TOKEN": "ghp_user_pat"},
+	}
+	patRes := dispatcher.runCredentialInjectors(ctx, &patReq)
+	assert.Equal(t, int64(0), githubInstallationIDFromInjection(patRes))
+}
+
+func TestApplyStartExtras_GitHubInstallationID(t *testing.T) {
+	withID := make(map[string]interface{})
+	applyStartExtras(withID, StartExtras{GitHubInstallationID: 98765})
+	assert.Equal(t, int64(98765), withID["githubInstallationId"])
+
+	withoutID := make(map[string]interface{})
+	applyStartExtras(withoutID, StartExtras{})
+	_, present := withoutID["githubInstallationId"]
+	assert.False(t, present, "zero GitHubInstallationID must be omitted from wire payload")
 }

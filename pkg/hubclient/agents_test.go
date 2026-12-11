@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/apiclient"
+	"github.com/GoogleCloudPlatform/scion/pkg/messages"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -284,8 +285,6 @@ func TestOutboundMessageRequest_JSONRoundTrip(t *testing.T) {
 		Type:            "instruction",
 		Urgent:          true,
 		Attachments:     []string{"/tmp/a.txt"},
-		Channel:         "web",
-		ThreadID:        "dm:agent:x:agent:y",
 		Metadata:        map[string]string{"k": "v"},
 		ConversationID:  "conv-1",
 		ConversationRef: "",
@@ -631,3 +630,170 @@ func TestAgentService_ReissueScopesAll(t *testing.T) {
 		server.Close()
 	}
 }
+
+func TestAgentService_Get_DecodesHarnessCapabilities(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodGet, r.Method)
+		assert.Equal(t, "/api/v1/agents/agent-1", r.URL.Path)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{
+			"id": "agent-1",
+			"slug": "agent-1",
+			"name": "Agent 1",
+			"phase": "running",
+			"resolvedHarness": "generic",
+			"harnessCapabilities": {
+				"harness": "generic",
+				"resume": {
+					"support": "no",
+					"reason": "Generic harness does not support session resume"
+				}
+			}
+		}`))
+	}))
+	defer server.Close()
+
+	client, err := New(server.URL)
+	require.NoError(t, err)
+	got, err := client.Agents().Get(context.Background(), "agent-1")
+	require.NoError(t, err)
+	assert.Equal(t, "generic", got.ResolvedHarness)
+	require.NotNil(t, got.HarnessCapabilities)
+	assert.Equal(t, "generic", got.HarnessCapabilities.Harness)
+	assert.Equal(t, "no", string(got.HarnessCapabilities.Resume.Support))
+	assert.Equal(t, "Generic harness does not support session resume", got.HarnessCapabilities.Resume.Reason)
+}
+
+func TestAgentService_List_IncludeCapabilitiesComposesWithAuthority(t *testing.T) {
+	var gotInclude []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotInclude = append(gotInclude, r.URL.Query().Get("include"))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"agents":[{"id":"a1","slug":"a1","resolvedHarness":"claude","harnessCapabilities":{"harness":"claude","resume":{"support":"yes"}}}]}`))
+	}))
+	defer server.Close()
+
+	client, err := New(server.URL)
+	require.NoError(t, err)
+
+	for _, svc := range []AgentService{client.Agents(), client.ProjectAgents("project-1")} {
+		gotInclude = nil
+		resp, err := svc.List(context.Background(), &ListAgentsOptions{IncludeCapabilities: true})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"capabilities"}, gotInclude)
+		require.Len(t, resp.Agents, 1)
+		assert.Equal(t, "claude", resp.Agents[0].ResolvedHarness)
+		require.NotNil(t, resp.Agents[0].HarnessCapabilities)
+		assert.Equal(t, "yes", string(resp.Agents[0].HarnessCapabilities.Resume.Support))
+
+		gotInclude = nil
+		_, err = svc.List(context.Background(), &ListAgentsOptions{IncludeAuthority: true, IncludeCapabilities: true})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"authority,capabilities"}, gotInclude)
+
+		gotInclude = nil
+		_, err = svc.List(context.Background(), &ListAgentsOptions{})
+		require.NoError(t, err)
+		assert.Equal(t, []string{""}, gotInclude)
+	}
+}
+
+func TestSendStructuredMessageWithOptions_ThreadRefSerialization(t *testing.T) {
+	var captured []map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		captured = append(captured, body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"message_id":"m-1","status":"sent"}`))
+	}))
+	defer server.Close()
+
+	client, err := New(server.URL)
+	require.NoError(t, err)
+
+	msg := messages.NewInstruction("user:alice@example.com", "agent:bot", "hello from gchat")
+
+	// With ThreadRef set: serialized as top-level "thread_ref", no legacy channel/thread_id.
+	_, err = client.ProjectAgents("proj-1").SendStructuredMessageWithOptions(
+		context.Background(), "bot", msg, SendMessageOptions{ThreadRef: "spaces/AAA/threads/t1"},
+	)
+	require.NoError(t, err)
+
+	// With ThreadRef empty: "thread_ref" is omitted.
+	_, err = client.ProjectAgents("proj-1").SendStructuredMessageWithOptions(
+		context.Background(), "bot", msg, SendMessageOptions{},
+	)
+	require.NoError(t, err)
+
+	require.Len(t, captured, 2)
+
+	assert.Equal(t, "spaces/AAA/threads/t1", captured[0]["thread_ref"])
+	assert.NotContains(t, captured[0], "channel")
+	assert.NotContains(t, captured[0], "thread_id")
+	sm0, ok := captured[0]["structured_message"].(map[string]any)
+	require.True(t, ok, "structured_message must be an object")
+	assert.NotContains(t, sm0, "channel")
+	assert.NotContains(t, sm0, "thread_id")
+
+	assert.NotContains(t, captured[1], "thread_ref")
+}
+
+func TestCreateAgentResponse_ProvisionedAndProjectSlug(t *testing.T) {
+	tests := []struct {
+		name            string
+		body            string
+		wantProvisioned *bool
+		wantProjectSlug string
+	}{
+		{
+			name:            "provisioned true with projectSlug",
+			body:            `{"agent":{"id":"a1","slug":"a1","name":"a1","projectSlug":"my-proj"},"provisioned":true}`,
+			wantProvisioned: ptrBool(true),
+			wantProjectSlug: "my-proj",
+		},
+		{
+			name:            "provisioned false with warnings",
+			body:            `{"agent":{"id":"a2","slug":"a2","name":"a2","projectSlug":"my-proj"},"provisioned":false,"warnings":["Failed to provision on runtime broker: dial error"]}`,
+			wantProvisioned: ptrBool(false),
+			wantProjectSlug: "my-proj",
+		},
+		{
+			name:            "older hub omits provisioned and projectSlug",
+			body:            `{"agent":{"id":"a3","slug":"a3","name":"a3"}}`,
+			wantProvisioned: nil,
+			wantProjectSlug: "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+
+			client, err := New(server.URL)
+			require.NoError(t, err)
+
+			resp, err := client.Agents().Create(context.Background(), &CreateAgentRequest{
+				Name:          "a1",
+				ProjectID:     "proj-1",
+				ProvisionOnly: true,
+			})
+			require.NoError(t, err)
+			require.NotNil(t, resp.Agent)
+			assert.Equal(t, tc.wantProjectSlug, resp.Agent.ProjectSlug)
+			if tc.wantProvisioned == nil {
+				assert.Nil(t, resp.Provisioned)
+			} else {
+				require.NotNil(t, resp.Provisioned)
+				assert.Equal(t, *tc.wantProvisioned, *resp.Provisioned)
+			}
+		})
+	}
+}
+
+func ptrBool(v bool) *bool { return &v }

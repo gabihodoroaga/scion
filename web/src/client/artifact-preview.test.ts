@@ -21,7 +21,7 @@
 
 import { readFileSync } from 'fs';
 import { join } from 'path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   artifactLinkTarget,
@@ -44,6 +44,12 @@ function file(path: string, extra: Partial<ArtifactFile> = {}): ArtifactFile {
 
 function remote(sourceUrl: string, fetchStatus = 'ok', path = REMOTE): ArtifactFile {
   return file(path, { origin: 'remote', sourceUrl, fetchStatus });
+}
+
+function inertFragment(htmlText: string): DocumentFragment {
+  const tpl = document.createElement('template');
+  tpl.innerHTML = htmlText;
+  return tpl.content;
 }
 
 function imgs(htmlText: string): Element[] {
@@ -125,12 +131,14 @@ describe('rewriteImages', () => {
 
   it('points images at the version files with stream=1, and replaces the rest', () => {
     const out = rewriteImages(
-      '<p><img src="img/a.png" alt="a" srcset="https://evil.example/x.png 2x">' +
-        '<img src="https://h.example/ok.png" alt="ok">' +
-        '<img src="https://h.example/bad.png" alt="bad">' +
-        '<img src="https://h.example/none.png" alt="none">' +
-        '<img src="/api/v1/agents" alt="rooted">' +
-        '<img src="data:image/png;base64,AA==" alt="d"></p>',
+      inertFragment(
+        '<p><img src="img/a.png" alt="a" srcset="https://evil.example/x.png 2x">' +
+          '<img src="https://h.example/ok.png" alt="ok">' +
+          '<img src="https://h.example/bad.png" alt="bad">' +
+          '<img src="https://h.example/none.png" alt="none">' +
+          '<img src="/api/v1/agents" alt="rooted">' +
+          '<img src="data:image/png;base64,AA==" alt="d"></p>'
+      ),
       ctx
     );
     const els = imgs(out);
@@ -152,7 +160,9 @@ describe('rewriteImages', () => {
   it('points relative links at version files and disarms the others', () => {
     const tpl = document.createElement('template');
     tpl.innerHTML = rewriteImages(
-      '<a href="other.md">o</a><a href="nope.md">n</a><a href="https://x.example/">x</a><a href="#s">s</a>',
+      inertFragment(
+        '<a href="other.md">o</a><a href="nope.md">n</a><a href="https://x.example/">x</a><a href="#s">s</a>'
+      ),
       ctx
     );
     const links = Array.from(tpl.content.querySelectorAll('a'));
@@ -162,6 +172,27 @@ describe('rewriteImages', () => {
     expect(links[1].hasAttribute('href')).toBe(false);
     expect(links[2].getAttribute('href')).toBe('https://x.example/');
     expect(links[3].hasAttribute('href')).toBe(false);
+  });
+
+  it('rewrites an inert fragment from renderInertFragment without adopting into document', async () => {
+    const renderer = await getMarkdownRenderer();
+    const adoptSpy = vi.spyOn(document, 'adoptNode');
+    try {
+      const fragment = renderer.renderInertFragment(
+        '![a](img/a.png) ![none](https://h.example/none.png) [other](other.md)'
+      );
+      const out = rewriteImages(fragment, ctx);
+      expect(adoptSpy).not.toHaveBeenCalled();
+      const els = imgs(out);
+      expect(els[0].getAttribute('src')).toBe(
+        `/api/v1/artifacts/${ID}/versions/2/files/docs/img/a.png?stream=1`
+      );
+      expect(els[1].className).toBe('image-placeholder not-fetched');
+      expect(els[1].textContent).toBe('Image not fetched: none');
+      expect(out).toContain(`href="/api/v1/artifacts/${ID}/versions/2/files/docs/other.md"`);
+    } finally {
+      adoptSpy.mockRestore();
+    }
   });
 });
 
@@ -224,7 +255,9 @@ describe('artifactLinkTarget (shared by the preview and the review editor)', () 
   it('the preview shows tel: and ftp: links and fragments as text, and keeps https', () => {
     const tpl = document.createElement('template');
     tpl.innerHTML = rewriteImages(
-      '<a href="tel:+15551234">t</a><a href="ftp://h.example/f">f</a><a href="#s">s</a><a href="https://x.example/">x</a>',
+      inertFragment(
+        '<a href="tel:+15551234">t</a><a href="ftp://h.example/f">f</a><a href="#s">s</a><a href="https://x.example/">x</a>'
+      ),
       ctx
     );
     const links = Array.from(tpl.content.querySelectorAll('a'));
@@ -236,7 +269,10 @@ describe('artifactLinkTarget (shared by the preview and the review editor)', () 
     ]);
   });
   it('the preview keeps any data image (the review editor shows raster types only, on purpose)', () => {
-    const out = rewriteImages('<img src="data:image/svg+xml;base64,PHN2Zy8+" alt="s">', ctx);
+    const out = rewriteImages(
+      inertFragment('<img src="data:image/svg+xml;base64,PHN2Zy8+" alt="s">'),
+      ctx
+    );
     expect(imgs(out)[0].getAttribute('src')).toBe('data:image/svg+xml;base64,PHN2Zy8+');
   });
 });
@@ -252,6 +288,44 @@ describe('previewDocument', () => {
   it('allows images from the hub only and never scripts', () => {
     expect(PREVIEW_CSP).toBe("default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'");
     expect(PREVIEW_SANDBOX.split(' ')).not.toContain('allow-scripts');
+  });
+  it('applies custom dark-mode review and error theme tokens to CriticMarkup and failed image placeholders', () => {
+    const doc = previewDocument('<mark class="critic-hl">hi</mark>', {
+      reviewHlBg: '#713f12',
+      reviewInsBg: '#14532d',
+      reviewInsText: '#bbf7d0',
+      reviewDelBg: '#7f1d1d',
+      reviewDelText: '#fecaca',
+      reviewNoteBlockText: '#e1d5ff',
+      reviewNoteBlockBg: '#3b1c66',
+      reviewNoteLine: '#a78bfa',
+      errorBg: 'rgba(239, 68, 68, 0.15)',
+      errorText: '#fca5a5',
+      errorBorder: 'rgba(248, 113, 113, 0.4)',
+    });
+    expect(doc).toContain('mark.critic-hl{background:#713f12;color:inherit}');
+    expect(doc).toContain(
+      'ins.critic-ins{color:#bbf7d0;background:#14532d;text-decoration:underline}'
+    );
+    expect(doc).toContain(
+      'del.critic-del{color:#fecaca;background:#7f1d1d;text-decoration:line-through}'
+    );
+    expect(doc).toContain('color:#e1d5ff;background:#3b1c66;border-left:3px solid #a78bfa');
+    expect(doc).toContain(
+      '.image-placeholder.failed{border-color:rgba(248, 113, 113, 0.4);color:#fca5a5;background:rgba(239, 68, 68, 0.15)}'
+    );
+  });
+  it('forwards radius tokens and rejects unsafe radius values', () => {
+    const square = previewDocument('<pre><code>x</code></pre>', { radiusSm: '0', radius: '0' });
+    expect(square).toContain('border-radius:0;border:1px solid');
+    expect(square).toContain('pre{background:#f8fafc;border:1px solid #e2e8f0;border-radius:0;');
+    const injected = previewDocument('<pre><code>x</code></pre>', {
+      radiusSm: '0;}</style><script>',
+      radius: '12px',
+    });
+    expect(injected).not.toContain('<script>');
+    expect(injected).toContain('border-radius:0.25rem;border:1px solid');
+    expect(injected).toContain('border-radius:12px;padding:1rem');
   });
 });
 
@@ -284,14 +358,14 @@ describe('remote image URL forms shared with the hub', () => {
         entryPath: 'index.md',
         files: [file('index.md'), remote(c.want)],
       };
-      let htmlText: string;
+      let fragment: DocumentFragment;
       if (c.kind === 'markdown') {
         const renderer = await getMarkdownRenderer();
-        htmlText = renderer.render(`![x](${c.raw})`);
+        fragment = renderer.renderInertFragment(`![x](${c.raw})`);
       } else {
-        htmlText = `<img alt="x" src="${c.raw}">`;
+        fragment = inertFragment(`<img alt="x" src="${c.raw}">`);
       }
-      const [el] = imgs(rewriteImages(htmlText, ctx));
+      const [el] = imgs(rewriteImages(fragment, ctx));
       expect(el.getAttribute('src')).toBe(
         `/api/v1/artifacts/${ID}/versions/1/files/${REMOTE}?stream=1`
       );

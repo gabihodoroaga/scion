@@ -35,6 +35,8 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/agenthome"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/config"
+	"github.com/GoogleCloudPlatform/scion/pkg/envpolicy"
+	"github.com/GoogleCloudPlatform/scion/pkg/scionfs"
 	"github.com/GoogleCloudPlatform/scion/pkg/util/fsutil"
 )
 
@@ -1162,12 +1164,27 @@ func prepareScionLayout(ctx context.Context, rootDir, slug string, cfg RunConfig
 		workspace: filepath.Join(rootDir, "agents", slug, "workspace"),
 	}
 
-	// Create agent home and workspace directories.
-	for _, d := range []string{p.agentHome, p.workspace} {
-		if err := os.MkdirAll(d, 0755); err != nil {
-			return p, fmt.Errorf("mkdir %s: %w", d, err)
-		}
+	// Create agent home and workspace directories through pinned no-follow
+	// handles rooted at rootDir so pre-existing symlinks under rootDir are
+	// never followed. Use raw slash concatenation rather than path.Join so
+	// scionfs validates every component without prior lexical cleaning.
+	if err := os.MkdirAll(rootDir, 0755); err != nil {
+		return p, fmt.Errorf("mkdir %s: %w", rootDir, err)
 	}
+	homeDirHandle, err := scionfs.OpenCreate(rootDir, "agents/"+slug+"/home", 0755, scionfs.Options{})
+	if err != nil {
+		return p, fmt.Errorf("mkdir %s: %w", p.agentHome, err)
+	}
+	_ = homeDirHandle.Close()
+
+	wsDirHandle, err := scionfs.OpenCreate(rootDir, "agents/"+slug+"/workspace", 0755, scionfs.Options{
+		Policy:       scionfs.PolicyProjectReadOnly,
+		ExplicitMode: true,
+	})
+	if err != nil {
+		return p, fmt.Errorf("mkdir %s: %w", p.workspace, err)
+	}
+	defer func() { _ = wsDirHandle.Close() }()
 
 	// Relocate agent home to /scion and symlink back for broker readback.
 	// The broker provisions agent-info.json etc. at config.HomeDir. The
@@ -1223,30 +1240,37 @@ func prepareScionLayout(ctx context.Context, rootDir, slug string, cfg RunConfig
 		if err != nil {
 			return p, err
 		}
-		if copyErr := copyDirContents(resolvedWorkspace, p.workspace); copyErr != nil {
-			// Non-fatal: agent can still read via rootfs; writes go to /scion.
-			runtimeLog().Debug("workspace content not copied to /scion",
-				"workspace", resolvedWorkspace, "scionWorkspace", p.workspace, "error", copyErr)
+		if resolvedWorkspace != p.workspace && resolvedWorkspace != rootDir && !strings.HasPrefix(resolvedWorkspace, rootDir+string(filepath.Separator)) {
+			if copyErr := copyDirContentsToDir(resolvedWorkspace, wsDirHandle, sandboxWorkspaceCopyMaxFileBytes, sandboxWorkspaceCopyMaxTotalBytes); copyErr != nil {
+				if errors.Is(copyErr, errSourceWorkspaceNotExist) {
+					// Non-fatal when the source workspace directory does not exist yet.
+					runtimeLog().Debug("workspace content not copied to /scion",
+						"workspace", resolvedWorkspace, "scionWorkspace", p.workspace, "error", copyErr)
+				} else {
+					return p, fmt.Errorf("copy workspace contents to %s: %w", p.workspace, copyErr)
+				}
+			}
 		}
 	}
 
 	// Create shared dirs under /scion/shared/<name>.
 	for _, sd := range cfg.SharedDirs {
-		sdPath := filepath.Join(rootDir, "shared", sd.Name)
-		if err := os.MkdirAll(sdPath, 0755); err != nil {
+		sdHandle, sdErr := scionfs.OpenCreate(rootDir, "shared/"+sd.Name, 0755, scionfs.Options{})
+		if sdErr != nil {
 			runtimeLog().Warn("failed to create shared dir in /scion layout",
-				"name", sd.Name, "error", err)
+				"name", sd.Name, "error", sdErr)
+		} else {
+			_ = sdHandle.Close()
 		}
 		// When InWorkspace is true, the mount destination is
 		// <workspace>/.scion-volumes/<name> inside the sandbox. The
 		// workspace bind mount maps p.workspace → /workspace, so create
-		// the .scion-volumes/<name> subdirectory on the host side to
-		// ensure the bind mount destination exists.
+		// the .scion-volumes/<name> subdirectory through the pinned
+		// workspace handle without following symlinks.
 		if sd.InWorkspace {
-			iwPath := filepath.Join(p.workspace, ".scion-volumes", sd.Name)
-			if err := os.MkdirAll(iwPath, 0755); err != nil {
+			if err := wsDirHandle.MkdirAll(".scion-volumes/"+sd.Name, 0755); err != nil {
 				runtimeLog().Warn("failed to create in-workspace shared dir",
-					"name", sd.Name, "path", iwPath, "error", err)
+					"name", sd.Name, "path", filepath.Join(p.workspace, ".scion-volumes", sd.Name), "error", err)
 			}
 		}
 	}
@@ -1371,31 +1395,127 @@ func copySandboxAuthFiles(agentHome string, files []api.FileMapping) {
 	}
 }
 
-// copyDirContents copies files from src to dst (non-recursive, best-effort).
+const (
+	// sandboxWorkspaceCopyMaxFileBytes caps the size of any single regular file
+	// copied into the sandbox workspace layout (4 MiB, matching
+	// scionfs.DefaultMaxReadBytes).
+	sandboxWorkspaceCopyMaxFileBytes int64 = scionfs.DefaultMaxReadBytes
+
+	// sandboxWorkspaceCopyMaxTotalBytes caps the cumulative bytes copied across
+	// all files in a single sandbox workspace copy pass (64 MiB, matching
+	// cloudRunHomeMaxBytes).
+	sandboxWorkspaceCopyMaxTotalBytes int64 = 64 << 20
+)
+
+var errSourceWorkspaceNotExist = errors.New("source workspace directory does not exist")
+
+// copyDirContents copies top-level regular files from src to dst through
+// pinned no-follow directory handles, refusing symbolic links, special files,
+// and hard links on both sides and enforcing per-file and total byte limits.
 func copyDirContents(src, dst string) error {
-	entries, err := os.ReadDir(src)
+	return copyDirContentsWithLimits(src, dst, sandboxWorkspaceCopyMaxFileBytes, sandboxWorkspaceCopyMaxTotalBytes)
+}
+
+func copyDirContentsWithLimits(src, dst string, maxFileBytes, maxTotalBytes int64) error {
+	dstDir, err := scionfs.Open(dst, scionfs.Options{
+		Policy:       scionfs.PolicyProjectReadOnly,
+		ExplicitMode: true,
+	})
 	if err != nil {
-		return err
+		return fmt.Errorf("open destination workspace %s: %w", dst, err)
 	}
+	defer func() { _ = dstDir.Close() }()
+
+	return copyDirContentsToDir(src, dstDir, maxFileBytes, maxTotalBytes)
+}
+
+func copyDirContentsToDir(src string, dstDir *scionfs.Dir, maxFileBytes, maxTotalBytes int64) error {
+	if maxFileBytes <= 0 {
+		maxFileBytes = sandboxWorkspaceCopyMaxFileBytes
+	}
+	if maxTotalBytes <= 0 {
+		maxTotalBytes = sandboxWorkspaceCopyMaxTotalBytes
+	}
+
+	srcDir, err := scionfs.Open(src, scionfs.Options{
+		Policy:       scionfs.PolicyProjectReadOnly,
+		MaxReadBytes: maxFileBytes,
+	})
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("open source workspace %s: %w: %w", src, errSourceWorkspaceNotExist, err)
+		}
+		return fmt.Errorf("open source workspace %s: %w", src, err)
+	}
+	defer func() { _ = srcDir.Close() }()
+
+	entries, err := srcDir.ReadDir(".")
+	if err != nil {
+		return fmt.Errorf("read source workspace %s: %w", src, err)
+	}
+
+	var totalBytes int64
 	for _, entry := range entries {
-		srcPath := filepath.Join(src, entry.Name())
-		dstPath := filepath.Join(dst, entry.Name())
+		name := entry.Name()
 		if entry.IsDir() {
-			// Shallow: skip subdirectories for now.
+			// Shallow copy: skip subdirectories.
 			continue
 		}
-		data, err := os.ReadFile(srcPath)
+		if scionfs.IsSymlinkOrReparse(entry.Type()) {
+			return fmt.Errorf("workspace entry %q: %w", name, scionfs.ErrSymlink)
+		}
+
+		data, perm, err := readWorkspaceCopyFile(srcDir, name, maxFileBytes, maxTotalBytes, totalBytes)
 		if err != nil {
-			continue
+			return fmt.Errorf("read workspace entry %q: %w", name, err)
 		}
-		info, _ := entry.Info()
-		perm := fs.FileMode(0644)
-		if info != nil {
-			perm = info.Mode().Perm()
+		totalBytes += int64(len(data))
+
+		if err := dstDir.WriteFileAtomic(name, data, perm); err != nil {
+			return fmt.Errorf("write workspace entry %q: %w", name, err)
 		}
-		_ = os.WriteFile(dstPath, data, perm)
 	}
 	return nil
+}
+
+func readWorkspaceCopyFile(srcDir *scionfs.Dir, name string, maxFileBytes, maxTotalBytes, totalSoFar int64) ([]byte, fs.FileMode, error) {
+	f, info, err := srcDir.OpenRead(name)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = f.Close() }()
+
+	remaining := maxTotalBytes - totalSoFar
+	if remaining < 0 {
+		remaining = 0
+	}
+	if info.Size() > remaining {
+		return nil, 0, fmt.Errorf("%w: total workspace copy exceeds %d bytes", scionfs.ErrTooLarge, maxTotalBytes)
+	}
+
+	readLimit := maxFileBytes
+	if remaining < readLimit {
+		readLimit = remaining
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, readLimit+1))
+	if err != nil {
+		return nil, 0, err
+	}
+	if int64(len(data)) > maxFileBytes {
+		return nil, 0, fmt.Errorf("%w: %s exceeds per-file limit of %d bytes", scionfs.ErrTooLarge, name, maxFileBytes)
+	}
+	if int64(len(data)) > remaining {
+		return nil, 0, fmt.Errorf("%w: total workspace copy exceeds %d bytes", scionfs.ErrTooLarge, maxTotalBytes)
+	}
+
+	// Strip group- and world-writable bits so ExplicitMode does not bypass
+	// process umask when copying permissive source files.
+	perm := info.Mode().Perm() &^ 0o022
+	if perm == 0 {
+		perm = 0o644
+	}
+	return data, perm, nil
 }
 
 // -----------------------------------------------------------------------
@@ -1467,17 +1587,29 @@ func checkSandboxMountSources(paths scionPaths, sharedDirs []api.SharedDir) erro
 // envFor builds the environment variable map for a sandbox agent.
 // Env vars are passed via repeatable --env flags (confirmed by AC-0 retest).
 func envFor(cfg RunConfig, paths scionPaths) map[string]string {
+	env, _ := envForTracked(cfg, paths, nil)
+	return env
+}
+
+func envForTracked(cfg RunConfig, paths scionPaths, withheld *hookWithheldTracker) (map[string]string, *hookWithheldTracker) {
+	if withheld == nil {
+		withheld = newHookWithheldTracker(cfg)
+	}
 	env := make(map[string]string)
+	setEnv := func(k, v string, isWithheld bool) {
+		env[k] = v
+		withheld.Record(k, isWithheld)
+	}
 
 	// PATH is empty inside the sandbox (AC-0 retest finding). Set a
 	// reasonable default so the harness and its children can find binaries.
-	env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	setEnv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", false)
 
 	// Parse broker-provided env vars.
 	for _, e := range cfg.Env {
 		parts := strings.SplitN(e, "=", 2)
 		if len(parts) == 2 {
-			env[parts[0]] = parts[1]
+			setEnv(parts[0], parts[1], withheld.IsConfigHC(parts[0]))
 		}
 	}
 
@@ -1490,7 +1622,7 @@ func envFor(cfg RunConfig, paths scionPaths) map[string]string {
 	// this.
 	if cfg.Harness != nil {
 		for k, v := range cfg.Harness.GetEnv(cfg.Name, sandboxAgentHome, cfg.UnixUsername) {
-			env[k] = v
+			setEnv(k, v, isHarnessTemplateEnvKey(k))
 		}
 	}
 
@@ -1501,10 +1633,10 @@ func envFor(cfg RunConfig, paths scionPaths) map[string]string {
 
 	// Project identity.
 	if cfg.Project != "" {
-		env["SCION_PROJECT"] = cfg.Project
+		setEnv("SCION_PROJECT", cfg.Project, false)
 	}
 	if cfg.ProjectID != "" {
-		env["SCION_PROJECT_ID"] = cfg.ProjectID
+		setEnv("SCION_PROJECT_ID", cfg.ProjectID, false)
 	}
 
 	// Workspace path: tell sciontool init where the writable workspace is
@@ -1513,11 +1645,11 @@ func envFor(cfg RunConfig, paths scionPaths) map[string]string {
 	// Without this, sciontool init defaults to /workspace which is correct,
 	// but setting it explicitly documents the contract and insulates against
 	// any future change to the default.
-	env["SCION_WORKSPACE_PATH"] = sandboxWorkspace
+	setEnv("SCION_WORKSPACE_PATH", sandboxWorkspace, false)
 
 	// Workspace backend.
 	if cfg.WorkspaceBackendName != "" {
-		env["SCION_WORKSPACE_BACKEND"] = cfg.WorkspaceBackendName
+		setEnv("SCION_WORKSPACE_BACKEND", cfg.WorkspaceBackendName, false)
 	}
 
 	// Host UID/GID for container user synchronisation.
@@ -1532,8 +1664,8 @@ func envFor(cfg RunConfig, paths scionPaths) map[string]string {
 	// image-build/scion-base/Dockerfile). Pass that UID/GID so that
 	// sciontool init drops privileges to the scion user inside the
 	// sandbox, regardless of the launcher's own UID.
-	env["SCION_HOST_UID"] = strconv.Itoa(sandboxUID)
-	env["SCION_HOST_GID"] = strconv.Itoa(sandboxGID)
+	setEnv("SCION_HOST_UID", strconv.Itoa(sandboxUID), false)
+	setEnv("SCION_HOST_GID", strconv.Itoa(sandboxGID), false)
 
 	// Set HOME, USER and LOGNAME explicitly for the sandbox.
 	// supervisor.go:113 only sets HOME when (UID > 0 || Rootless). On
@@ -1542,11 +1674,56 @@ func envFor(cfg RunConfig, paths scionPaths) map[string]string {
 	// HOME, so the pane-exited hook in the template home is never found.
 	// Setting HOME here ensures the sandbox-mounted agent home at
 	// sandboxAgentHome is used regardless of supervisor behaviour.
-	env["HOME"] = sandboxAgentHome
-	env["USER"] = "scion"
-	env["LOGNAME"] = "scion"
+	setEnv("HOME", sandboxAgentHome, false)
+	setEnv("USER", "scion", false)
+	setEnv("LOGNAME", "scion", false)
 
-	return env
+	return env, withheld
+}
+
+// assembleSandboxEnv builds the complete sandbox container environment and its
+// authoritative hook-withheld marker in one pass, shared by Run and tests so
+// emission and provenance cannot drift.
+func assembleSandboxEnv(cfg RunConfig, paths scionPaths, secretKeys []string) (env map[string]string, withheldMarker string) {
+	env, withheld := envForTracked(cfg, paths, nil)
+
+	// Apply resolved auth env vars (mirrors Docker path at common.go
+	// applyResolvedAuth). Without this, auth env vars like
+	// GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION do not reach the
+	// sandbox process.
+	if cfg.ResolvedAuth != nil {
+		for k, v := range cfg.ResolvedAuth.EnvVars {
+			env[k] = v
+			withheld.Record(k, false)
+		}
+	}
+
+	// Env-type secrets win over harness, auth and synthesised env, as in
+	// Docker, except sandboxRuntimeEnvKeys. Keys from the caller's cfg.Env
+	// still win over secrets.
+	applySecretEnvOverrides(env, cfg.Env, secretKeys)
+	for _, k := range secretKeys {
+		if _, ok := env[k]; ok {
+			withheld.Record(k, false)
+		}
+	}
+
+	// The template env fallback (ptone/scion#4524) is the LAST env step:
+	// only keys no source above set, never a suppressed key.
+	emitted := make(map[string]bool, len(env))
+	for k := range env {
+		emitted[k] = true
+	}
+	for _, e := range FallbackEnvEntries(cfg.FallbackEnv, cfg.SuppressedFallbackKeys, emitted) {
+		k, v, _ := strings.Cut(e, "=")
+		env[k] = v
+		withheld.Record(k, false)
+	}
+
+	// A reserved name never reaches the sandbox, whatever its source.
+	dropReservedAgentEnv(env)
+	withheld.DeleteReserved()
+	return env, withheld.Marker()
 }
 
 // envArgs converts an env map to a sorted list of KEY=VALUE strings
@@ -1592,7 +1769,7 @@ func buildEntrypoint(cfg RunConfig) ([]string, error) {
 	// tmuxAgentWindowCmd for the pattern). Use absolute path for sh —
 	// this runs as a tmux window command where PATH is available, but
 	// absolute paths are used throughout buildEntrypoint for consistency.
-	agentWindowCmd := tmuxAgentWindowCmd("/bin/sh", cmdLine)
+	agentWindowCmd := tmuxAgentWindowCmdForConfig("/bin/sh", cmdLine, cfg)
 
 	// Build tmux command (buildTmuxStartCmd, adapted for sandbox via
 	// tmuxPollSession).
@@ -2211,6 +2388,12 @@ var sandboxLaunchReturnedHook func(name string)
 var sandboxAfterLaunchHook func(name string)
 
 func (r *CloudRunSandboxRuntime) Run(ctx context.Context, cfg RunConfig) (string, error) {
+	// Project SSH git keys cannot be delivered strictly in-memory on
+	// cloudrun-sandbox (no tmpfs volume; env is passed via CLI flags).
+	// Fail fast with a typed failure before locking, state writes, or launch.
+	if hasGitSSH(cfg.GitSSH) {
+		return "", newGitSSHUnsupportedByRuntimeFailure("cloudrun-sandbox")
+	}
 	slug := sanitizeSandboxName(cfg.Name)
 	runID := cfg.Labels[api.LabelRunID]
 
@@ -2310,18 +2493,9 @@ func (r *CloudRunSandboxRuntime) Run(ctx context.Context, cfg RunConfig) (string
 	}
 	// ENOENT is the normal case for first-ever run: offset stays 0.
 
-	// Build environment.
-	env := envFor(cfg, paths)
-
-	// Apply resolved auth env vars and files (mirrors Docker path at
-	// common.go applyResolvedAuth). Without this, auth env vars like
-	// GOOGLE_CLOUD_PROJECT and GOOGLE_CLOUD_LOCATION do not reach the
-	// sandbox process.
+	// Build environment and its authoritative hook-withheld marker in one pass.
+	env, withheldMarker := assembleSandboxEnv(cfg, paths, secretKeys)
 	if cfg.ResolvedAuth != nil {
-		for k, v := range cfg.ResolvedAuth.EnvVars {
-			env[k] = v
-		}
-
 		// Copy auth files into the agent home directory on the host side.
 		// paths.agentHome is bind-mounted into the sandbox at
 		// sandboxAgentHome (/home/scion), so files placed here are visible
@@ -2338,11 +2512,6 @@ func (r *CloudRunSandboxRuntime) Run(ctx context.Context, cfg RunConfig) (string
 		// written through, and a linked directory component is refused.
 		copySandboxAuthFiles(paths.agentHome, cfg.ResolvedAuth.Files)
 	}
-
-	// Env-type secrets win over harness, auth and synthesised env, as in
-	// Docker, except sandboxRuntimeEnvKeys. Keys from the caller's cfg.Env
-	// still win over secrets.
-	applySecretEnvOverrides(env, cfg.Env, secretKeys)
 
 	// Build entrypoint command.
 	entrypoint, err := buildEntrypoint(cfg)
@@ -2371,22 +2540,14 @@ func (r *CloudRunSandboxRuntime) Run(ctx context.Context, cfg RunConfig) (string
 		args = append(args, "--mount", m)
 	}
 
-	// The template env fallback (ptone/scion#4524) is the LAST env step:
-	// only keys no source above set, never a suppressed key.
-	emitted := make(map[string]bool, len(env))
-	for k := range env {
-		emitted[k] = true
-	}
-	for _, e := range FallbackEnvEntries(cfg.FallbackEnv, cfg.SuppressedFallbackKeys, emitted) {
-		k, v, _ := strings.Cut(e, "=")
-		env[k] = v
-	}
-
-	// A reserved name never reaches the sandbox, whatever its source.
-	dropReservedAgentEnv(env)
 	// Environment variables via --env flags (repeatable, confirmed by AC-0 retest).
 	for _, e := range envArgs(env) {
 		args = append(args, "--env", e)
+	}
+	// Emit the runtime-owned hook-withheld marker last, derived directly from
+	// the winning provenance of the entries emitted above.
+	if withheldMarker != "" {
+		args = append(args, "--env", envpolicy.HookWithheldEnvVar+"="+withheldMarker)
 	}
 
 	args = append(args, "--")
@@ -2408,12 +2569,21 @@ func (r *CloudRunSandboxRuntime) Run(ctx context.Context, cfg RunConfig) (string
 	// find. If it cannot be written, nothing is launched.
 	startedAt := sandboxNow()
 	until := startingUntil(ctx, startedAt)
+	entryLabels := cfg.Labels
+	if !cfg.RunDeadline.IsZero() {
+		cloned := make(map[string]string, len(cfg.Labels)+1)
+		for k, v := range cfg.Labels {
+			cloned[k] = v
+		}
+		cloned[api.LabelRunDeadline] = cfg.RunDeadline.UTC().Format(time.RFC3339)
+		entryLabels = cloned
+	}
 	entry := &sandboxStateEntry{
 		SandboxName:   slug,
 		AgentID:       cfg.Name,
 		ProjectID:     cfg.ProjectID,
 		Project:       cfg.Project,
-		Labels:        cfg.Labels,
+		Labels:        entryLabels,
 		Template:      cfg.Template,
 		HarnessConfig: labelValue(cfg.Labels, "scion.harness_config"),
 		CreatedAt:     startedAt,
@@ -3030,6 +3200,7 @@ func (r *CloudRunSandboxRuntime) List(ctx context.Context, labelFilter map[strin
 		// The state store tracks the real exit code internally (in sandboxStateEntry)
 		// so it is available when the above conditions are met.
 		agents = append(agents, api.AgentInfo{
+			ID:              entry.Labels[api.LabelAgentID],
 			ContainerID:     entry.SandboxName,
 			RunID:           entry.Labels[api.LabelRunID],
 			Name:            sandboxAgentName(entry),
@@ -3210,14 +3381,6 @@ func (r *CloudRunSandboxRuntime) RemoveImage(ctx context.Context, image string) 
 
 // PullImage is a no-op — the omni-image is already present.
 func (r *CloudRunSandboxRuntime) PullImage(ctx context.Context, image string) error {
-	return nil
-}
-
-// Sync is a no-op — the filesystem is shared via bind mounts. The
-// sandbox uses --rootfs / (the launcher's filesystem) and the /scion
-// bind mount makes writes visible to both sides. There is nothing
-// additional to synchronise.
-func (r *CloudRunSandboxRuntime) Sync(ctx context.Context, id string, direction SyncDirection) error {
 	return nil
 }
 

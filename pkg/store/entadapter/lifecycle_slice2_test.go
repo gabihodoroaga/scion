@@ -256,16 +256,18 @@ func TestLifecycleStore2_LegacyRunlessReport(t *testing.T) {
 	assert.Equal(t, tc.CauseRunUncorrelated, evs[1].Cause, "no E path fired")
 }
 
-// TestLifecycleStore2_SameLaunchResume: two segments of one run, each
-// closed once; stopped -> running with the same run starts it again.
+// TestLifecycleStore2_SameLaunchResume: multiple segments of one run, each
+// closed once; resuming from suspended via a hub start write and restarting
+// from stopped via a heartbeat with the same run each open a new segment.
 func TestLifecycleStore2_SameLaunchResume(t *testing.T) {
 	f, a := newS2Fixture(t)
 	f.mint(a.ID, "R1")
 	f.startWrite(a.ID)
 	f.stopRecord(a.ID, "R1", "suspended")
-	f.heartbeat(a.ID, "running", "R1")
+	f.startWrite(a.ID)
 	f.stopRecord(a.ID, "R1", "stopped")
-	assert.Equal(t, "created@1[/1] started@2[R1/1] stopped@3(suspended)[R1/1] started@4[R1/1] stopped@5(stopped)[R1/1]",
+	f.heartbeat(a.ID, "running", "R1")
+	assert.Equal(t, "created@1[/1] started@2[R1/1] stopped@3(suspended)[R1/1] started@4[R1/1] stopped@5(stopped)[R1/1] started@6[R1/1]",
 		lcFull(f.events(a.ID)))
 }
 
@@ -476,10 +478,14 @@ func TestLifecycleStore2_ConfiguredOnlyFromResolution(t *testing.T) {
 func TestLifecycleStore2_SyncDispatchResult(t *testing.T) {
 	ctx := context.Background()
 	dispatch := func(f *lifecycleFixture, id string, r lifecycleevents.DispatchResult, phase string) {
-		f.update(lifecycleevents.WithDispatchResult(ctx, r), id, func(a *store.Agent) {
-			a.Phase = phase
+		dctx := lifecycleevents.WithDispatchResult(ctx, r)
+		f.update(dctx, id, func(a *store.Agent) {
 			a.AppliedConfig = &store.AgentAppliedConfig{Model: "resolved"}
 		})
+		require.NoError(t, f.cs.UpdateAgentStatus(dctx, id, store.AgentStatusUpdate{
+			Phase:      phase,
+			StartWrite: true,
+		}))
 	}
 	f, a := newS2Fixture(t)
 	f.mint(a.ID, "R1")
@@ -634,8 +640,8 @@ func TestLifecycleStore2_UpdateAgentInTxObservedOnce(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		got.DeletedAt = time.Time{}
-		return tx.UpdateAgent(ctx, got)
+		_, err = tx.RestoreAgent(ctx, got.ID, got.StateVersion)
+		return err
 	}))
 	assert.Equal(t, "created@1[/1] deleted@2(soft)[/1] restored@3[/1]", lcFull(f.events(a.ID)))
 }
@@ -653,14 +659,14 @@ func TestLifecycleStore2_FinalizeHookObservedWrite(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		got.Message = "finalized"
-		return tx.UpdateAgent(ctx, got)
+		_, err = tx.RestoreAgent(ctx, got.ID, got.StateVersion)
+		return err
 	}
 	n, err := f.cs.FinalizeAgentDeletion(ctx, a.ID, store.DeletionPredicate{}, store.DeletionFinalizeSoft,
 		store.DeletionFields{DeletedAt: &now}, hook)
 	require.NoError(t, err)
 	require.Equal(t, 1, n)
-	assert.Equal(t, "created@1[/1] deleted@2(soft)[/1]", lcFull(f.events(a.ID)))
+	assert.Equal(t, "created@1[/1] deleted@2(soft)[/1] restored@3[/1]", lcFull(f.events(a.ID)))
 	assert.Zero(t, f.counters.Get(telemetryemit.MetricResyncs, tc.CauseUnobservedChange))
 }
 
@@ -915,16 +921,16 @@ func TestLifecycleStore2_ReincarnationFailsAfterMint(t *testing.T) {
 	_, err = f.cs.ClaimAgentReincarnation(ctx, a.ID, cur.StateVersion, time.Now())
 	require.NoError(t, err)
 	f.update(lifecycleevents.WithConfigResolution(ctx), a.ID, func(a *store.Agent) {
-		a.Phase = "starting"
 		a.ReincarnationState = store.ReincarnationStatePending
 		a.AppliedConfig = &store.AgentAppliedConfig{Model: "next"}
 	})
+	require.NoError(t, f.cs.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{Phase: "starting"}))
 	f.mint(a.ID, "R2")
 	f.update(ctx, a.ID, func(a *store.Agent) {
-		a.Phase = "error"
 		a.ReincarnationState = store.ReincarnationStateFailed
 		a.AppliedConfig = nil
 	})
+	require.NoError(t, f.cs.UpdateAgentStatus(ctx, a.ID, store.AgentStatusUpdate{Phase: "error"}))
 	assert.Equal(t, "created@1[/1] started@2[R1/1] configured@3[/2] stopped@4(superseded)[R1/1] metadata_changed@5[R2/1] launch_failed@6(launch_error)[/1]",
 		lcFull(f.events(a.ID)))
 }

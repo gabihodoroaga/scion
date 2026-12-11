@@ -128,7 +128,6 @@ func newCrossNodeFixture(t *testing.T, ownerErr error, signalOwner bool) *crossN
 	}
 	owner.SetDispatcher(disp)
 	owner.execDispatch = owner.executeDispatch
-	owner.deliverMsg = owner.deliverMessage
 
 	requester := NewHTTPAgentDispatcherWithClient(cs, &deferredTestClient{localBroker: "local-broker"}, false, slog.Default())
 	var bus CommandBus = NoopCommandBus{}
@@ -158,7 +157,7 @@ func (d *lifecycleTestDispatcher) DispatchAgentProvision(context.Context, *store
 	return nil
 }
 
-func (d *lifecycleTestDispatcher) DispatchAgentReprovision(context.Context, *store.Agent) error {
+func (d *lifecycleTestDispatcher) DispatchAgentReprovision(context.Context, *store.Agent, ReprovisionOptions) error {
 	return nil
 }
 func (d *lifecycleTestDispatcher) DispatchAgentStart(_ context.Context, _ *store.Agent, task string, _ bool) error {

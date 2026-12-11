@@ -121,7 +121,7 @@ func (snapshot renderSnapshot) slogAttrs() ([]slog.Attr, error) {
 }
 
 func requestSlogValue(request *RequestRef) slog.Value {
-	attrs := make([]slog.Attr, 0, 4)
+	attrs := make([]slog.Attr, 0, 5)
 	if request.ID != "" {
 		attrs = append(attrs, slog.String("id", request.ID))
 	}
@@ -133,6 +133,9 @@ func requestSlogValue(request *RequestRef) slog.Value {
 	}
 	if request.Surface != "" {
 		attrs = append(attrs, slog.String("surface", request.Surface))
+	}
+	if request.Client != "" {
+		attrs = append(attrs, slog.String("client", request.Client))
 	}
 	return slog.GroupValue(attrs...)
 }
@@ -165,6 +168,9 @@ func credentialSlogValue(credential *serializedCredentialRef) slog.Value {
 			labels = append(labels, slog.String(key, credential.Labels[key]))
 		}
 		attrs = append(attrs, slog.Attr{Key: "labels", Value: slog.GroupValue(labels...)})
+	}
+	if credential.SessionMode != "" {
+		attrs = append(attrs, slog.String("session_mode", credential.SessionMode))
 	}
 	return slog.GroupValue(attrs...)
 }

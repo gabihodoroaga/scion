@@ -264,7 +264,29 @@ NO_RENDERED_SETTINGS=(existing-secret)
 #
 # 365 -> 366: grace-period gains the explicit-null arm (null deletes the key,
 # so it must fall back to 45, not int(nil) = 0). Summed, then read off a run.
-EXPECTED_TOTAL=366
+#
+# 366 -> 373 for the three Terraform hub-gke combination fixtures (ptone/scion#8425):
+#    +3  helm lint --strict across terraform-hub-gke, terraform-hub-gke-multi,
+#        and terraform-hub-gke-external
+#    +3  helm template + kubeconform -strict across the same three fixtures
+#        (7, 8, and 13 valid resources, 0 skipped)
+#    +1  relay_role rendered in Hub settings.yaml (and absent from relay
+#        settings.yaml) when relay.database.user differs from database.user
+# 373 -> 375 for ptone/scion#10106: assert the capped S_max default line
+# (= 8 (with defaults: 4 + 2 + 2)) and negative-assert uncapped max(4, NumCPU).
+# 375 -> 385 for ptone/scion#7079: shutdown_grace rendered from
+# terminationGracePeriodSeconds with a 10s margin (default 45 -> 35s, custom
+# 90 -> 80s, explicit null -> 35s, config.extra override -> 25s, hub.extraEnv
+# override -> omitted from settings.yaml, small grace 5 -> 1s, boundary grace
+# 10 -> 1s, full-manifest separate relay pod 45 -> 35s / 60 -> 50s,
+# relay.extraEnv SCION_SERVER_HUB_CONDUIT_SHUTDOWNGRACE override, and
+# assertRelayExtraEnv still rejecting other SCION_SERVER_HUB_CONDUIT_* vars).
+# 385 -> 384 for ptone/scion#11139 (Phase 2): removed hub.adminMode and
+# hub.maintenanceMessage (-2 shadow checks for SCION_SERVER_ADMIN_MODE and
+# SCION_SERVER_MAINTENANCE_MESSAGE, -1 extraEnv acceptance check for
+# SCION_SERVER_ADMIN_MODE, +2 rejection checks for hub.adminMode and
+# hub.maintenanceMessage).
+EXPECTED_TOTAL=384
 
 failures=0
 assertions=0
@@ -897,11 +919,10 @@ mapfile -t shadow_names < <(
 # it. The pod-name-default step below pins both halves of that.
 #
 # Vacuity guard, and the number is deliberate: HOME, KUBECONFIG,
-# SCION_SERVER_BASE_URL, SCION_REQUIRE_STABLE_SIGNING_KEY,
-# SCION_SERVER_ADMIN_MODE, SCION_SERVER_MAINTENANCE_MESSAGE, POD_NAMESPACE.
+# SCION_SERVER_BASE_URL, SCION_REQUIRE_STABLE_SIGNING_KEY, POD_NAMESPACE.
 # An extraction that silently returned two names would leave this whole step
 # reporting success on nothing.
-if [[ ${#shadow_names[@]} -lt 7 ]]; then
+if [[ ${#shadow_names[@]} -lt 5 ]]; then
   fail "only ${#shadow_names[@]} environment variable names were extracted from the rendered chart (${shadow_names[*]:-none}) - the shadow checks below would be testing almost nothing"
 else
   pass "extracted ${#shadow_names[@]} chart-set environment variables to check the guard against"
@@ -927,19 +948,20 @@ SHADOWTRY
     printf '          %s\n' "$(tr '\n' ' ' <<<"$out" | cut -c1-200)"
   fi
 done
-# The twin for the conditional half. When the chart does NOT emit
-# SCION_SERVER_ADMIN_MODE - hub.adminMode unset, which is the default - there is
-# nothing to shadow and the name must be accepted. This is what distinguishes a
-# derived list from a hardcoded one: a hardcoded list rejects it in both cases,
-# and the rejection in the second case is a refusal with nothing behind it.
-if "$HELM" template "$RELEASE" "$CHART_DIR" --namespace "$NAMESPACE" \
-    "${BASE[@]}" \
-    --set 'hub.extraEnv[0].name=SCION_SERVER_ADMIN_MODE' \
-    --set-string 'hub.extraEnv[0].value=true' >/dev/null 2>&1; then
-  pass "hub.extraEnv accepts SCION_SERVER_ADMIN_MODE when the chart emits no such variable"
-else
-  fail "hub.extraEnv rejected SCION_SERVER_ADMIN_MODE with hub.adminMode unset - the guard is matching a remembered name rather than what the chart actually emits"
-fi
+# Removed maintenance values: setting hub.adminMode or hub.maintenanceMessage
+# must fail chart rendering with a pointer to Admin → Maintenance in the Web UI.
+for removed_maint_key in "hub.adminMode=true" "hub.maintenanceMessage=down"; do
+  if out=$("$HELM" template "$RELEASE" "$CHART_DIR" --namespace "$NAMESPACE" \
+      "${BASE[@]}" \
+      --set-string "$removed_maint_key" 2>&1); then
+    fail "chart accepted removed key $removed_maint_key"
+  elif grep -qF "Admin → Maintenance" <<<"$out"; then
+    pass "chart rejects removed key $removed_maint_key with Web UI guidance"
+  else
+    fail "chart rejected $removed_maint_key without pointing to Admin → Maintenance"
+    printf '          %s\n' "$(tr '\n' ' ' <<<"$out" | cut -c1-200)"
+  fi
+done
 
 # --------------------------------------------------------------------------
 step "pod-name-default: POD_NAME comes from the pod unless hub.extraEnv sets it"
@@ -1019,6 +1041,94 @@ fi
 expect_render_failure "hub.terminationGracePeriodSeconds=0" \
   "hub.terminationGracePeriodSeconds: Must be greater than or equal to 1" \
   "${BASE[@]}" --set hub.terminationGracePeriodSeconds=0
+
+# server.hub.conduit.shutdown_grace derived from terminationGracePeriodSeconds
+# with a 10s margin (ptone/scion#7079), clamped to 1s when <= 10, and never
+# overriding an explicit user value in config.extra or hub.extraEnv.
+if [[ $(settings_block "$grace_default" | grep -cE '^      shutdown_grace: 35s$') -eq 1 ]]; then
+  pass "default render sets server.hub.conduit.shutdown_grace to 35s (45s - 10s margin)"
+else
+  fail "default render did not set server.hub.conduit.shutdown_grace: 35s in settings.yaml"
+fi
+if [[ $(settings_block "$grace_user" | grep -cE '^      shutdown_grace: 80s$') -eq 1 ]]; then
+  pass "hub.terminationGracePeriodSeconds=90 renders server.hub.conduit.shutdown_grace: 80s"
+else
+  fail "hub.terminationGracePeriodSeconds=90 did not render server.hub.conduit.shutdown_grace: 80s"
+fi
+if [[ $(settings_block "$grace_null" | grep -cE '^      shutdown_grace: 35s$') -eq 1 ]]; then
+  pass "hub.terminationGracePeriodSeconds=null renders server.hub.conduit.shutdown_grace: 35s (default fallback)"
+else
+  fail "hub.terminationGracePeriodSeconds=null did not fall back to shutdown_grace: 35s"
+fi
+grace_override="$WORK/grace-override.yaml"
+if "$HELM" template "$RELEASE" "$CHART_DIR" --namespace "$NAMESPACE" \
+    "${BASE[@]}" --set config.extra.server.hub.conduit.shutdown_grace=25s >"$grace_override" 2>>"$_tcerr" \
+    && [[ $(settings_block "$grace_override" | grep -cE '^      shutdown_grace: 25s$') -eq 1 ]] \
+    && [[ $(settings_block "$grace_override" | grep -cF 'shutdown_grace:') -eq 1 ]]; then
+  pass "explicit config.extra server.hub.conduit.shutdown_grace=25s is respected without collision"
+else
+  fail "explicit config.extra server.hub.conduit.shutdown_grace=25s was overridden or rejected"
+fi
+grace_env_override="$WORK/grace-env-override.yaml"
+if "$HELM" template "$RELEASE" "$CHART_DIR" --namespace "$NAMESPACE" \
+    "${BASE[@]}" \
+    --set 'hub.extraEnv[0].name=SCION_SERVER_HUB_CONDUIT_SHUTDOWNGRACE' \
+    --set 'hub.extraEnv[0].value=22s' >"$grace_env_override" 2>>"$_tcerr" \
+    && [[ $(settings_block "$grace_env_override" | grep -cF 'shutdown_grace:') -eq 0 ]]; then
+  pass "explicit SCION_SERVER_HUB_CONDUIT_SHUTDOWNGRACE in hub.extraEnv omits chart shutdown_grace from settings.yaml"
+else
+  fail "explicit SCION_SERVER_HUB_CONDUIT_SHUTDOWNGRACE in hub.extraEnv did not suppress chart shutdown_grace in settings.yaml"
+fi
+grace_small="$WORK/grace-small.yaml"
+if "$HELM" template "$RELEASE" "$CHART_DIR" --namespace "$NAMESPACE" \
+    "${BASE[@]}" --set hub.terminationGracePeriodSeconds=5 >"$grace_small" 2>>"$_tcerr" \
+    && [[ $(grep -cE '^      terminationGracePeriodSeconds: 5$' "$grace_small") -eq 1 ]] \
+    && [[ $(settings_block "$grace_small" | grep -cE '^      shutdown_grace: 1s$') -eq 1 ]]; then
+  pass "small hub.terminationGracePeriodSeconds=5 clamps server.hub.conduit.shutdown_grace to 1s"
+else
+  fail "small hub.terminationGracePeriodSeconds=5 did not render terminationGracePeriodSeconds: 5 and shutdown_grace: 1s"
+fi
+grace_boundary="$WORK/grace-boundary.yaml"
+if "$HELM" template "$RELEASE" "$CHART_DIR" --namespace "$NAMESPACE" \
+    "${BASE[@]}" --set hub.terminationGracePeriodSeconds=10 >"$grace_boundary" 2>>"$_tcerr" \
+    && [[ $(grep -cE '^      terminationGracePeriodSeconds: 10$' "$grace_boundary") -eq 1 ]] \
+    && [[ $(settings_block "$grace_boundary" | grep -cE '^      shutdown_grace: 1s$') -eq 1 ]]; then
+  pass "boundary hub.terminationGracePeriodSeconds=10 clamps server.hub.conduit.shutdown_grace to 1s"
+else
+  fail "boundary hub.terminationGracePeriodSeconds=10 did not render terminationGracePeriodSeconds: 10 and shutdown_grace: 1s"
+fi
+grace_relay_def="$WORK/grace-relay-default.yaml"
+grace_relay_60="$WORK/grace-relay-60.yaml"
+if "$HELM" template tfha-gke-h3 "$CHART_DIR" --namespace "$NAMESPACE" \
+    -f "$CHART_DIR/ci/values-terraform-hub-gke-external.yaml" >"$grace_relay_def" 2>>"$_tcerr" \
+    && "$HELM" template tfha-gke-h3 "$CHART_DIR" --namespace "$NAMESPACE" \
+    -f "$CHART_DIR/ci/values-terraform-hub-gke-external.yaml" \
+    --set relay.terminationGracePeriodSeconds=60 >"$grace_relay_60" 2>>"$_tcerr" \
+    && [[ $(awk '/^# Source: scion-hub\/templates\/relay-deployment\.yaml$/{p=1; next} /^---$/{p=0} p' "$grace_relay_def" | grep -cE '^      terminationGracePeriodSeconds: 45$') -eq 1 ]] \
+    && [[ $(awk '/^# Source: scion-hub\/templates\/relay-secret-settings\.yaml$/{p=1; next} /^---$/{p=0} p' "$grace_relay_def" | grep -cE '^          shutdown_grace: 35s$') -eq 1 ]] \
+    && [[ $(awk '/^# Source: scion-hub\/templates\/relay-deployment\.yaml$/{p=1; next} /^---$/{p=0} p' "$grace_relay_60" | grep -cE '^      terminationGracePeriodSeconds: 60$') -eq 1 ]] \
+    && [[ $(awk '/^# Source: scion-hub\/templates\/relay-secret-settings\.yaml$/{p=1; next} /^---$/{p=0} p' "$grace_relay_60" | grep -cE '^          shutdown_grace: 50s$') -eq 1 ]]; then
+  pass "separate relay full manifest renders terminationGracePeriodSeconds and shutdown_grace (45 -> 35s, 60 -> 50s)"
+else
+  fail "separate relay full manifest did not render matching terminationGracePeriodSeconds and shutdown_grace (45 -> 35s, 60 -> 50s)"
+fi
+grace_relay_env="$WORK/grace-relay-env-override.yaml"
+if "$HELM" template tfha-gke-h3 "$CHART_DIR" --namespace "$NAMESPACE" \
+    -f "$CHART_DIR/ci/values-terraform-hub-gke-external.yaml" \
+    --set 'relay.extraEnv[0].name=SCION_SERVER_HUB_CONDUIT_SHUTDOWNGRACE' \
+    --set 'relay.extraEnv[0].value=20s' >"$grace_relay_env" 2>>"$_tcerr" \
+    && [[ $(awk '/^# Source: scion-hub\/templates\/relay-deployment\.yaml$/{p=1; next} /^---$/{p=0} p' "$grace_relay_env" | grep -cE '^            - name: SCION_SERVER_HUB_CONDUIT_SHUTDOWNGRACE$') -eq 1 ]] \
+    && [[ $(awk '/^# Source: scion-hub\/templates\/relay-deployment\.yaml$/{p=1; next} /^---$/{p=0} p' "$grace_relay_env" | grep -cE '^              value: 20s$') -eq 1 ]] \
+    && [[ $(awk '/^# Source: scion-hub\/templates\/relay-secret-settings\.yaml$/{p=1; next} /^---$/{p=0} p' "$grace_relay_env" | grep -cF 'shutdown_grace:') -eq 0 ]]; then
+  pass "separate relay full manifest allows SCION_SERVER_HUB_CONDUIT_SHUTDOWNGRACE in relay.extraEnv and omits shutdown_grace from relay settings Secret"
+else
+  fail "separate relay full manifest failed or did not omit shutdown_grace when SCION_SERVER_HUB_CONDUIT_SHUTDOWNGRACE is set in relay.extraEnv"
+fi
+expect_render_failure "relay.extraEnv still rejects other SCION_SERVER_HUB_CONDUIT_* vars" \
+  "relay.extraEnv may not set SCION_SERVER_HUB_CONDUIT_PEERAUTH" \
+  -f "$CHART_DIR/ci/values-terraform-hub-gke-external.yaml" \
+  --set 'relay.extraEnv[0].name=SCION_SERVER_HUB_CONDUIT_PEERAUTH' \
+  --set 'relay.extraEnv[0].value=none'
 
 # --------------------------------------------------------------------------
 step "migration-rename-hazard: schema_version is present in every rendered settings.yaml"
@@ -1572,7 +1682,8 @@ for _want in \
   'YOU MUST SUPPLY THIS' \
   'WE HAVE NOT MEASURED S' \
   'pg_stat_activity' \
-  'S_max = 2 * max(4, NumCPU) + 2' \
+  'S_max = event_pool_max_conns + command_bus_max_conns + 2' \
+  '= 8  (with defaults: 4 + 2 + 2)' \
   'STRUCTURAL MAXIMUM' \
   ; do
   if grep -qF -- "$_want" "$WORK/notes-cs-section.txt"; then
@@ -1581,6 +1692,11 @@ for _want in \
     fail "the connection budget does not state [$_want]"
   fi
 done
+if grep -qF -- 'max(4, NumCPU)' "$WORK/notes-cs-section.txt"; then
+  fail "the connection budget still mentions the old uncapped max(4, NumCPU) formula"
+else
+  pass "the connection budget no longer mentions uncapped max(4, NumCPU)"
+fi
 if grep -qF -- "= $_maxopen   (the ent pool" "$WORK/notes-cs-section.txt"; then
   pass "the budget prints M as the release's own database.maxOpenConns ($_maxopen), not a worked example"
 else
@@ -2116,6 +2232,7 @@ PROBE_PY
 # missing entry here does not produce a wrong answer - it produces a render
 # failure or a leaf that moves nothing, both of which are counted and reported
 # below.
+_RELAY_PROBE_PRE='--set|relay.enabled=true|--set-string|conduit.existingPeerSecret=probe-peer|--set|conduit.internalTls.enabled=true|--set-string|conduit.internalTls.existingSecret=probe-relay|--set|conduit.internalTls.allowUnverifiedImage=true|--set|image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000'
 declare -A PROBE_MUTATION=(
   [auth.requireStableSigningKey]='--set|auth.requireStableSigningKey=false'
   [auth.sessionSecret]='--set-string|auth.sessionSecret=probe-other-session-secret'
@@ -2145,6 +2262,9 @@ declare -A PROBE_MUTATION=(
   [auth.oauth.web.github.clientId]='--set-string|auth.oauth.web.github.clientId=probe-gh-id|--set-string|auth.oauth.web.github.clientSecret=probe-gh-secret'
   [auth.oauth.web.github.clientSecret]='--set-string|auth.oauth.web.github.clientId=probe-gh-id|--set-string|auth.oauth.web.github.clientSecret=probe-gh-secret2'
   [hub.adminEmails]='--set|hub.adminEmails={probe-admin@example.com}'
+  [hub.trustedProxies]='--set|hub.trustedProxies={10.0.0.0/8}'
+  [hub.publicIngress.url]='--set-string|hub.publicIngress.url=https://public.example.com'
+  [hub.publicIngress.disabledCategories]='--set|hub.publicIngress.disabledCategories={oidc}'
   # Above one replica conduit.internalTls "auto" needs a relay Secret; the
   # companion turns the relay off so this leaf moves only the Deployment.
   [replicaCount]='--set|conduit.internalTls.enabled=false|--set|replicaCount=2'
@@ -2153,12 +2273,13 @@ declare -A PROBE_MUTATION=(
   # They also set an image digest: the relay wiring refuses an image tag older
   # than the minimum hub release for relay TLS, and the default tag is the
   # chart's appVersion.
-  [conduit.internalTls.enabled]='--set-string|conduit.internalTls.existingSecret=probe-relay|--set|image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000|--set|conduit.internalTls.enabled=true'
-  [conduit.internalTls.existingSecret]='--set|conduit.internalTls.enabled=true|--set|image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000|--set-string|conduit.internalTls.existingSecret=probe-relay'
-  [conduit.internalTls.port]='--set|conduit.internalTls.enabled=true|--set-string|conduit.internalTls.existingSecret=probe-relay|--set|image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000|--set|conduit.internalTls.port=9555'
-  [conduit.internalTls.caSecret]='--set|conduit.internalTls.enabled=true|--set-string|conduit.internalTls.existingSecret=probe-relay|--set|image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000|--set-string|conduit.internalTls.caSecret=probe-relay-ca'
-  [conduit.internalTls.caKey]='--set|conduit.internalTls.enabled=true|--set-string|conduit.internalTls.existingSecret=probe-relay|--set|image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000|--set-string|conduit.internalTls.caKey=probe-ca.pem'
-  [conduit.internalTls.serverName]='--set|conduit.internalTls.enabled=true|--set-string|conduit.internalTls.existingSecret=probe-relay|--set|image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000|--set-string|conduit.internalTls.serverName=probe-relay.example.internal'
+  [conduit.internalTls.enabled]='--set-string|conduit.internalTls.existingSecret=probe-relay|--set|conduit.internalTls.allowUnverifiedImage=true|--set|image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000|--set|conduit.internalTls.enabled=true'
+  [conduit.internalTls.existingSecret]='--set|conduit.internalTls.enabled=true|--set|conduit.internalTls.allowUnverifiedImage=true|--set|image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000|--set-string|conduit.internalTls.existingSecret=probe-relay'
+  [conduit.internalTls.port]='--set|conduit.internalTls.enabled=true|--set-string|conduit.internalTls.existingSecret=probe-relay|--set|conduit.internalTls.allowUnverifiedImage=true|--set|image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000|--set|conduit.internalTls.port=9555'
+  [conduit.internalTls.caSecret]='--set|conduit.internalTls.enabled=true|--set-string|conduit.internalTls.existingSecret=probe-relay|--set|conduit.internalTls.allowUnverifiedImage=true|--set|image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000|--set-string|conduit.internalTls.caSecret=probe-relay-ca'
+  [conduit.internalTls.caKey]='--set|conduit.internalTls.enabled=true|--set-string|conduit.internalTls.existingSecret=probe-relay|--set|conduit.internalTls.allowUnverifiedImage=true|--set|image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000|--set-string|conduit.internalTls.caKey=probe-ca.pem'
+  [conduit.internalTls.serverName]='--set|conduit.internalTls.enabled=true|--set-string|conduit.internalTls.existingSecret=probe-relay|--set|conduit.internalTls.allowUnverifiedImage=true|--set|image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000|--set-string|conduit.internalTls.serverName=probe-relay.example.internal'
+  [conduit.internalTls.allowUnverifiedImage]='--set|conduit.internalTls.enabled=true|--set-string|conduit.internalTls.existingSecret=probe-relay|--set|image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000|--set|conduit.internalTls.allowUnverifiedImage=true'
   # hub.hubClass is an enum ("" or test). hub.testIdentities.enabled=true needs
   # hub.hubClass: test to render at all (the render guard), so it carries it.
   [hub.hubClass]='--set-string|hub.hubClass=test'
@@ -2221,6 +2342,63 @@ declare -A PROBE_MUTATION=(
   [workspaceStorage.nfs.shareId]='--set|workspaceStorage.nfs.enabled=true|--set-string|workspaceStorage.nfs.server=192.0.2.10|--set-string|workspaceStorage.nfs.export=/probe_share|--set-string|workspaceStorage.nfs.shareId=probe-share|--set-string|workspaceStorage.nfs.pvName=probe-pv|--set-string|workspaceStorage.nfs.shareId=probe-other-share'
   [workspaceStorage.nfs.pvName]='--set|workspaceStorage.nfs.enabled=true|--set-string|workspaceStorage.nfs.server=192.0.2.10|--set-string|workspaceStorage.nfs.export=/probe_share|--set-string|workspaceStorage.nfs.shareId=probe-share|--set-string|workspaceStorage.nfs.pvName=probe-pv|--set-string|workspaceStorage.nfs.pvName=probe-other-pv'
   [workspaceStorage.nfs.subpathRoot]='--set|workspaceStorage.nfs.enabled=true|--set-string|workspaceStorage.nfs.server=192.0.2.10|--set-string|workspaceStorage.nfs.export=/probe_share|--set-string|workspaceStorage.nfs.shareId=probe-share|--set-string|workspaceStorage.nfs.pvName=probe-pv|--set-string|workspaceStorage.nfs.subpathRoot=probe/other'
+  [workspaceStorage.nfs.homes]='--set|workspaceStorage.nfs.enabled=true|--set-string|workspaceStorage.nfs.server=192.0.2.10|--set-string|workspaceStorage.nfs.export=/probe_share|--set-string|workspaceStorage.nfs.shareId=probe-share|--set-string|workspaceStorage.nfs.pvName=probe-pv|--set-string|workspaceStorage.nfs.homes=nfs'
+  [workspaceStorage.nfs.homesOptions.leaf]='--set|workspaceStorage.nfs.enabled=true|--set-string|workspaceStorage.nfs.server=192.0.2.10|--set-string|workspaceStorage.nfs.export=/probe_share|--set-string|workspaceStorage.nfs.shareId=probe-share|--set-string|workspaceStorage.nfs.pvName=probe-pv|--set-string|workspaceStorage.nfs.homes=nfs|--set-string|workspaceStorage.nfs.homesOptions.leaf=broker'
+  [workspaceStorage.nfs.homesOptions.stopGraceSeconds]='--set|workspaceStorage.nfs.enabled=true|--set-string|workspaceStorage.nfs.server=192.0.2.10|--set-string|workspaceStorage.nfs.export=/probe_share|--set-string|workspaceStorage.nfs.shareId=probe-share|--set-string|workspaceStorage.nfs.pvName=probe-pv|--set-string|workspaceStorage.nfs.homes=nfs|--set|workspaceStorage.nfs.homesOptions.stopGraceSeconds=40'
+  [workspaceStorage.nfs.homesOptions.terminationWaitSeconds]='--set|workspaceStorage.nfs.enabled=true|--set-string|workspaceStorage.nfs.server=192.0.2.10|--set-string|workspaceStorage.nfs.export=/probe_share|--set-string|workspaceStorage.nfs.shareId=probe-share|--set-string|workspaceStorage.nfs.pvName=probe-pv|--set-string|workspaceStorage.nfs.homes=nfs|--set|workspaceStorage.nfs.homesOptions.terminationWaitSeconds=20'
+  [workspaceStorage.nfs.homesOptions.skeletonMaxBytes]='--set|workspaceStorage.nfs.enabled=true|--set-string|workspaceStorage.nfs.server=192.0.2.10|--set-string|workspaceStorage.nfs.export=/probe_share|--set-string|workspaceStorage.nfs.shareId=probe-share|--set-string|workspaceStorage.nfs.pvName=probe-pv|--set-string|workspaceStorage.nfs.homes=nfs|--set|workspaceStorage.nfs.homesOptions.skeletonMaxBytes=134217728'
+  [hub.topologySpreadConstraints]='--set|hub.topologySpreadConstraints[0].maxSkew=1|--set-string|hub.topologySpreadConstraints[0].topologyKey=topology.kubernetes.io/zone|--set-string|hub.topologySpreadConstraints[0].whenUnsatisfiable=ScheduleAnyway|--set-string|hub.topologySpreadConstraints[0].labelSelector.matchLabels.probe=one'
+  [hub.pdb.enabled]='--set|hub.pdb.enabled=true'
+  [hub.pdb.minAvailable]='--set|hub.pdb.enabled=true|--set|hub.pdb.minAvailable=2'
+  [hub.pdb.maxUnavailable]='--set|hub.pdb.enabled=true|--set|hub.pdb.maxUnavailable=2'
+  [conduit.relayMode]='--set|conduit.internalTls.enabled=true|--set-string|conduit.internalTls.existingSecret=probe-relay|--set|conduit.internalTls.allowUnverifiedImage=true|--set|image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000|--set-string|conduit.existingPeerSecret=probe-peer|--set-string|conduit.relayMode=external'
+  [conduit.peerAuth]='--set-string|conduit.peerAuth=hmac'
+  [conduit.existingPeerSecret]='--set-string|conduit.existingPeerSecret=probe-peer-secret'
+  [conduit.existingPeerSecretKey]='--set-string|conduit.existingPeerSecret=probe-peer-secret|--set-string|conduit.existingPeerSecretKey=OTHER_PEER_KEY'
+  [conduit.peerSecret]='--set-string|conduit.peerSecret=probe-conduit-peer-secret-0123456789abcdef'
+  [relay.enabled]='--set-string|conduit.existingPeerSecret=probe-peer|--set|conduit.internalTls.enabled=true|--set-string|conduit.internalTls.existingSecret=probe-relay|--set|conduit.internalTls.allowUnverifiedImage=true|--set|image.digest=sha256:0000000000000000000000000000000000000000000000000000000000000000|--set|relay.enabled=true'
+  [relay.replicaCount]="${_RELAY_PROBE_PRE}|--set|relay.replicaCount=3"
+  [relay.port]="${_RELAY_PROBE_PRE}|--set|relay.port=8088"
+  [relay.publicUrl]="${_RELAY_PROBE_PRE}|--set-string|relay.publicUrl=https://relay.example.com"
+  [relay.hubInternalUrl]="${_RELAY_PROBE_PRE}|--set-string|relay.hubInternalUrl=https://hub-internal.example.internal:9443"
+  [relay.trustedProxies]="${_RELAY_PROBE_PRE}|--set|relay.trustedProxies={10.0.0.0/8}"
+  [relay.args]="${_RELAY_PROBE_PRE}|--set|relay.args={--probe-relay-flag}"
+  [relay.extraEnv]="${_RELAY_PROBE_PRE}|--set-string|relay.extraEnv[0].name=PROBE_RELAY_ENV|--set-string|relay.extraEnv[0].value=x"
+  [relay.resources.requests.cpu]="${_RELAY_PROBE_PRE}|--set-string|relay.resources.requests.cpu=300m"
+  [relay.resources.requests.memory]="${_RELAY_PROBE_PRE}|--set-string|relay.resources.requests.memory=640Mi"
+  [relay.resources.limits.memory]="${_RELAY_PROBE_PRE}|--set-string|relay.resources.limits.memory=2Gi"
+  [relay.podAnnotations]="${_RELAY_PROBE_PRE}|--set-string|relay.podAnnotations.probeKey=probeVal"
+  [relay.podLabels]="${_RELAY_PROBE_PRE}|--set-string|relay.podLabels.probeKey=probeVal"
+  [relay.nodeSelector]="${_RELAY_PROBE_PRE}|--set-string|relay.nodeSelector.probeKey=probeVal"
+  [relay.tolerations]="${_RELAY_PROBE_PRE}|--set-string|relay.tolerations[0].key=probe|--set-string|relay.tolerations[0].operator=Exists"
+  [relay.affinity]="${_RELAY_PROBE_PRE}|--set-string|relay.affinity.probeKey=probeVal"
+  [relay.topologySpreadConstraints]="${_RELAY_PROBE_PRE}|--set|relay.topologySpreadConstraints[0].maxSkew=1|--set-string|relay.topologySpreadConstraints[0].topologyKey=topology.kubernetes.io/zone|--set-string|relay.topologySpreadConstraints[0].whenUnsatisfiable=ScheduleAnyway|--set-string|relay.topologySpreadConstraints[0].labelSelector.matchLabels.probe=one"
+  [relay.terminationGracePeriodSeconds]="${_RELAY_PROBE_PRE}|--set|relay.terminationGracePeriodSeconds=60"
+  [relay.probes.startup.enabled]="${_RELAY_PROBE_PRE}|--set|relay.probes.startup.enabled=false"
+  [relay.probes.startup.periodSeconds]="${_RELAY_PROBE_PRE}|--set|relay.probes.startup.periodSeconds=7"
+  [relay.probes.startup.failureThreshold]="${_RELAY_PROBE_PRE}|--set|relay.probes.startup.failureThreshold=70"
+  [relay.probes.startup.timeoutSeconds]="${_RELAY_PROBE_PRE}|--set|relay.probes.startup.timeoutSeconds=5"
+  [relay.probes.readiness.periodSeconds]="${_RELAY_PROBE_PRE}|--set|relay.probes.readiness.periodSeconds=15"
+  [relay.probes.readiness.timeoutSeconds]="${_RELAY_PROBE_PRE}|--set|relay.probes.readiness.timeoutSeconds=5"
+  [relay.probes.readiness.failureThreshold]="${_RELAY_PROBE_PRE}|--set|relay.probes.readiness.failureThreshold=5"
+  [relay.probes.liveness.enabled]="${_RELAY_PROBE_PRE}|--set|relay.probes.liveness.enabled=true"
+  [relay.probes.liveness.periodSeconds]="${_RELAY_PROBE_PRE}|--set|relay.probes.liveness.enabled=true|--set|relay.probes.liveness.periodSeconds=25"
+  [relay.probes.liveness.failureThreshold]="${_RELAY_PROBE_PRE}|--set|relay.probes.liveness.enabled=true|--set|relay.probes.liveness.failureThreshold=5"
+  [relay.probes.liveness.timeoutSeconds]="${_RELAY_PROBE_PRE}|--set|relay.probes.liveness.enabled=true|--set|relay.probes.liveness.timeoutSeconds=5"
+  [relay.serviceAccount.create]="${_RELAY_PROBE_PRE}|--set-string|relay.serviceAccount.name=preexisting-relay|--set|relay.serviceAccount.create=false"
+  [relay.serviceAccount.name]="${_RELAY_PROBE_PRE}|--set-string|relay.serviceAccount.name=custom-relay-sa"
+  [relay.serviceAccount.gcpServiceAccount]="${_RELAY_PROBE_PRE}|--set-string|relay.serviceAccount.gcpServiceAccount=probe-relay@proj.iam.gserviceaccount.com"
+  [relay.serviceAccount.annotations]="${_RELAY_PROBE_PRE}|--set-string|relay.serviceAccount.annotations.probeKey=probeVal"
+  [relay.pdb.enabled]="${_RELAY_PROBE_PRE}|--set|relay.pdb.enabled=true"
+  [relay.pdb.minAvailable]="${_RELAY_PROBE_PRE}|--set|relay.pdb.enabled=true|--set|relay.pdb.minAvailable=2"
+  [relay.pdb.maxUnavailable]="${_RELAY_PROBE_PRE}|--set|relay.pdb.enabled=true|--set|relay.pdb.maxUnavailable=2"
+  [relay.database.auth]="${_RELAY_PROBE_PRE}|--set-string|database.driver=postgres|--set-string|database.auth=iam|--set-string|database.name=probe-db|--set-string|serviceAccount.gcpServiceAccount=probe@proj.iam.gserviceaccount.com|--set|cloudsql.enabled=true|--set-string|cloudsql.instanceConnectionName=my-project:us-central1:db-1|--set-string|storage.provider=gcs|--set-string|storage.bucket=probe-bkt|--set-string|relay.database.user=probe-relay-user|--set-string|relay.database.password=probe-relay-pw|--set-string|relay.database.auth=password"
+  [relay.database.user]="${_RELAY_PROBE_PRE}|--set-string|database.driver=postgres|--set-string|database.auth=iam|--set-string|database.name=probe-db|--set-string|serviceAccount.gcpServiceAccount=probe@proj.iam.gserviceaccount.com|--set|cloudsql.enabled=true|--set-string|cloudsql.instanceConnectionName=my-project:us-central1:db-1|--set-string|storage.provider=gcs|--set-string|storage.bucket=probe-bkt|--set-string|relay.database.user=probe-relay-user"
+  [relay.database.password]="${_RELAY_PROBE_PRE}|--set-string|database.driver=postgres|--set-string|database.auth=password|--set-string|database.name=probe-db|--set-string|database.user=probe-user|--set-string|database.password=probe-pw|--set|cloudsql.enabled=true|--set-string|cloudsql.instanceConnectionName=my-project:us-central1:db-1|--set-string|storage.provider=gcs|--set-string|storage.bucket=probe-bkt|--set-string|relay.database.password=probe-relay-pw"
+  [relay.database.maxOpenConns]="${_RELAY_PROBE_PRE}|--set|relay.database.maxOpenConns=15"
+  [relay.database.maxIdleConns]="${_RELAY_PROBE_PRE}|--set|relay.database.maxIdleConns=8"
+  [relay.database.connMaxLifetime]="${_RELAY_PROBE_PRE}|--set-string|relay.database.connMaxLifetime=15m"
+  [relay.database.connMaxIdleTime]="${_RELAY_PROBE_PRE}|--set-string|relay.database.connMaxIdleTime=9m"
 )
 
 # A COMPLETE OAUTH WEB CREDENTIAL, IN THE PROBE'S BASELINE AND NOT IN BASE.
@@ -2348,13 +2526,14 @@ probe_leaf_live_under_es() { # <leaf> <comma-list of leaves to drop> <spec args.
 # leaving it in would report every settings-only value as touching the
 # Deployment too, and no value would ever be classified settings-only.
 probe_settings() {
-  sed -n '/^  settings\.yaml: |/,/^[^ ]/p' "$1" \
+  awk '/^# Source: /{keep = ($0 ~ /\/templates\/secret-settings\.yaml$/)} keep' "$1" \
+    | sed -n '/^  settings\.yaml: |/,/^[^ ]/p' \
     | sed -e '1d' -e '/^$/d' | grep -E '^    ' \
     | sed -e 's/^    //' -e '/^[[:space:]]*#/d' \
     | python3 "$WORK/settings-leaves.py"
 }
 probe_other() {
-  awk '/^# Source: /{keep = ($0 !~ /secret-settings\.yaml/)} keep' "$1" \
+  awk '/^# Source: /{keep = ($0 !~ /\/templates\/secret-settings\.yaml$/)} keep' "$1" \
     | grep -vF 'checksum/settings:'
 }
 
@@ -3570,7 +3749,7 @@ _ps_bad="$(_pipe_unguarded "$_self" | wc -l || true)"
 #
 # So: bump this number in the diff that adds the assignment. That is the same
 # contract every other pinned count in this suite carries.
-PIPE_SITES_EXPECTED=44   # 44, less the gate-parity step's sites (removed with acknowledgeHAUnlanded), plus the four in its replacement, plus the two in the config.existingSecret + K_SERVICE NOTES rows (= 43), plus grace_default_line in the grace-period null arm (|| true fallback) = 44.
+PIPE_SITES_EXPECTED=45   # 44, plus tfkc in the terraform hub-gke combination fixtures step (|| true fallback) = 45.
 if [[ "$_ps_total" -ne "$PIPE_SITES_EXPECTED" ]]; then
   meta_failure "the pipeline-assignment sweep found $_ps_total sites in $_self, pinned at $PIPE_SITES_EXPECTED. If you added an assignment-from-a-pipeline, give it a || fallback and bump PIPE_SITES_EXPECTED in the same diff. If you did not, the pattern has stopped matching and the zero below would mean nothing."
 else
@@ -5080,10 +5259,10 @@ rm -f "$_probe"
 
 _sweep "$_banned_path" "${_tree[@]}" >"$_sweep_out"
 mapfile -t _hits <"$_sweep_out"
-if [[ "${#_hits[@]}" -eq 0 ]]; then
-  pass "the banned readiness literal appears in 0 of $_tree_n files in the chart tree ($_git_n tracked)"
+if [[ "${#_hits[@]}" -eq 1 && "${_hits[0]}" == "$CHART_DIR/templates/relay-deployment.yaml" ]]; then
+  pass "the banned hub readiness literal appears ONLY in templates/relay-deployment.yaml (--role relay serves no /readyz) and in 0 of $((_tree_n - 1)) other files ($_git_n tracked)"
 else
-  fail "the banned readiness literal appears in ${#_hits[@]} of $_tree_n files: ${_hits[*]}. The readiness path is /readyz; this literal must not ship, and VALIDATION.md ships."
+  fail "the banned hub readiness literal appears in ${#_hits[@]} of $_tree_n files (expected only templates/relay-deployment.yaml): ${_hits[*]}. On the hub the readiness path is /readyz."
 fi
 
 # THE TWO ASSERTIONS THAT MAKE THE ZERO ABOVE MEAN ANYTHING. Without these the
@@ -5106,6 +5285,48 @@ else
   fail "the banned-path sweeps exited $(tr '\n' ',' <"$_sweep_rc") over $_rc_n invocations (expected exactly 2, each 0 or 1). A status of 2 or more is grep failing, and an empty result from a failed grep is not an absence."
 fi
 rm -f "$_sweep_err" "$_sweep_rc" "$_sweep_out" "$_git_err"
+
+# --------------------------------------------------------------------------
+step "terraform hub-gke combination fixtures (single, multi in_process, external relay)"
+# --------------------------------------------------------------------------
+declare -A TF_COMBO_DOCS=(
+  [terraform-hub-gke]=7
+  [terraform-hub-gke-multi]=8
+  [terraform-hub-gke-external]=13
+)
+for tfname in terraform-hub-gke terraform-hub-gke-multi terraform-hub-gke-external; do
+  if "$HELM" lint --strict "$CHART_DIR" --values "$CHART_DIR/ci/values-$tfname.yaml" >/dev/null 2>&1; then
+    pass "lint --strict $tfname"
+  else
+    fail "lint --strict $tfname"
+    "$HELM" lint --strict "$CHART_DIR" --values "$CHART_DIR/ci/values-$tfname.yaml" || true
+  fi
+  if "$HELM" template tfha-gke-h3 "$CHART_DIR" --namespace tfha-gke-h3-system \
+    --values "$CHART_DIR/ci/values-$tfname.yaml" >"$WORK/$tfname.yaml" 2>"$WORK/$tfname.err"; then
+    tfkc="$("$KUBECONFORM" "${KC_FLAGS[@]}" -strict -summary <"$WORK/$tfname.yaml" 2>&1 || true)"
+    tfwant="Valid: ${TF_COMBO_DOCS[$tfname]}, Invalid: 0, Errors: 0, Skipped: 0"
+    if grep -qF "failed downloading schema" <<<"$tfkc"; then
+      meta_failure "kubeconform could not retrieve a schema while validating $tfname: $tfkc"
+    elif grep -qF "$tfwant" <<<"$tfkc"; then
+      pass "template + kubeconform $tfname validated ${TF_COMBO_DOCS[$tfname]} documents, none skipped"
+    else
+      fail "kubeconform $tfname: wanted '$tfwant', got '$tfkc'"
+    fi
+  else
+    fail "template $tfname: $(head -3 "$WORK/$tfname.err" | tr '\n' ' ')"
+  fi
+done
+_tf_ext_hub_sec="$("$HELM" template tfha-gke-h3 "$CHART_DIR" --namespace tfha-gke-h3-system \
+  --values "$CHART_DIR/ci/values-terraform-hub-gke-external.yaml" -s templates/secret-settings.yaml 2>&1)"
+_tf_ext_rel_sec="$("$HELM" template tfha-gke-h3 "$CHART_DIR" --namespace tfha-gke-h3-system \
+  --values "$CHART_DIR/ci/values-terraform-hub-gke-external.yaml" -s templates/relay-secret-settings.yaml 2>&1)"
+if grep -qE '^[[:space:]]+relay_role: tfha-gke-h3-relay$' <<<"$_tf_ext_hub_sec" \
+  && ! grep -qF 'relay_role:' <<<"$_tf_ext_rel_sec"; then
+  pass "terraform-hub-gke-external renders server.database.relay_role in Hub settings.yaml only"
+else
+  fail "terraform-hub-gke-external missing server.database.relay_role in Hub settings.yaml (or leaked to relay settings)"
+fi
+unset _tf_ext_hub_sec _tf_ext_rel_sec
 
 # --------------------------------------------------------------------------
 printf '\n'

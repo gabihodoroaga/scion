@@ -62,6 +62,9 @@ func (e *RefusalError) Error() string {
 	if e.Rule == RuleShape || e.Rule == RuleUnresolved {
 		return fmt.Sprintf("mount source %q is refused: it could not be verified to stay clear of Runtime Broker control files on this host; use an existing absolute path with no dangling links", e.Source)
 	}
+	if e.Class == ClassContainerEngineSocket {
+		return fmt.Sprintf("mount source %q is refused: it equals or contains a %s on this host; container-engine sockets cannot be mounted into agents", e.Source, e.Class)
+	}
 	return fmt.Sprintf("mount source %q is refused: it equals or contains Runtime Broker %s on this host; mount a directory that does not contain the Scion global directory (~/.scion) or its control files", e.Source, e.Class)
 }
 
@@ -230,6 +233,29 @@ func VolumeAllowed(resolved, globalDir string) bool {
 			return true
 		}
 		return agentWorkspace(2)
+	}
+	return false
+}
+
+// VolumeAllowedReadOnly admits every subtree allowed by VolumeAllowed plus
+// immutable broker-local Scion Application snapshot directories under
+// ~/.scion/cache/apps/snapshots/<digest> (ptone/scion#11027, design §4.5).
+// Must ONLY be passed to Check when the configured volume mount is ReadOnly.
+func VolumeAllowedReadOnly(resolved, globalDir string) bool {
+	if VolumeAllowed(resolved, globalDir) {
+		return true
+	}
+	in, err := pathcanon.Within(globalDir, resolved)
+	if err != nil || !in {
+		return false
+	}
+	rel, err := filepath.Rel(globalDir, resolved) //winsec:not-containment containment is decided by pathcanon.Within above; Rel only splits the components
+	if err != nil || rel == "." {
+		return false
+	}
+	parts := strings.Split(rel, sep)
+	if len(parts) == 4 && parts[0] == "cache" && parts[1] == "apps" && parts[2] == "snapshots" && parts[3] != "" && parts[3] != "." && parts[3] != ".." {
+		return true
 	}
 	return false
 }

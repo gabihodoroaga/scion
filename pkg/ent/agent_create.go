@@ -14,6 +14,7 @@ import (
 	"entgo.io/ent/schema/field"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/agent"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/agenthold"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/agentsuspendscreen"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/brokerreportedrun"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/groupmembership"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/policybinding"
@@ -294,6 +295,34 @@ func (_c *AgentCreate) SetStalledFromActivity(v string) *AgentCreate {
 func (_c *AgentCreate) SetNillableStalledFromActivity(v *string) *AgentCreate {
 	if v != nil {
 		_c.SetStalledFromActivity(*v)
+	}
+	return _c
+}
+
+// SetSuspendReason sets the "suspend_reason" field.
+func (_c *AgentCreate) SetSuspendReason(v string) *AgentCreate {
+	_c.mutation.SetSuspendReason(v)
+	return _c
+}
+
+// SetNillableSuspendReason sets the "suspend_reason" field if the given value is not nil.
+func (_c *AgentCreate) SetNillableSuspendReason(v *string) *AgentCreate {
+	if v != nil {
+		_c.SetSuspendReason(*v)
+	}
+	return _c
+}
+
+// SetSuspendPolicy sets the "suspend_policy" field.
+func (_c *AgentCreate) SetSuspendPolicy(v agent.SuspendPolicy) *AgentCreate {
+	_c.mutation.SetSuspendPolicy(v)
+	return _c
+}
+
+// SetNillableSuspendPolicy sets the "suspend_policy" field if the given value is not nil.
+func (_c *AgentCreate) SetNillableSuspendPolicy(v *agent.SuspendPolicy) *AgentCreate {
+	if v != nil {
+		_c.SetSuspendPolicy(*v)
 	}
 	return _c
 }
@@ -600,6 +629,34 @@ func (_c *AgentCreate) SetLastActivityEvent(v time.Time) *AgentCreate {
 func (_c *AgentCreate) SetNillableLastActivityEvent(v *time.Time) *AgentCreate {
 	if v != nil {
 		_c.SetLastActivityEvent(*v)
+	}
+	return _c
+}
+
+// SetLastLiveProcessAt sets the "last_live_process_at" field.
+func (_c *AgentCreate) SetLastLiveProcessAt(v time.Time) *AgentCreate {
+	_c.mutation.SetLastLiveProcessAt(v)
+	return _c
+}
+
+// SetNillableLastLiveProcessAt sets the "last_live_process_at" field if the given value is not nil.
+func (_c *AgentCreate) SetNillableLastLiveProcessAt(v *time.Time) *AgentCreate {
+	if v != nil {
+		_c.SetLastLiveProcessAt(*v)
+	}
+	return _c
+}
+
+// SetLastLiveWorkAt sets the "last_live_work_at" field.
+func (_c *AgentCreate) SetLastLiveWorkAt(v time.Time) *AgentCreate {
+	_c.mutation.SetLastLiveWorkAt(v)
+	return _c
+}
+
+// SetNillableLastLiveWorkAt sets the "last_live_work_at" field if the given value is not nil.
+func (_c *AgentCreate) SetNillableLastLiveWorkAt(v *time.Time) *AgentCreate {
+	if v != nil {
+		_c.SetLastLiveWorkAt(*v)
 	}
 	return _c
 }
@@ -1100,6 +1157,34 @@ func (_c *AgentCreate) SetNillableDeletionRequest(v *string) *AgentCreate {
 	return _c
 }
 
+// SetDeletionRetryCount sets the "deletion_retry_count" field.
+func (_c *AgentCreate) SetDeletionRetryCount(v int) *AgentCreate {
+	_c.mutation.SetDeletionRetryCount(v)
+	return _c
+}
+
+// SetNillableDeletionRetryCount sets the "deletion_retry_count" field if the given value is not nil.
+func (_c *AgentCreate) SetNillableDeletionRetryCount(v *int) *AgentCreate {
+	if v != nil {
+		_c.SetDeletionRetryCount(*v)
+	}
+	return _c
+}
+
+// SetDeletionNextRetryAt sets the "deletion_next_retry_at" field.
+func (_c *AgentCreate) SetDeletionNextRetryAt(v time.Time) *AgentCreate {
+	_c.mutation.SetDeletionNextRetryAt(v)
+	return _c
+}
+
+// SetNillableDeletionNextRetryAt sets the "deletion_next_retry_at" field if the given value is not nil.
+func (_c *AgentCreate) SetNillableDeletionNextRetryAt(v *time.Time) *AgentCreate {
+	if v != nil {
+		_c.SetDeletionNextRetryAt(*v)
+	}
+	return _c
+}
+
 // SetRunIntent sets the "run_intent" field.
 func (_c *AgentCreate) SetRunIntent(v string) *AgentCreate {
 	_c.mutation.SetRunIntent(v)
@@ -1296,6 +1381,76 @@ func (_c *AgentCreate) SetNillableSoftDeleteOpID(v *string) *AgentCreate {
 	return _c
 }
 
+// SetActivitySince sets the "activity_since" field.
+func (_c *AgentCreate) SetActivitySince(v time.Time) *AgentCreate {
+	_c.mutation.SetActivitySince(v)
+	return _c
+}
+
+// SetNillableActivitySince sets the "activity_since" field if the given value is not nil.
+func (_c *AgentCreate) SetNillableActivitySince(v *time.Time) *AgentCreate {
+	if v != nil {
+		_c.SetActivitySince(*v)
+	}
+	return _c
+}
+
+// SetLastDeliveryAt sets the "last_delivery_at" field.
+func (_c *AgentCreate) SetLastDeliveryAt(v time.Time) *AgentCreate {
+	_c.mutation.SetLastDeliveryAt(v)
+	return _c
+}
+
+// SetNillableLastDeliveryAt sets the "last_delivery_at" field if the given value is not nil.
+func (_c *AgentCreate) SetNillableLastDeliveryAt(v *time.Time) *AgentCreate {
+	if v != nil {
+		_c.SetLastDeliveryAt(*v)
+	}
+	return _c
+}
+
+// SetLastAttachedAt sets the "last_attached_at" field.
+func (_c *AgentCreate) SetLastAttachedAt(v time.Time) *AgentCreate {
+	_c.mutation.SetLastAttachedAt(v)
+	return _c
+}
+
+// SetNillableLastAttachedAt sets the "last_attached_at" field if the given value is not nil.
+func (_c *AgentCreate) SetNillableLastAttachedAt(v *time.Time) *AgentCreate {
+	if v != nil {
+		_c.SetLastAttachedAt(*v)
+	}
+	return _c
+}
+
+// SetIdleSuspendClaimUntil sets the "idle_suspend_claim_until" field.
+func (_c *AgentCreate) SetIdleSuspendClaimUntil(v time.Time) *AgentCreate {
+	_c.mutation.SetIdleSuspendClaimUntil(v)
+	return _c
+}
+
+// SetNillableIdleSuspendClaimUntil sets the "idle_suspend_claim_until" field if the given value is not nil.
+func (_c *AgentCreate) SetNillableIdleSuspendClaimUntil(v *time.Time) *AgentCreate {
+	if v != nil {
+		_c.SetIdleSuspendClaimUntil(*v)
+	}
+	return _c
+}
+
+// SetAutoSuspendClaimReason sets the "auto_suspend_claim_reason" field.
+func (_c *AgentCreate) SetAutoSuspendClaimReason(v string) *AgentCreate {
+	_c.mutation.SetAutoSuspendClaimReason(v)
+	return _c
+}
+
+// SetNillableAutoSuspendClaimReason sets the "auto_suspend_claim_reason" field if the given value is not nil.
+func (_c *AgentCreate) SetNillableAutoSuspendClaimReason(v *string) *AgentCreate {
+	if v != nil {
+		_c.SetAutoSuspendClaimReason(*v)
+	}
+	return _c
+}
+
 // SetID sets the "id" field.
 func (_c *AgentCreate) SetID(v uuid.UUID) *AgentCreate {
 	_c.mutation.SetID(v)
@@ -1375,6 +1530,25 @@ func (_c *AgentCreate) AddReportedRuns(v ...*BrokerReportedRun) *AgentCreate {
 	return _c.AddReportedRunIDs(ids...)
 }
 
+// SetSuspendScreenID sets the "suspend_screen" edge to the AgentSuspendScreen entity by ID.
+func (_c *AgentCreate) SetSuspendScreenID(id uuid.UUID) *AgentCreate {
+	_c.mutation.SetSuspendScreenID(id)
+	return _c
+}
+
+// SetNillableSuspendScreenID sets the "suspend_screen" edge to the AgentSuspendScreen entity by ID if the given value is not nil.
+func (_c *AgentCreate) SetNillableSuspendScreenID(id *uuid.UUID) *AgentCreate {
+	if id != nil {
+		_c = _c.SetSuspendScreenID(*id)
+	}
+	return _c
+}
+
+// SetSuspendScreen sets the "suspend_screen" edge to the AgentSuspendScreen entity.
+func (_c *AgentCreate) SetSuspendScreen(v *AgentSuspendScreen) *AgentCreate {
+	return _c.SetSuspendScreenID(v.ID)
+}
+
 // Mutation returns the AgentMutation object of the builder.
 func (_c *AgentCreate) Mutation() *AgentMutation {
 	return _c.mutation
@@ -1421,6 +1595,10 @@ func (_c *AgentCreate) defaults() {
 	if _, ok := _c.mutation.MessageMode(); !ok {
 		v := agent.DefaultMessageMode
 		_c.mutation.SetMessageMode(v)
+	}
+	if _, ok := _c.mutation.SuspendPolicy(); !ok {
+		v := agent.DefaultSuspendPolicy
+		_c.mutation.SetSuspendPolicy(v)
 	}
 	if _, ok := _c.mutation.CurrentTurns(); !ok {
 		v := agent.DefaultCurrentTurns
@@ -1550,6 +1728,10 @@ func (_c *AgentCreate) defaults() {
 		v := agent.DefaultDeletionRequest
 		_c.mutation.SetDeletionRequest(v)
 	}
+	if _, ok := _c.mutation.DeletionRetryCount(); !ok {
+		v := agent.DefaultDeletionRetryCount
+		_c.mutation.SetDeletionRetryCount(v)
+	}
 	if _, ok := _c.mutation.StartClaimKind(); !ok {
 		v := agent.DefaultStartClaimKind
 		_c.mutation.SetStartClaimKind(v)
@@ -1616,6 +1798,14 @@ func (_c *AgentCreate) check() error {
 			return &ValidationError{Name: "message_mode", err: fmt.Errorf(`ent: validator failed for field "Agent.message_mode": %w`, err)}
 		}
 	}
+	if _, ok := _c.mutation.SuspendPolicy(); !ok {
+		return &ValidationError{Name: "suspend_policy", err: errors.New(`ent: missing required field "Agent.suspend_policy"`)}
+	}
+	if v, ok := _c.mutation.SuspendPolicy(); ok {
+		if err := agent.SuspendPolicyValidator(v); err != nil {
+			return &ValidationError{Name: "suspend_policy", err: fmt.Errorf(`ent: validator failed for field "Agent.suspend_policy": %w`, err)}
+		}
+	}
 	if _, ok := _c.mutation.CurrentTurns(); !ok {
 		return &ValidationError{Name: "current_turns", err: errors.New(`ent: missing required field "Agent.current_turns"`)}
 	}
@@ -1651,6 +1841,9 @@ func (_c *AgentCreate) check() error {
 	}
 	if _, ok := _c.mutation.DeletionClaim(); !ok {
 		return &ValidationError{Name: "deletion_claim", err: errors.New(`ent: missing required field "Agent.deletion_claim"`)}
+	}
+	if _, ok := _c.mutation.DeletionRetryCount(); !ok {
+		return &ValidationError{Name: "deletion_retry_count", err: errors.New(`ent: missing required field "Agent.deletion_retry_count"`)}
 	}
 	if len(_c.mutation.ProjectIDs()) == 0 {
 		return &ValidationError{Name: "project", err: errors.New(`ent: missing required edge "Agent.project"`)}
@@ -1775,6 +1968,14 @@ func (_c *AgentCreate) createSpec() (*Agent, *sqlgraph.CreateSpec) {
 		_spec.SetField(agent.FieldStalledFromActivity, field.TypeString, value)
 		_node.StalledFromActivity = value
 	}
+	if value, ok := _c.mutation.SuspendReason(); ok {
+		_spec.SetField(agent.FieldSuspendReason, field.TypeString, value)
+		_node.SuspendReason = &value
+	}
+	if value, ok := _c.mutation.SuspendPolicy(); ok {
+		_spec.SetField(agent.FieldSuspendPolicy, field.TypeEnum, value)
+		_node.SuspendPolicy = value
+	}
 	if value, ok := _c.mutation.CurrentTurns(); ok {
 		_spec.SetField(agent.FieldCurrentTurns, field.TypeInt, value)
 		_node.CurrentTurns = value
@@ -1866,6 +2067,14 @@ func (_c *AgentCreate) createSpec() (*Agent, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.LastActivityEvent(); ok {
 		_spec.SetField(agent.FieldLastActivityEvent, field.TypeTime, value)
 		_node.LastActivityEvent = &value
+	}
+	if value, ok := _c.mutation.LastLiveProcessAt(); ok {
+		_spec.SetField(agent.FieldLastLiveProcessAt, field.TypeTime, value)
+		_node.LastLiveProcessAt = &value
+	}
+	if value, ok := _c.mutation.LastLiveWorkAt(); ok {
+		_spec.SetField(agent.FieldLastLiveWorkAt, field.TypeTime, value)
+		_node.LastLiveWorkAt = &value
 	}
 	if value, ok := _c.mutation.StartedAt(); ok {
 		_spec.SetField(agent.FieldStartedAt, field.TypeTime, value)
@@ -2011,6 +2220,14 @@ func (_c *AgentCreate) createSpec() (*Agent, *sqlgraph.CreateSpec) {
 		_spec.SetField(agent.FieldDeletionRequest, field.TypeString, value)
 		_node.DeletionRequest = value
 	}
+	if value, ok := _c.mutation.DeletionRetryCount(); ok {
+		_spec.SetField(agent.FieldDeletionRetryCount, field.TypeInt, value)
+		_node.DeletionRetryCount = value
+	}
+	if value, ok := _c.mutation.DeletionNextRetryAt(); ok {
+		_spec.SetField(agent.FieldDeletionNextRetryAt, field.TypeTime, value)
+		_node.DeletionNextRetryAt = &value
+	}
 	if value, ok := _c.mutation.RunIntent(); ok {
 		_spec.SetField(agent.FieldRunIntent, field.TypeString, value)
 		_node.RunIntent = &value
@@ -2066,6 +2283,26 @@ func (_c *AgentCreate) createSpec() (*Agent, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.SoftDeleteOpID(); ok {
 		_spec.SetField(agent.FieldSoftDeleteOpID, field.TypeString, value)
 		_node.SoftDeleteOpID = &value
+	}
+	if value, ok := _c.mutation.ActivitySince(); ok {
+		_spec.SetField(agent.FieldActivitySince, field.TypeTime, value)
+		_node.ActivitySince = &value
+	}
+	if value, ok := _c.mutation.LastDeliveryAt(); ok {
+		_spec.SetField(agent.FieldLastDeliveryAt, field.TypeTime, value)
+		_node.LastDeliveryAt = &value
+	}
+	if value, ok := _c.mutation.LastAttachedAt(); ok {
+		_spec.SetField(agent.FieldLastAttachedAt, field.TypeTime, value)
+		_node.LastAttachedAt = &value
+	}
+	if value, ok := _c.mutation.IdleSuspendClaimUntil(); ok {
+		_spec.SetField(agent.FieldIdleSuspendClaimUntil, field.TypeTime, value)
+		_node.IdleSuspendClaimUntil = &value
+	}
+	if value, ok := _c.mutation.AutoSuspendClaimReason(); ok {
+		_spec.SetField(agent.FieldAutoSuspendClaimReason, field.TypeString, value)
+		_node.AutoSuspendClaimReason = &value
 	}
 	if nodes := _c.mutation.ProjectIDs(); len(nodes) > 0 {
 		edge := &sqlgraph.EdgeSpec{
@@ -2141,6 +2378,22 @@ func (_c *AgentCreate) createSpec() (*Agent, *sqlgraph.CreateSpec) {
 			Bidi:    false,
 			Target: &sqlgraph.EdgeTarget{
 				IDSpec: sqlgraph.NewFieldSpec(brokerreportedrun.FieldID, field.TypeUUID),
+			},
+		}
+		for _, k := range nodes {
+			edge.Target.Nodes = append(edge.Target.Nodes, k)
+		}
+		_spec.Edges = append(_spec.Edges, edge)
+	}
+	if nodes := _c.mutation.SuspendScreenIDs(); len(nodes) > 0 {
+		edge := &sqlgraph.EdgeSpec{
+			Rel:     sqlgraph.O2O,
+			Inverse: false,
+			Table:   agent.SuspendScreenTable,
+			Columns: []string{agent.SuspendScreenColumn},
+			Bidi:    false,
+			Target: &sqlgraph.EdgeTarget{
+				IDSpec: sqlgraph.NewFieldSpec(agentsuspendscreen.FieldID, field.TypeUUID),
 			},
 		}
 		for _, k := range nodes {
@@ -2512,6 +2765,36 @@ func (u *AgentUpsert) ClearStalledFromActivity() *AgentUpsert {
 	return u
 }
 
+// SetSuspendReason sets the "suspend_reason" field.
+func (u *AgentUpsert) SetSuspendReason(v string) *AgentUpsert {
+	u.Set(agent.FieldSuspendReason, v)
+	return u
+}
+
+// UpdateSuspendReason sets the "suspend_reason" field to the value that was provided on create.
+func (u *AgentUpsert) UpdateSuspendReason() *AgentUpsert {
+	u.SetExcluded(agent.FieldSuspendReason)
+	return u
+}
+
+// ClearSuspendReason clears the value of the "suspend_reason" field.
+func (u *AgentUpsert) ClearSuspendReason() *AgentUpsert {
+	u.SetNull(agent.FieldSuspendReason)
+	return u
+}
+
+// SetSuspendPolicy sets the "suspend_policy" field.
+func (u *AgentUpsert) SetSuspendPolicy(v agent.SuspendPolicy) *AgentUpsert {
+	u.Set(agent.FieldSuspendPolicy, v)
+	return u
+}
+
+// UpdateSuspendPolicy sets the "suspend_policy" field to the value that was provided on create.
+func (u *AgentUpsert) UpdateSuspendPolicy() *AgentUpsert {
+	u.SetExcluded(agent.FieldSuspendPolicy)
+	return u
+}
+
 // SetCurrentTurns sets the "current_turns" field.
 func (u *AgentUpsert) SetCurrentTurns(v int) *AgentUpsert {
 	u.Set(agent.FieldCurrentTurns, v)
@@ -2869,6 +3152,42 @@ func (u *AgentUpsert) UpdateLastActivityEvent() *AgentUpsert {
 // ClearLastActivityEvent clears the value of the "last_activity_event" field.
 func (u *AgentUpsert) ClearLastActivityEvent() *AgentUpsert {
 	u.SetNull(agent.FieldLastActivityEvent)
+	return u
+}
+
+// SetLastLiveProcessAt sets the "last_live_process_at" field.
+func (u *AgentUpsert) SetLastLiveProcessAt(v time.Time) *AgentUpsert {
+	u.Set(agent.FieldLastLiveProcessAt, v)
+	return u
+}
+
+// UpdateLastLiveProcessAt sets the "last_live_process_at" field to the value that was provided on create.
+func (u *AgentUpsert) UpdateLastLiveProcessAt() *AgentUpsert {
+	u.SetExcluded(agent.FieldLastLiveProcessAt)
+	return u
+}
+
+// ClearLastLiveProcessAt clears the value of the "last_live_process_at" field.
+func (u *AgentUpsert) ClearLastLiveProcessAt() *AgentUpsert {
+	u.SetNull(agent.FieldLastLiveProcessAt)
+	return u
+}
+
+// SetLastLiveWorkAt sets the "last_live_work_at" field.
+func (u *AgentUpsert) SetLastLiveWorkAt(v time.Time) *AgentUpsert {
+	u.Set(agent.FieldLastLiveWorkAt, v)
+	return u
+}
+
+// UpdateLastLiveWorkAt sets the "last_live_work_at" field to the value that was provided on create.
+func (u *AgentUpsert) UpdateLastLiveWorkAt() *AgentUpsert {
+	u.SetExcluded(agent.FieldLastLiveWorkAt)
+	return u
+}
+
+// ClearLastLiveWorkAt clears the value of the "last_live_work_at" field.
+func (u *AgentUpsert) ClearLastLiveWorkAt() *AgentUpsert {
+	u.SetNull(agent.FieldLastLiveWorkAt)
 	return u
 }
 
@@ -3508,6 +3827,42 @@ func (u *AgentUpsert) ClearDeletionRequest() *AgentUpsert {
 	return u
 }
 
+// SetDeletionRetryCount sets the "deletion_retry_count" field.
+func (u *AgentUpsert) SetDeletionRetryCount(v int) *AgentUpsert {
+	u.Set(agent.FieldDeletionRetryCount, v)
+	return u
+}
+
+// UpdateDeletionRetryCount sets the "deletion_retry_count" field to the value that was provided on create.
+func (u *AgentUpsert) UpdateDeletionRetryCount() *AgentUpsert {
+	u.SetExcluded(agent.FieldDeletionRetryCount)
+	return u
+}
+
+// AddDeletionRetryCount adds v to the "deletion_retry_count" field.
+func (u *AgentUpsert) AddDeletionRetryCount(v int) *AgentUpsert {
+	u.Add(agent.FieldDeletionRetryCount, v)
+	return u
+}
+
+// SetDeletionNextRetryAt sets the "deletion_next_retry_at" field.
+func (u *AgentUpsert) SetDeletionNextRetryAt(v time.Time) *AgentUpsert {
+	u.Set(agent.FieldDeletionNextRetryAt, v)
+	return u
+}
+
+// UpdateDeletionNextRetryAt sets the "deletion_next_retry_at" field to the value that was provided on create.
+func (u *AgentUpsert) UpdateDeletionNextRetryAt() *AgentUpsert {
+	u.SetExcluded(agent.FieldDeletionNextRetryAt)
+	return u
+}
+
+// ClearDeletionNextRetryAt clears the value of the "deletion_next_retry_at" field.
+func (u *AgentUpsert) ClearDeletionNextRetryAt() *AgentUpsert {
+	u.SetNull(agent.FieldDeletionNextRetryAt)
+	return u
+}
+
 // SetRunIntent sets the "run_intent" field.
 func (u *AgentUpsert) SetRunIntent(v string) *AgentUpsert {
 	u.Set(agent.FieldRunIntent, v)
@@ -3757,6 +4112,96 @@ func (u *AgentUpsert) UpdateSoftDeleteOpID() *AgentUpsert {
 // ClearSoftDeleteOpID clears the value of the "soft_delete_op_id" field.
 func (u *AgentUpsert) ClearSoftDeleteOpID() *AgentUpsert {
 	u.SetNull(agent.FieldSoftDeleteOpID)
+	return u
+}
+
+// SetActivitySince sets the "activity_since" field.
+func (u *AgentUpsert) SetActivitySince(v time.Time) *AgentUpsert {
+	u.Set(agent.FieldActivitySince, v)
+	return u
+}
+
+// UpdateActivitySince sets the "activity_since" field to the value that was provided on create.
+func (u *AgentUpsert) UpdateActivitySince() *AgentUpsert {
+	u.SetExcluded(agent.FieldActivitySince)
+	return u
+}
+
+// ClearActivitySince clears the value of the "activity_since" field.
+func (u *AgentUpsert) ClearActivitySince() *AgentUpsert {
+	u.SetNull(agent.FieldActivitySince)
+	return u
+}
+
+// SetLastDeliveryAt sets the "last_delivery_at" field.
+func (u *AgentUpsert) SetLastDeliveryAt(v time.Time) *AgentUpsert {
+	u.Set(agent.FieldLastDeliveryAt, v)
+	return u
+}
+
+// UpdateLastDeliveryAt sets the "last_delivery_at" field to the value that was provided on create.
+func (u *AgentUpsert) UpdateLastDeliveryAt() *AgentUpsert {
+	u.SetExcluded(agent.FieldLastDeliveryAt)
+	return u
+}
+
+// ClearLastDeliveryAt clears the value of the "last_delivery_at" field.
+func (u *AgentUpsert) ClearLastDeliveryAt() *AgentUpsert {
+	u.SetNull(agent.FieldLastDeliveryAt)
+	return u
+}
+
+// SetLastAttachedAt sets the "last_attached_at" field.
+func (u *AgentUpsert) SetLastAttachedAt(v time.Time) *AgentUpsert {
+	u.Set(agent.FieldLastAttachedAt, v)
+	return u
+}
+
+// UpdateLastAttachedAt sets the "last_attached_at" field to the value that was provided on create.
+func (u *AgentUpsert) UpdateLastAttachedAt() *AgentUpsert {
+	u.SetExcluded(agent.FieldLastAttachedAt)
+	return u
+}
+
+// ClearLastAttachedAt clears the value of the "last_attached_at" field.
+func (u *AgentUpsert) ClearLastAttachedAt() *AgentUpsert {
+	u.SetNull(agent.FieldLastAttachedAt)
+	return u
+}
+
+// SetIdleSuspendClaimUntil sets the "idle_suspend_claim_until" field.
+func (u *AgentUpsert) SetIdleSuspendClaimUntil(v time.Time) *AgentUpsert {
+	u.Set(agent.FieldIdleSuspendClaimUntil, v)
+	return u
+}
+
+// UpdateIdleSuspendClaimUntil sets the "idle_suspend_claim_until" field to the value that was provided on create.
+func (u *AgentUpsert) UpdateIdleSuspendClaimUntil() *AgentUpsert {
+	u.SetExcluded(agent.FieldIdleSuspendClaimUntil)
+	return u
+}
+
+// ClearIdleSuspendClaimUntil clears the value of the "idle_suspend_claim_until" field.
+func (u *AgentUpsert) ClearIdleSuspendClaimUntil() *AgentUpsert {
+	u.SetNull(agent.FieldIdleSuspendClaimUntil)
+	return u
+}
+
+// SetAutoSuspendClaimReason sets the "auto_suspend_claim_reason" field.
+func (u *AgentUpsert) SetAutoSuspendClaimReason(v string) *AgentUpsert {
+	u.Set(agent.FieldAutoSuspendClaimReason, v)
+	return u
+}
+
+// UpdateAutoSuspendClaimReason sets the "auto_suspend_claim_reason" field to the value that was provided on create.
+func (u *AgentUpsert) UpdateAutoSuspendClaimReason() *AgentUpsert {
+	u.SetExcluded(agent.FieldAutoSuspendClaimReason)
+	return u
+}
+
+// ClearAutoSuspendClaimReason clears the value of the "auto_suspend_claim_reason" field.
+func (u *AgentUpsert) ClearAutoSuspendClaimReason() *AgentUpsert {
+	u.SetNull(agent.FieldAutoSuspendClaimReason)
 	return u
 }
 
@@ -4187,6 +4632,41 @@ func (u *AgentUpsertOne) ClearStalledFromActivity() *AgentUpsertOne {
 	})
 }
 
+// SetSuspendReason sets the "suspend_reason" field.
+func (u *AgentUpsertOne) SetSuspendReason(v string) *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.SetSuspendReason(v)
+	})
+}
+
+// UpdateSuspendReason sets the "suspend_reason" field to the value that was provided on create.
+func (u *AgentUpsertOne) UpdateSuspendReason() *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.UpdateSuspendReason()
+	})
+}
+
+// ClearSuspendReason clears the value of the "suspend_reason" field.
+func (u *AgentUpsertOne) ClearSuspendReason() *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.ClearSuspendReason()
+	})
+}
+
+// SetSuspendPolicy sets the "suspend_policy" field.
+func (u *AgentUpsertOne) SetSuspendPolicy(v agent.SuspendPolicy) *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.SetSuspendPolicy(v)
+	})
+}
+
+// UpdateSuspendPolicy sets the "suspend_policy" field to the value that was provided on create.
+func (u *AgentUpsertOne) UpdateSuspendPolicy() *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.UpdateSuspendPolicy()
+	})
+}
+
 // SetCurrentTurns sets the "current_turns" field.
 func (u *AgentUpsertOne) SetCurrentTurns(v int) *AgentUpsertOne {
 	return u.Update(func(s *AgentUpsert) {
@@ -4604,6 +5084,48 @@ func (u *AgentUpsertOne) UpdateLastActivityEvent() *AgentUpsertOne {
 func (u *AgentUpsertOne) ClearLastActivityEvent() *AgentUpsertOne {
 	return u.Update(func(s *AgentUpsert) {
 		s.ClearLastActivityEvent()
+	})
+}
+
+// SetLastLiveProcessAt sets the "last_live_process_at" field.
+func (u *AgentUpsertOne) SetLastLiveProcessAt(v time.Time) *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.SetLastLiveProcessAt(v)
+	})
+}
+
+// UpdateLastLiveProcessAt sets the "last_live_process_at" field to the value that was provided on create.
+func (u *AgentUpsertOne) UpdateLastLiveProcessAt() *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.UpdateLastLiveProcessAt()
+	})
+}
+
+// ClearLastLiveProcessAt clears the value of the "last_live_process_at" field.
+func (u *AgentUpsertOne) ClearLastLiveProcessAt() *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.ClearLastLiveProcessAt()
+	})
+}
+
+// SetLastLiveWorkAt sets the "last_live_work_at" field.
+func (u *AgentUpsertOne) SetLastLiveWorkAt(v time.Time) *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.SetLastLiveWorkAt(v)
+	})
+}
+
+// UpdateLastLiveWorkAt sets the "last_live_work_at" field to the value that was provided on create.
+func (u *AgentUpsertOne) UpdateLastLiveWorkAt() *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.UpdateLastLiveWorkAt()
+	})
+}
+
+// ClearLastLiveWorkAt clears the value of the "last_live_work_at" field.
+func (u *AgentUpsertOne) ClearLastLiveWorkAt() *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.ClearLastLiveWorkAt()
 	})
 }
 
@@ -5349,6 +5871,48 @@ func (u *AgentUpsertOne) ClearDeletionRequest() *AgentUpsertOne {
 	})
 }
 
+// SetDeletionRetryCount sets the "deletion_retry_count" field.
+func (u *AgentUpsertOne) SetDeletionRetryCount(v int) *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.SetDeletionRetryCount(v)
+	})
+}
+
+// AddDeletionRetryCount adds v to the "deletion_retry_count" field.
+func (u *AgentUpsertOne) AddDeletionRetryCount(v int) *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.AddDeletionRetryCount(v)
+	})
+}
+
+// UpdateDeletionRetryCount sets the "deletion_retry_count" field to the value that was provided on create.
+func (u *AgentUpsertOne) UpdateDeletionRetryCount() *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.UpdateDeletionRetryCount()
+	})
+}
+
+// SetDeletionNextRetryAt sets the "deletion_next_retry_at" field.
+func (u *AgentUpsertOne) SetDeletionNextRetryAt(v time.Time) *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.SetDeletionNextRetryAt(v)
+	})
+}
+
+// UpdateDeletionNextRetryAt sets the "deletion_next_retry_at" field to the value that was provided on create.
+func (u *AgentUpsertOne) UpdateDeletionNextRetryAt() *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.UpdateDeletionNextRetryAt()
+	})
+}
+
+// ClearDeletionNextRetryAt clears the value of the "deletion_next_retry_at" field.
+func (u *AgentUpsertOne) ClearDeletionNextRetryAt() *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.ClearDeletionNextRetryAt()
+	})
+}
+
 // SetRunIntent sets the "run_intent" field.
 func (u *AgentUpsertOne) SetRunIntent(v string) *AgentUpsertOne {
 	return u.Update(func(s *AgentUpsert) {
@@ -5640,6 +6204,111 @@ func (u *AgentUpsertOne) UpdateSoftDeleteOpID() *AgentUpsertOne {
 func (u *AgentUpsertOne) ClearSoftDeleteOpID() *AgentUpsertOne {
 	return u.Update(func(s *AgentUpsert) {
 		s.ClearSoftDeleteOpID()
+	})
+}
+
+// SetActivitySince sets the "activity_since" field.
+func (u *AgentUpsertOne) SetActivitySince(v time.Time) *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.SetActivitySince(v)
+	})
+}
+
+// UpdateActivitySince sets the "activity_since" field to the value that was provided on create.
+func (u *AgentUpsertOne) UpdateActivitySince() *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.UpdateActivitySince()
+	})
+}
+
+// ClearActivitySince clears the value of the "activity_since" field.
+func (u *AgentUpsertOne) ClearActivitySince() *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.ClearActivitySince()
+	})
+}
+
+// SetLastDeliveryAt sets the "last_delivery_at" field.
+func (u *AgentUpsertOne) SetLastDeliveryAt(v time.Time) *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.SetLastDeliveryAt(v)
+	})
+}
+
+// UpdateLastDeliveryAt sets the "last_delivery_at" field to the value that was provided on create.
+func (u *AgentUpsertOne) UpdateLastDeliveryAt() *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.UpdateLastDeliveryAt()
+	})
+}
+
+// ClearLastDeliveryAt clears the value of the "last_delivery_at" field.
+func (u *AgentUpsertOne) ClearLastDeliveryAt() *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.ClearLastDeliveryAt()
+	})
+}
+
+// SetLastAttachedAt sets the "last_attached_at" field.
+func (u *AgentUpsertOne) SetLastAttachedAt(v time.Time) *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.SetLastAttachedAt(v)
+	})
+}
+
+// UpdateLastAttachedAt sets the "last_attached_at" field to the value that was provided on create.
+func (u *AgentUpsertOne) UpdateLastAttachedAt() *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.UpdateLastAttachedAt()
+	})
+}
+
+// ClearLastAttachedAt clears the value of the "last_attached_at" field.
+func (u *AgentUpsertOne) ClearLastAttachedAt() *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.ClearLastAttachedAt()
+	})
+}
+
+// SetIdleSuspendClaimUntil sets the "idle_suspend_claim_until" field.
+func (u *AgentUpsertOne) SetIdleSuspendClaimUntil(v time.Time) *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.SetIdleSuspendClaimUntil(v)
+	})
+}
+
+// UpdateIdleSuspendClaimUntil sets the "idle_suspend_claim_until" field to the value that was provided on create.
+func (u *AgentUpsertOne) UpdateIdleSuspendClaimUntil() *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.UpdateIdleSuspendClaimUntil()
+	})
+}
+
+// ClearIdleSuspendClaimUntil clears the value of the "idle_suspend_claim_until" field.
+func (u *AgentUpsertOne) ClearIdleSuspendClaimUntil() *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.ClearIdleSuspendClaimUntil()
+	})
+}
+
+// SetAutoSuspendClaimReason sets the "auto_suspend_claim_reason" field.
+func (u *AgentUpsertOne) SetAutoSuspendClaimReason(v string) *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.SetAutoSuspendClaimReason(v)
+	})
+}
+
+// UpdateAutoSuspendClaimReason sets the "auto_suspend_claim_reason" field to the value that was provided on create.
+func (u *AgentUpsertOne) UpdateAutoSuspendClaimReason() *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.UpdateAutoSuspendClaimReason()
+	})
+}
+
+// ClearAutoSuspendClaimReason clears the value of the "auto_suspend_claim_reason" field.
+func (u *AgentUpsertOne) ClearAutoSuspendClaimReason() *AgentUpsertOne {
+	return u.Update(func(s *AgentUpsert) {
+		s.ClearAutoSuspendClaimReason()
 	})
 }
 
@@ -6237,6 +6906,41 @@ func (u *AgentUpsertBulk) ClearStalledFromActivity() *AgentUpsertBulk {
 	})
 }
 
+// SetSuspendReason sets the "suspend_reason" field.
+func (u *AgentUpsertBulk) SetSuspendReason(v string) *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.SetSuspendReason(v)
+	})
+}
+
+// UpdateSuspendReason sets the "suspend_reason" field to the value that was provided on create.
+func (u *AgentUpsertBulk) UpdateSuspendReason() *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.UpdateSuspendReason()
+	})
+}
+
+// ClearSuspendReason clears the value of the "suspend_reason" field.
+func (u *AgentUpsertBulk) ClearSuspendReason() *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.ClearSuspendReason()
+	})
+}
+
+// SetSuspendPolicy sets the "suspend_policy" field.
+func (u *AgentUpsertBulk) SetSuspendPolicy(v agent.SuspendPolicy) *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.SetSuspendPolicy(v)
+	})
+}
+
+// UpdateSuspendPolicy sets the "suspend_policy" field to the value that was provided on create.
+func (u *AgentUpsertBulk) UpdateSuspendPolicy() *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.UpdateSuspendPolicy()
+	})
+}
+
 // SetCurrentTurns sets the "current_turns" field.
 func (u *AgentUpsertBulk) SetCurrentTurns(v int) *AgentUpsertBulk {
 	return u.Update(func(s *AgentUpsert) {
@@ -6654,6 +7358,48 @@ func (u *AgentUpsertBulk) UpdateLastActivityEvent() *AgentUpsertBulk {
 func (u *AgentUpsertBulk) ClearLastActivityEvent() *AgentUpsertBulk {
 	return u.Update(func(s *AgentUpsert) {
 		s.ClearLastActivityEvent()
+	})
+}
+
+// SetLastLiveProcessAt sets the "last_live_process_at" field.
+func (u *AgentUpsertBulk) SetLastLiveProcessAt(v time.Time) *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.SetLastLiveProcessAt(v)
+	})
+}
+
+// UpdateLastLiveProcessAt sets the "last_live_process_at" field to the value that was provided on create.
+func (u *AgentUpsertBulk) UpdateLastLiveProcessAt() *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.UpdateLastLiveProcessAt()
+	})
+}
+
+// ClearLastLiveProcessAt clears the value of the "last_live_process_at" field.
+func (u *AgentUpsertBulk) ClearLastLiveProcessAt() *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.ClearLastLiveProcessAt()
+	})
+}
+
+// SetLastLiveWorkAt sets the "last_live_work_at" field.
+func (u *AgentUpsertBulk) SetLastLiveWorkAt(v time.Time) *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.SetLastLiveWorkAt(v)
+	})
+}
+
+// UpdateLastLiveWorkAt sets the "last_live_work_at" field to the value that was provided on create.
+func (u *AgentUpsertBulk) UpdateLastLiveWorkAt() *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.UpdateLastLiveWorkAt()
+	})
+}
+
+// ClearLastLiveWorkAt clears the value of the "last_live_work_at" field.
+func (u *AgentUpsertBulk) ClearLastLiveWorkAt() *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.ClearLastLiveWorkAt()
 	})
 }
 
@@ -7399,6 +8145,48 @@ func (u *AgentUpsertBulk) ClearDeletionRequest() *AgentUpsertBulk {
 	})
 }
 
+// SetDeletionRetryCount sets the "deletion_retry_count" field.
+func (u *AgentUpsertBulk) SetDeletionRetryCount(v int) *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.SetDeletionRetryCount(v)
+	})
+}
+
+// AddDeletionRetryCount adds v to the "deletion_retry_count" field.
+func (u *AgentUpsertBulk) AddDeletionRetryCount(v int) *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.AddDeletionRetryCount(v)
+	})
+}
+
+// UpdateDeletionRetryCount sets the "deletion_retry_count" field to the value that was provided on create.
+func (u *AgentUpsertBulk) UpdateDeletionRetryCount() *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.UpdateDeletionRetryCount()
+	})
+}
+
+// SetDeletionNextRetryAt sets the "deletion_next_retry_at" field.
+func (u *AgentUpsertBulk) SetDeletionNextRetryAt(v time.Time) *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.SetDeletionNextRetryAt(v)
+	})
+}
+
+// UpdateDeletionNextRetryAt sets the "deletion_next_retry_at" field to the value that was provided on create.
+func (u *AgentUpsertBulk) UpdateDeletionNextRetryAt() *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.UpdateDeletionNextRetryAt()
+	})
+}
+
+// ClearDeletionNextRetryAt clears the value of the "deletion_next_retry_at" field.
+func (u *AgentUpsertBulk) ClearDeletionNextRetryAt() *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.ClearDeletionNextRetryAt()
+	})
+}
+
 // SetRunIntent sets the "run_intent" field.
 func (u *AgentUpsertBulk) SetRunIntent(v string) *AgentUpsertBulk {
 	return u.Update(func(s *AgentUpsert) {
@@ -7690,6 +8478,111 @@ func (u *AgentUpsertBulk) UpdateSoftDeleteOpID() *AgentUpsertBulk {
 func (u *AgentUpsertBulk) ClearSoftDeleteOpID() *AgentUpsertBulk {
 	return u.Update(func(s *AgentUpsert) {
 		s.ClearSoftDeleteOpID()
+	})
+}
+
+// SetActivitySince sets the "activity_since" field.
+func (u *AgentUpsertBulk) SetActivitySince(v time.Time) *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.SetActivitySince(v)
+	})
+}
+
+// UpdateActivitySince sets the "activity_since" field to the value that was provided on create.
+func (u *AgentUpsertBulk) UpdateActivitySince() *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.UpdateActivitySince()
+	})
+}
+
+// ClearActivitySince clears the value of the "activity_since" field.
+func (u *AgentUpsertBulk) ClearActivitySince() *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.ClearActivitySince()
+	})
+}
+
+// SetLastDeliveryAt sets the "last_delivery_at" field.
+func (u *AgentUpsertBulk) SetLastDeliveryAt(v time.Time) *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.SetLastDeliveryAt(v)
+	})
+}
+
+// UpdateLastDeliveryAt sets the "last_delivery_at" field to the value that was provided on create.
+func (u *AgentUpsertBulk) UpdateLastDeliveryAt() *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.UpdateLastDeliveryAt()
+	})
+}
+
+// ClearLastDeliveryAt clears the value of the "last_delivery_at" field.
+func (u *AgentUpsertBulk) ClearLastDeliveryAt() *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.ClearLastDeliveryAt()
+	})
+}
+
+// SetLastAttachedAt sets the "last_attached_at" field.
+func (u *AgentUpsertBulk) SetLastAttachedAt(v time.Time) *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.SetLastAttachedAt(v)
+	})
+}
+
+// UpdateLastAttachedAt sets the "last_attached_at" field to the value that was provided on create.
+func (u *AgentUpsertBulk) UpdateLastAttachedAt() *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.UpdateLastAttachedAt()
+	})
+}
+
+// ClearLastAttachedAt clears the value of the "last_attached_at" field.
+func (u *AgentUpsertBulk) ClearLastAttachedAt() *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.ClearLastAttachedAt()
+	})
+}
+
+// SetIdleSuspendClaimUntil sets the "idle_suspend_claim_until" field.
+func (u *AgentUpsertBulk) SetIdleSuspendClaimUntil(v time.Time) *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.SetIdleSuspendClaimUntil(v)
+	})
+}
+
+// UpdateIdleSuspendClaimUntil sets the "idle_suspend_claim_until" field to the value that was provided on create.
+func (u *AgentUpsertBulk) UpdateIdleSuspendClaimUntil() *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.UpdateIdleSuspendClaimUntil()
+	})
+}
+
+// ClearIdleSuspendClaimUntil clears the value of the "idle_suspend_claim_until" field.
+func (u *AgentUpsertBulk) ClearIdleSuspendClaimUntil() *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.ClearIdleSuspendClaimUntil()
+	})
+}
+
+// SetAutoSuspendClaimReason sets the "auto_suspend_claim_reason" field.
+func (u *AgentUpsertBulk) SetAutoSuspendClaimReason(v string) *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.SetAutoSuspendClaimReason(v)
+	})
+}
+
+// UpdateAutoSuspendClaimReason sets the "auto_suspend_claim_reason" field to the value that was provided on create.
+func (u *AgentUpsertBulk) UpdateAutoSuspendClaimReason() *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.UpdateAutoSuspendClaimReason()
+	})
+}
+
+// ClearAutoSuspendClaimReason clears the value of the "auto_suspend_claim_reason" field.
+func (u *AgentUpsertBulk) ClearAutoSuspendClaimReason() *AgentUpsertBulk {
+	return u.Update(func(s *AgentUpsert) {
+		s.ClearAutoSuspendClaimReason()
 	})
 }
 

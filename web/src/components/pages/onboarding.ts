@@ -25,6 +25,8 @@ import {
 } from '../shared/test-hub-banner.js';
 
 import { apiFetch, extractApiError } from '../../client/api.js';
+import { getBrandName } from '../../client/branding.js';
+import { observeBranding } from '../shared/brand-mark.js';
 import { dispatchMembershipChanged } from '../../utils/membership-events.js';
 import { loadPage } from '../../client/navigation.js';
 import type { HarnessConfig } from '../../shared/types.js';
@@ -54,6 +56,8 @@ interface OnboardingStatus {
   imageRegistrySource?: string;
   /** The value the wizard may pre-fill and save; never a node env. */
   imageRegistrySaveable?: string;
+  /** Effective hub-scope image tag (e.g. release version), or omitted for :latest. */
+  imageTag?: string;
   gitVersion?: string;
   gitVersionOK?: boolean;
   gcloudADCAvailable?: boolean;
@@ -86,6 +90,18 @@ export function registryPrefill(
     input: saveable || DEFAULT_REGISTRY_SUGGESTION,
     fromNodeEnv: status?.imageRegistrySource === 'node_env',
   };
+}
+
+/**
+ * Formats the example image reference shown in the registry step preview.
+ * Uses the hub's effective image tag (e.g. a release version like
+ * `v0.4.0-preview.3`) when reported, falling back to `latest` for dev
+ * builds or hubs that do not report `imageTag`.
+ */
+export function registryPreviewImage(registryInput: string, imageTag?: string): string {
+  const registry = registryInput.trim() || 'your-registry';
+  const tag = imageTag?.trim() || 'latest';
+  return `${registry}/scion-claude:${tag}`;
 }
 
 /** One vendored skill pin of the welcome project manifest. */
@@ -147,6 +163,35 @@ export function welcomeResultNote(result: WelcomeResult | null): string {
   }
 }
 
+export interface ImageStatusPill {
+  cssClass: 'done' | 'pulling' | 'error' | 'queued';
+  label: string;
+  needsPull: boolean;
+}
+
+/**
+ * Maps a harness image's status and source to the Step 5 pill presentation
+ * and whether the image still needs a pull.
+ */
+export function resolveImageStatusPill(
+  imageStatus: string | undefined,
+  source?: string
+): ImageStatusPill {
+  if (imageStatus === 'valid') {
+    if (source === 'local') {
+      return { cssClass: 'done', label: '✓ ready', needsPull: false };
+    }
+    return { cssClass: 'pulling', label: '↓ available', needsPull: true };
+  }
+  if (imageStatus === 'invalid' || imageStatus === 'missing') {
+    return { cssClass: 'error', label: '✗ not found', needsPull: true };
+  }
+  if (imageStatus === 'error') {
+    return { cssClass: 'error', label: '⚠ error', needsPull: true };
+  }
+  return { cssClass: 'queued', label: '? unknown', needsPull: true };
+}
+
 interface DiagnosticResult {
   name: string;
   status: 'pass' | 'warn' | 'fail';
@@ -156,6 +201,8 @@ interface DiagnosticResult {
 interface SystemCheckResponse {
   results: DiagnosticResult[];
   ready: boolean;
+  gitVersion?: string;
+  gitVersionOK?: boolean;
 }
 
 interface RuntimeResponse {
@@ -194,6 +241,7 @@ export class ScionPageOnboarding extends LitElement {
   // Step 3: Registry
   @state() private imageRegistry = '';
   @state() private registryInput = '';
+  @state() private imageTag = '';
   /** The server's SCION_IMAGE_REGISTRY sets the registry; no save needed. */
   @state() private registryFromNodeEnv = false;
   @state() private registrySaving = false;
@@ -244,6 +292,11 @@ export class ScionPageOnboarding extends LitElement {
   /** The test-hub banner's status (shared/test-hub-banner.ts). */
   private _testHubBanner = new TestHubBannerController(this, { standalone: true });
 
+  constructor() {
+    super();
+    observeBranding(this);
+  }
+
   static override styles = css`
     ${testHubBannerStyles}
     ${standaloneTestHubBannerStyles}
@@ -254,7 +307,7 @@ export class ScionPageOnboarding extends LitElement {
       justify-content: center;
       min-height: 100vh;
       background: var(--scion-bg, #f8fafc);
-      font-family: var(--scion-font, system-ui, -apple-system, sans-serif);
+      font-family: var(--scion-font-sans, system-ui, -apple-system, sans-serif);
     }
 
     .wizard {
@@ -664,6 +717,7 @@ export class ScionPageOnboarding extends LitElement {
       this.imageRegistry = prefill.effective;
       this.registryInput = prefill.input;
       this.registryFromNodeEnv = prefill.fromNodeEnv;
+      this.imageTag = status?.imageTag ?? '';
       if (status?.gitVersion !== undefined) this.gitVersion = status.gitVersion;
       if (status?.gitVersionOK !== undefined) this.gitVersionOK = status.gitVersionOK;
       if (status?.gcloudADCAvailable) this.gcloudADCAvailable = true;
@@ -763,7 +817,7 @@ export class ScionPageOnboarding extends LitElement {
 
   private renderIdentity() {
     return html`
-      <h1>Welcome to Scion</h1>
+      <h1>Welcome to ${getBrandName()}</h1>
       <p>Let's get your workstation set up. First, tell us who you are.</p>
 
       <div class="form-group">
@@ -913,10 +967,34 @@ export class ScionPageOnboarding extends LitElement {
       const data = (await res.json()) as SystemCheckResponse;
       this.checkResults = data.results;
       this.checkReady = data.ready;
+      if (data.gitVersion !== undefined) {
+        this.gitVersion = data.gitVersion;
+      } else if (data.gitVersionOK !== undefined) {
+        this.gitVersion = '';
+      }
+      if (data.gitVersionOK !== undefined) {
+        this.gitVersionOK = data.gitVersionOK;
+      }
+      if (data.gitVersion !== undefined || data.gitVersionOK !== undefined) {
+        this.updateCachedOnboardingGitVersion(this.gitVersion, this.gitVersionOK);
+      }
     } catch {
       this.error = 'Failed to connect to the server.';
     } finally {
       this.stepLoading = false;
+    }
+  }
+
+  private updateCachedOnboardingGitVersion(gitVersion: string, gitVersionOK: boolean): void {
+    const stored = sessionStorage.getItem(ONBOARDING_STATUS_KEY);
+    if (!stored) return;
+    try {
+      const status = JSON.parse(stored) as OnboardingStatus;
+      status.gitVersion = gitVersion;
+      status.gitVersionOK = gitVersionOK;
+      sessionStorage.setItem(ONBOARDING_STATUS_KEY, JSON.stringify(status));
+    } catch {
+      /* ignore parse errors */
     }
   }
 
@@ -1068,8 +1146,8 @@ export class ScionPageOnboarding extends LitElement {
         ></sl-input>
       </div>
       <p style="font-size:0.8125rem;color:var(--scion-text-muted,#64748b);">
-        Images like <code>${this.registryInput || 'your-registry'}/scion-claude:latest</code> will
-        be pulled during setup.
+        Images like <code>${registryPreviewImage(this.registryInput, this.imageTag)}</code> will be
+        pulled during setup.
       </p>
       <div class="footer">
         <sl-button
@@ -1145,7 +1223,7 @@ export class ScionPageOnboarding extends LitElement {
       const cs = this.imageCheckStatuses.get(hc.id);
       const status = cs?.imageStatus ?? hc.imageStatus ?? 'unknown';
       const source = cs?.source;
-      return !(status === 'valid' && source === 'local');
+      return resolveImageStatusPill(status, source).needsPull;
     });
     return html`
       <h2>AI Harnesses</h2>
@@ -1191,6 +1269,7 @@ export class ScionPageOnboarding extends LitElement {
                 const imageStatus = cs?.imageStatus ?? hc.imageStatus ?? 'unknown';
                 const source = cs?.source;
                 const checking = cs?.checking ?? false;
+                const pill = resolveImageStatusPill(imageStatus, source);
                 const imageName = hc.config?.image ?? '';
                 const displayName = hc.displayName || hc.name;
 
@@ -1220,15 +1299,7 @@ export class ScionPageOnboarding extends LitElement {
                       ? html`<span class="image-status pulling"
                           ><sl-spinner></sl-spinner> checking</span
                         >`
-                      : imageStatus === 'valid' && source === 'local'
-                        ? html`<span class="image-status done">✓ ready</span>`
-                        : imageStatus === 'valid' && source === 'registry'
-                          ? html`<span class="image-status pulling">↓ available</span>`
-                          : imageStatus === 'invalid'
-                            ? html`<span class="image-status error">✗ not found</span>`
-                            : imageStatus === 'error'
-                              ? html`<span class="image-status error">⚠ error</span>`
-                              : html`<span class="image-status queued">? unknown</span>`}
+                      : html`<span class="image-status ${pill.cssClass}">${pill.label}</span>`}
                   </div>
                 `;
               })}
@@ -1362,7 +1433,13 @@ export class ScionPageOnboarding extends LitElement {
   private async checkStaleImageStatuses(): Promise<void> {
     const staleConfigs = this.harnessConfigs.filter((hc) => {
       if (!hc.config?.image) return false;
+      if (this.imageCheckStatuses.get(hc.id)?.checking) return false;
       if (hc.imageStatus === 'unknown' || !hc.imageStatus) return true;
+      // Persisted harness-config rows omit image source (local vs registry),
+      // so re-check valid configs when source has not been resolved yet.
+      if (hc.imageStatus === 'valid' && !this.imageCheckStatuses.get(hc.id)?.source) {
+        return true;
+      }
       if (hc.imageStatusCheckedAt) {
         const checkedAt = new Date(hc.imageStatusCheckedAt).getTime();
         return Date.now() - checkedAt > 5 * 60 * 1000;
@@ -1535,8 +1612,8 @@ export class ScionPageOnboarding extends LitElement {
     return html`
       <h2>Welcome project</h2>
       <p>
-        Scion can set up a "welcome" project with the latest agent-team templates and a coordinator
-        agent that greets you in chat.
+        ${getBrandName()} can set up a "welcome" project with the latest agent-team templates and a
+        coordinator agent that greets you in chat.
       </p>
       ${this.welcomePhase === 'loading'
         ? html`<div class="loading-state">
@@ -1610,7 +1687,7 @@ export class ScionPageOnboarding extends LitElement {
         const cs = this.imageCheckStatuses.get(hc.id);
         const status = cs?.imageStatus ?? hc.imageStatus ?? 'unknown';
         const source = cs?.source;
-        return !(status === 'valid' && source === 'local');
+        return resolveImageStatusPill(status, source).needsPull;
       })
       .map((hc) => hc.slug);
 
@@ -1750,6 +1827,7 @@ export class ScionPageOnboarding extends LitElement {
         return;
       }
       this.imageRegistry = this.registryInput.trim();
+      this.imageCheckStatuses = new Map();
       await this.checkBrokerAfterRegistrySave();
     } catch {
       this.error = 'Failed to connect to the server.';

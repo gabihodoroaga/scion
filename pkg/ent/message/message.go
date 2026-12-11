@@ -44,12 +44,36 @@ const (
 	FieldDispatchFailureReason = "dispatch_failure_reason"
 	// FieldDispatchedAt holds the string denoting the dispatched_at field in the database.
 	FieldDispatchedAt = "dispatched_at"
+	// FieldDeliveredAt holds the string denoting the delivered_at field in the database.
+	FieldDeliveredAt = "delivered_at"
+	// FieldDeliveryID holds the string denoting the delivery_id field in the database.
+	FieldDeliveryID = "delivery_id"
+	// FieldDeliveringAt holds the string denoting the delivering_at field in the database.
+	FieldDeliveringAt = "delivering_at"
+	// FieldDeliveryOutcome holds the string denoting the delivery_outcome field in the database.
+	FieldDeliveryOutcome = "delivery_outcome"
+	// FieldHoldUntil holds the string denoting the hold_until field in the database.
+	FieldHoldUntil = "hold_until"
+	// FieldHoldLaunchID holds the string denoting the hold_launch_id field in the database.
+	FieldHoldLaunchID = "hold_launch_id"
+	// FieldHoldKind holds the string denoting the hold_kind field in the database.
+	FieldHoldKind = "hold_kind"
+	// FieldNotReached holds the string denoting the not_reached field in the database.
+	FieldNotReached = "not_reached"
+	// FieldNotReachedAt holds the string denoting the not_reached_at field in the database.
+	FieldNotReachedAt = "not_reached_at"
+	// FieldChatV2Origin holds the string denoting the chat_v2_origin field in the database.
+	FieldChatV2Origin = "chat_v2_origin"
+	// FieldFanoutCopy holds the string denoting the fanout_copy field in the database.
+	FieldFanoutCopy = "fanout_copy"
+	// FieldFanoutPrimaryID holds the string denoting the fanout_primary_id field in the database.
+	FieldFanoutPrimaryID = "fanout_primary_id"
 	// FieldChannel holds the string denoting the channel field in the database.
 	FieldChannel = "channel"
-	// FieldThreadID holds the string denoting the thread_id field in the database.
-	FieldThreadID = "thread_id"
 	// FieldConversationID holds the string denoting the conversation_id field in the database.
 	FieldConversationID = "conversation_id"
+	// FieldConversationSeq holds the string denoting the conversation_seq field in the database.
+	FieldConversationSeq = "conversation_seq"
 	// FieldSenderProjectID holds the string denoting the sender_project_id field in the database.
 	FieldSenderProjectID = "sender_project_id"
 	// FieldRecipientProjectID holds the string denoting the recipient_project_id field in the database.
@@ -58,6 +82,10 @@ const (
 	FieldAuthorizingUserID = "authorizing_user_id"
 	// FieldDelegationGrantID holds the string denoting the delegation_grant_id field in the database.
 	FieldDelegationGrantID = "delegation_grant_id"
+	// FieldScheduledEventID holds the string denoting the scheduled_event_id field in the database.
+	FieldScheduledEventID = "scheduled_event_id"
+	// FieldTriggerFireID holds the string denoting the trigger_fire_id field in the database.
+	FieldTriggerFireID = "trigger_fire_id"
 	// FieldCreated holds the string denoting the created field in the database.
 	FieldCreated = "created"
 	// Table holds the table name of the message in the database.
@@ -82,13 +110,27 @@ var Columns = []string{
 	FieldDispatchState,
 	FieldDispatchFailureReason,
 	FieldDispatchedAt,
+	FieldDeliveredAt,
+	FieldDeliveryID,
+	FieldDeliveringAt,
+	FieldDeliveryOutcome,
+	FieldHoldUntil,
+	FieldHoldLaunchID,
+	FieldHoldKind,
+	FieldNotReached,
+	FieldNotReachedAt,
+	FieldChatV2Origin,
+	FieldFanoutCopy,
+	FieldFanoutPrimaryID,
 	FieldChannel,
-	FieldThreadID,
 	FieldConversationID,
+	FieldConversationSeq,
 	FieldSenderProjectID,
 	FieldRecipientProjectID,
 	FieldAuthorizingUserID,
 	FieldDelegationGrantID,
+	FieldScheduledEventID,
+	FieldTriggerFireID,
 	FieldCreated,
 }
 
@@ -117,10 +159,26 @@ var (
 	DefaultRead bool
 	// DefaultDispatchState holds the default value on creation for the "dispatch_state" field.
 	DefaultDispatchState string
+	// DeliveryIDValidator is a validator for the "delivery_id" field. It is called by the builders before save.
+	DeliveryIDValidator func(string) error
+	// DeliveryOutcomeValidator is a validator for the "delivery_outcome" field. It is called by the builders before save.
+	DeliveryOutcomeValidator func(string) error
+	// HoldLaunchIDValidator is a validator for the "hold_launch_id" field. It is called by the builders before save.
+	HoldLaunchIDValidator func(string) error
+	// HoldKindValidator is a validator for the "hold_kind" field. It is called by the builders before save.
+	HoldKindValidator func(string) error
+	// NotReachedValidator is a validator for the "not_reached" field. It is called by the builders before save.
+	NotReachedValidator func(string) error
+	// DefaultChatV2Origin holds the default value on creation for the "chat_v2_origin" field.
+	DefaultChatV2Origin bool
+	// DefaultFanoutCopy holds the default value on creation for the "fanout_copy" field.
+	DefaultFanoutCopy bool
 	// ChannelValidator is a validator for the "channel" field. It is called by the builders before save.
 	ChannelValidator func(string) error
-	// ThreadIDValidator is a validator for the "thread_id" field. It is called by the builders before save.
-	ThreadIDValidator func(string) error
+	// ScheduledEventIDValidator is a validator for the "scheduled_event_id" field. It is called by the builders before save.
+	ScheduledEventIDValidator func(string) error
+	// TriggerFireIDValidator is a validator for the "trigger_fire_id" field. It is called by the builders before save.
+	TriggerFireIDValidator func(string) error
 	// DefaultCreated holds the default value on creation for the "created" field.
 	DefaultCreated func() time.Time
 	// DefaultID holds the default value on creation for the "id" field.
@@ -210,19 +268,79 @@ func ByDispatchedAt(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldDispatchedAt, opts...).ToFunc()
 }
 
+// ByDeliveredAt orders the results by the delivered_at field.
+func ByDeliveredAt(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldDeliveredAt, opts...).ToFunc()
+}
+
+// ByDeliveryID orders the results by the delivery_id field.
+func ByDeliveryID(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldDeliveryID, opts...).ToFunc()
+}
+
+// ByDeliveringAt orders the results by the delivering_at field.
+func ByDeliveringAt(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldDeliveringAt, opts...).ToFunc()
+}
+
+// ByDeliveryOutcome orders the results by the delivery_outcome field.
+func ByDeliveryOutcome(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldDeliveryOutcome, opts...).ToFunc()
+}
+
+// ByHoldUntil orders the results by the hold_until field.
+func ByHoldUntil(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldHoldUntil, opts...).ToFunc()
+}
+
+// ByHoldLaunchID orders the results by the hold_launch_id field.
+func ByHoldLaunchID(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldHoldLaunchID, opts...).ToFunc()
+}
+
+// ByHoldKind orders the results by the hold_kind field.
+func ByHoldKind(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldHoldKind, opts...).ToFunc()
+}
+
+// ByNotReached orders the results by the not_reached field.
+func ByNotReached(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldNotReached, opts...).ToFunc()
+}
+
+// ByNotReachedAt orders the results by the not_reached_at field.
+func ByNotReachedAt(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldNotReachedAt, opts...).ToFunc()
+}
+
+// ByChatV2Origin orders the results by the chat_v2_origin field.
+func ByChatV2Origin(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldChatV2Origin, opts...).ToFunc()
+}
+
+// ByFanoutCopy orders the results by the fanout_copy field.
+func ByFanoutCopy(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldFanoutCopy, opts...).ToFunc()
+}
+
+// ByFanoutPrimaryID orders the results by the fanout_primary_id field.
+func ByFanoutPrimaryID(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldFanoutPrimaryID, opts...).ToFunc()
+}
+
 // ByChannel orders the results by the channel field.
 func ByChannel(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldChannel, opts...).ToFunc()
 }
 
-// ByThreadID orders the results by the thread_id field.
-func ByThreadID(opts ...sql.OrderTermOption) OrderOption {
-	return sql.OrderByField(FieldThreadID, opts...).ToFunc()
-}
-
 // ByConversationID orders the results by the conversation_id field.
 func ByConversationID(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldConversationID, opts...).ToFunc()
+}
+
+// ByConversationSeq orders the results by the conversation_seq field.
+func ByConversationSeq(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldConversationSeq, opts...).ToFunc()
 }
 
 // BySenderProjectID orders the results by the sender_project_id field.
@@ -243,6 +361,16 @@ func ByAuthorizingUserID(opts ...sql.OrderTermOption) OrderOption {
 // ByDelegationGrantID orders the results by the delegation_grant_id field.
 func ByDelegationGrantID(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldDelegationGrantID, opts...).ToFunc()
+}
+
+// ByScheduledEventID orders the results by the scheduled_event_id field.
+func ByScheduledEventID(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldScheduledEventID, opts...).ToFunc()
+}
+
+// ByTriggerFireID orders the results by the trigger_fire_id field.
+func ByTriggerFireID(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldTriggerFireID, opts...).ToFunc()
 }
 
 // ByCreated orders the results by the created field.

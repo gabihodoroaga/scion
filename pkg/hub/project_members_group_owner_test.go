@@ -90,8 +90,9 @@ func TestProjectMembersGroup_AdoptDoesNotRefillOwnerID(t *testing.T) {
 // TestProjectMembersGroup_RemovedCreatorDeniedGroupMutations is the
 // ptone/scion#2599 regression: a creator removed without a transfer (no
 // binding, OwnerID still names them) must not mutate the members group.
-// Group reads are not asserted as denied: group.read comes from the
-// hub-member binding, not from Group.OwnerID.
+// Because project members groups are filtered by project read access, the
+// removed creator receives 404 on the group endpoints; the direct authz
+// subtest also confirms group mutation permissions are denied.
 func TestProjectMembersGroup_RemovedCreatorDeniedGroupMutations(t *testing.T) {
 	groupPath := func(g *store.Group) string { return "/api/v1/groups/" + g.ID }
 
@@ -100,7 +101,7 @@ func TestProjectMembersGroup_RemovedCreatorDeniedGroupMutations(t *testing.T) {
 		newcomer := createStaleOwnerUser(t, f.s, tid("mg-owner-newcomer"), "mg-newcomer@test.com")
 		rec := doRequestAsUser(t, f.srv, f.creator, http.MethodPost, groupPath(g)+"/members",
 			map[string]string{"memberType": "user", "memberId": newcomer.ID})
-		assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+		assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
 		_, err := f.s.GetGroupMembership(context.Background(), g.ID, store.GroupMemberTypeUser, newcomer.ID)
 		assert.ErrorIs(t, err, store.ErrNotFound, "add must not create a membership")
 	})
@@ -109,7 +110,7 @@ func TestProjectMembersGroup_RemovedCreatorDeniedGroupMutations(t *testing.T) {
 		f, g, existing := setupStaleOwnerMembersGroup(t)
 		rec := doRequestAsUser(t, f.srv, f.creator, http.MethodDelete,
 			groupPath(g)+"/members/user/"+existing.ID, nil)
-		assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+		assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
 		_, err := f.s.GetGroupMembership(context.Background(), g.ID, store.GroupMemberTypeUser, existing.ID)
 		assert.NoError(t, err, "remove must not delete the membership")
 	})
@@ -118,7 +119,7 @@ func TestProjectMembersGroup_RemovedCreatorDeniedGroupMutations(t *testing.T) {
 		f, g, _ := setupStaleOwnerMembersGroup(t)
 		rec := doRequestAsUser(t, f.srv, f.creator, http.MethodPatch, groupPath(g),
 			map[string]string{"name": "Renamed By Removed Creator", "ownerId": f.creator.ID})
-		assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+		assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
 		stored := membersGroupFor(t, f.s, f.project)
 		assert.Equal(t, g.Name, stored.Name, "PATCH must not rename the group")
 		assert.Empty(t, stored.OwnerID, "PATCH must not set an owner")
@@ -127,7 +128,7 @@ func TestProjectMembersGroup_RemovedCreatorDeniedGroupMutations(t *testing.T) {
 	t.Run("delete", func(t *testing.T) {
 		f, g, _ := setupStaleOwnerMembersGroup(t)
 		rec := doRequestAsUser(t, f.srv, f.creator, http.MethodDelete, groupPath(g), nil)
-		assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+		assert.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
 		_, err := f.s.GetGroup(context.Background(), g.ID)
 		assert.NoError(t, err, "DELETE must not delete the group")
 	})
@@ -780,7 +781,7 @@ func TestBackfillRoleBindings_ClearRunsWhenEarlierStepFails(t *testing.T) {
 		g.OwnerID = f.creator.ID
 		require.NoError(t, f.s.UpdateGroup(ctx, g))
 
-		err := BackfillRoleBindings(ctx, &backfillFailingStore{Store: f.s, failListUsers: true})
+		err := BackfillRoleBindings(ctx, (&backfillFailingStore{Store: f.s, failListUsers: true}).asStore())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "backfill user role bindings")
 		assert.Contains(t, err.Error(), "injected ListUsers failure")
@@ -793,7 +794,7 @@ func TestBackfillRoleBindings_ClearRunsWhenEarlierStepFails(t *testing.T) {
 	t.Run("both fail, both errors reported", func(t *testing.T) {
 		f, _, _ := setupStaleOwnerMembersGroup(t)
 		err := BackfillRoleBindings(context.Background(),
-			&backfillFailingStore{Store: f.s, failListUsers: true, failListGroups: true})
+			(&backfillFailingStore{Store: f.s, failListUsers: true, failListGroups: true}).asStore())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "injected ListUsers failure")
 		assert.Contains(t, err.Error(), "injected ListGroups failure")
@@ -869,9 +870,8 @@ func TestProjectMembersGroup_LegacyMarkerAdoptedAfterMigration(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, groupBindings, "adoption must not create a role binding naming the members group as principal")
 
-	// As for any canonical members group, re-ensure re-adds the creator as a
-	// group owner member (no project authority under PM1).
-	membership, err := s.GetGroupMembership(ctx, legacy.ID, store.GroupMemberTypeUser, creator.ID)
-	require.NoError(t, err)
-	assert.Equal(t, store.GroupMemberRoleOwner, membership.Role)
+	// Adopting an existing members group must not re-add a creator who holds
+	// no project role binding (ptone/scion#2723).
+	_, err = s.GetGroupMembership(ctx, legacy.ID, store.GroupMemberTypeUser, creator.ID)
+	assert.ErrorIs(t, err, store.ErrNotFound)
 }

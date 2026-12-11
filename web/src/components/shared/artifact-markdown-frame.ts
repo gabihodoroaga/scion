@@ -115,10 +115,26 @@ export class ScionArtifactMarkdownFrame extends LitElement {
       text: v('--scion-text'),
       muted: v('--scion-text-muted'),
       border: v('--scion-border'),
+      borderHover: v('--scion-border-hover'),
       subtle: v('--scion-bg-subtle'),
       surface: v('--scion-surface'),
       link: v('--sl-color-primary-600'),
+      errorBg: v('--scion-error-bg'),
+      errorBorder: v('--scion-error-border'),
+      errorText: v('--scion-error-text'),
+      reviewInsText: v('--scion-review-ins-text'),
+      reviewInsBg: v('--scion-review-ins-bg'),
+      reviewDelText: v('--scion-review-del-text'),
+      reviewDelBg: v('--scion-review-del-bg'),
+      reviewHlBg: v('--scion-review-hl-bg'),
+      reviewNoteText: v('--scion-review-note-text'),
+      reviewNoteBg: v('--scion-review-note-bg'),
+      reviewNoteBlockText: v('--sl-color-violet-900'),
+      reviewNoteBlockBg: v('--sl-color-violet-50'),
+      reviewNoteLine: v('--scion-review-note-line'),
       fontMono: v('--scion-font-mono'),
+      radiusSm: v('--scion-radius-sm'),
+      radius: v('--scion-radius'),
     };
   }
 
@@ -129,11 +145,11 @@ export class ScionArtifactMarkdownFrame extends LitElement {
         this.critic === 'clean' || this.critic === 'accept'
           ? projectCritic(this.content, this.critic)
           : this.content;
-      const clean = renderer.render(source, {
+      const fragment = renderer.renderInertFragment(source, {
         criticMarks: this.critic === 'marks',
         criticAuthor: this.noteAuthor,
       });
-      const body = rewriteImages(clean, {
+      const body = rewriteImages(fragment, {
         id: this.artifactId,
         seq: this.seq,
         entryPath: this.entryPath,

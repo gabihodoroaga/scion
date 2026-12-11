@@ -42,6 +42,20 @@ type AgentStatusResult struct {
 	// (stopped or error); otherwise "". Callers use it to keep firing the
 	// stopped/error notifications and hooks that write would have fired.
 	HaltedFrom string
+	// Unstalled is true when this write cleared the stalled marker because
+	// the container reported stall-suppressing live work
+	// (ptone/scion#7855). The activity changed, so the caller publishes it
+	// even for a heartbeat-only report.
+	Unstalled bool
+	// PriorPhase is the phase the locked row had before this write.
+	PriorPhase string
+	// WrittenPhase is the phase this write actually persisted to the row
+	// after all store-level guards (delete hold, reincarnation in flight,
+	// run check, restart window, sticky suspended/halted, halt upgrade,
+	// idle-suspend TOCTOU), or "" when no phase was written.
+	WrittenPhase string
+	// RunID is the locked row's run ID at the time of this write.
+	RunID string
 }
 
 // IsHaltEvidence reports whether an exit reason shows that the platform,

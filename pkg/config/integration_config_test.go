@@ -677,6 +677,35 @@ func TestIsSecretConfigKey_A2AApiKey(t *testing.T) {
 	}
 }
 
+func TestHubProducerSecretKeys(t *testing.T) {
+	keys := HubProducerSecretKeys()
+	if len(keys) == 0 {
+		t.Fatal("HubProducerSecretKeys returned empty slice")
+	}
+	seen := make(map[string]bool, len(keys))
+	for i, k := range keys {
+		if seen[k] {
+			t.Errorf("duplicate key %q in HubProducerSecretKeys", k)
+		}
+		seen[k] = true
+		if i > 0 && keys[i-1] > k {
+			t.Errorf("HubProducerSecretKeys not sorted: %q > %q", keys[i-1], k)
+		}
+	}
+	for plugin, mappings := range PluginSecretKeyMap {
+		for _, m := range mappings {
+			if !seen[m.SecretKey] {
+				t.Errorf("PluginSecretKeyMap[%q] key %q missing from HubProducerSecretKeys", plugin, m.SecretKey)
+			}
+		}
+	}
+	for _, ghKey := range []string{SecretGitHubAppPrivateKey, SecretGitHubAppWebhookSecret} {
+		if !seen[ghKey] {
+			t.Errorf("GitHub App key %q missing from HubProducerSecretKeys", ghKey)
+		}
+	}
+}
+
 func TestLoadPluginConfigFile_FiltersSecretKeys(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "plugin.yaml")
@@ -708,5 +737,62 @@ func TestLoadPluginConfigFile_FiltersSecretKeys(t *testing.T) {
 		if _, ok := result[key]; ok {
 			t.Errorf("secret key %q should have been filtered", key)
 		}
+	}
+}
+
+func TestCreatePluginConfigFile_DoesNotWriteDefaults(t *testing.T) {
+	for _, pluginName := range []string{"teams", "slack", "discord", "telegram"} {
+		t.Run(pluginName, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "scion-"+pluginName+".yaml")
+			if err := CreatePluginConfigFile(pluginName, path); err != nil {
+				t.Fatalf("CreatePluginConfigFile(%q) failed: %v", pluginName, err)
+			}
+
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("ReadFile(%q) failed: %v", path, err)
+			}
+			wantHeader := "# Scion plugin configuration for " + pluginName + "\n"
+			if string(raw) != wantHeader {
+				t.Errorf("file content = %q, want %q", string(raw), wantHeader)
+			}
+
+			p, err := NewYAMLConfigProvider(path)
+			if err != nil {
+				t.Fatalf("NewYAMLConfigProvider failed: %v", err)
+			}
+			loaded, err := p.Load(context.Background())
+			if err != nil {
+				t.Fatalf("Load() failed: %v", err)
+			}
+			if len(loaded) != 0 {
+				t.Errorf("expected empty config map from newly created file, got %v", loaded)
+			}
+
+			merged, err := LoadPluginConfigFile(path, nil)
+			if err != nil {
+				t.Fatalf("LoadPluginConfigFile() failed: %v", err)
+			}
+			if len(merged) != 0 {
+				t.Errorf("expected empty merged config map, got %v", merged)
+			}
+		})
+	}
+}
+
+func TestLoadPluginConfigFile_PreservesExistingStoredDBPath(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "scion-teams.yaml")
+	existing := "# Scion plugin configuration for teams\ndb_path: \"~/.scion/scion-teams.db\"\n"
+	if err := os.WriteFile(path, []byte(existing), 0600); err != nil {
+		t.Fatalf("WriteFile failed: %v", err)
+	}
+
+	got, err := LoadPluginConfigFile(path, nil)
+	if err != nil {
+		t.Fatalf("LoadPluginConfigFile failed: %v", err)
+	}
+	if got["db_path"] != "~/.scion/scion-teams.db" {
+		t.Errorf("db_path = %q, want %q", got["db_path"], "~/.scion/scion-teams.db")
 	}
 }

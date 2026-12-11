@@ -20,12 +20,12 @@
  * and the test-login endpoint available. Waits for the health endpoint before
  * returning.
  *
- * With `testIdentities: true` (and `testLogin: false`) it starts a throwaway
- * member-level test hub instead: hub-issued test identities on, the test
- * infrastructure marker written to the temp database first (it holds the
- * hub-local key for test identity web sessions), and a private HOME and
- * environment under the temp dir. See README.md ("Test identity browser
- * sessions").
+ * Every hub is a hosted member-level test hub (--test-mode=member with a
+ * random pinned hub id, server.hub.class: test and the test infrastructure
+ * marker written to the temp database first): a hosted server runs with dev
+ * auth only on such a designated test hub. Every hub also gets a fresh
+ * temporary HOME under the temp dir and a SCION_*-free environment. See
+ * README.md ("Test identity browser sessions").
  */
 
 import * as crypto from 'node:crypto';
@@ -62,12 +62,14 @@ export interface HubState {
   devToken: string;
   /** False after restartHubWithoutDevAuth; unset (dev auth on) otherwise. */
   devAuth?: boolean;
-  /** Hub id of a member-level test hub (testIdentities), else unset. */
+  /** Hub id of the member-level test hub (every hub the harness starts). */
   hubId?: string;
-  /** Private HOME of a member-level test hub (under dbDir), else unset. */
+  /** Private HOME of the throwaway hub (under dbDir). */
   homeDir?: string;
   /** The `server start` flags, by name only (no values), in start order. */
   startFlags?: string[];
+  /** Path to the redacted hub stdout/stderr log file, when StartHubOptions.logFile was set. */
+  logFile?: string;
 }
 
 /** The flag names of a command line (`--name` or `--name=value` gives `--name`); values are dropped. */
@@ -97,9 +99,8 @@ export interface StartHubOptions {
    * such as SCION_IMAGE_REGISTRY or SCION_SERVER_HUB_LAUNCHTIMEOUT.
    * Experiments are not environment settings: use experiments or
    * startupExperiments.
-   * Applied over the harness environment (also over the SCION_*-free
-   * environment of a member-level test hub). Keys the harness owns
-   * (HARNESS_OWNED_ENV) are refused.
+   * Applied over the harness's SCION_*-free environment. Keys the harness
+   * owns (HARNESS_OWNED_ENV) are refused.
    */
   env?: Record<string, string>;
   /**
@@ -111,6 +112,12 @@ export interface StartHubOptions {
    * registers either way. Default false.
    */
   runtimeBroker?: boolean;
+  /**
+   * Override the hub's decision dismiss minimum age for test-mode hubs only
+   * (`--test-decision-dismiss-min-age=<duration>`, e.g. `'10s'`, ptone/scion#8582).
+   * Requires `testIdentities: true` (`--test-mode=member:<hub id>`).
+   */
+  decisionDismissMinAge?: string;
   /** Hub binary to run. Default: build/scion. For the harness's own tests. */
   binary?: string;
   /**
@@ -129,6 +136,11 @@ export interface StartHubOptions {
    * restartHubWithoutDevAuth. Default: none.
    */
   experiments?: string[];
+  /**
+   * Optional file path to append redacted hub stdout/stderr lines to
+   * (mode 0o600), so specs can inspect structured server log records.
+   */
+  logFile?: string;
 }
 
 /**
@@ -228,7 +240,7 @@ export function hubBinaryPath(): string {
 }
 
 /**
- * The environment of a member-level test hub and of CLI calls against it:
+ * The environment of a throwaway hub and of CLI calls against it:
  * the caller's environment without any SCION_* variable (inherited hub,
  * project or token settings must not reach the throwaway hub),
  * with a private HOME and human CLI mode.
@@ -236,7 +248,7 @@ export function hubBinaryPath(): string {
 function isolatedEnv(homeDir: string, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(process.env)) {
-    if (!key.startsWith('SCION_')) env[key] = value;
+    if (!key.toUpperCase().startsWith('SCION_')) env[key] = value;
   }
   return { ...env, HOME: homeDir, SCION_CLI_MODE: 'human', ...extra };
 }
@@ -320,6 +332,7 @@ interface HubLaunch {
   cwd: string;
   baseURL: string;
   child: ChildProcess;
+  logFile?: string;
 }
 const launches = new Map<string, HubLaunch>();
 
@@ -341,8 +354,12 @@ async function launchHub(
   cwd: string,
   baseURL: string,
   onSpawn?: (child: ChildProcess) => void,
-  requireDevToken = true
+  requireDevToken = true,
+  logFile?: string
 ): Promise<LaunchedHub> {
+  if (logFile) {
+    fs.writeFileSync(logFile, '', { mode: 0o600, flag: 'a' });
+  }
   const hubProcess = spawn(binary, args, {
     cwd,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -361,22 +378,41 @@ async function launchHub(
     }
   };
 
-  // Log hub output for debugging and capture the dev token file path
-  hubProcess.stdout?.on('data', (data: Buffer) => {
-    const lines = data.toString().trim().split('\n');
-    for (const line of lines) {
-      console.log(`[hub:stdout] ${redact(line)}`);
+  // Buffer chunks by newline so multi-chunk JSON log lines stay intact.
+  const attachStream = (stream: NodeJS.ReadableStream | null, label: 'stdout' | 'stderr') => {
+    if (!stream) return;
+    let pending = '';
+    const emitLine = (raw: string) => {
+      const line = raw.replace(/\r$/, '');
+      if (!line) return;
+      const safe = redact(line);
+      console.log(`[hub:${label}] ${safe}`);
+      if (logFile) {
+        try {
+          fs.appendFileSync(logFile, `${safe}\n`, { mode: 0o600 });
+        } catch {
+          // Best-effort log capture (e.g. teardown may remove the temp dir while exiting).
+        }
+      }
       captureDevTokenFile(line);
-    }
-  });
+    };
+    stream.on('data', (data: Buffer) => {
+      pending += data.toString('utf8');
+      const parts = pending.split('\n');
+      pending = parts.pop() ?? '';
+      for (const part of parts) emitLine(part);
+    });
+    stream.on('end', () => {
+      if (pending) {
+        emitLine(pending);
+        pending = '';
+      }
+    });
+  };
 
-  hubProcess.stderr?.on('data', (data: Buffer) => {
-    const lines = data.toString().trim().split('\n');
-    for (const line of lines) {
-      console.log(`[hub:stderr] ${redact(line)}`);
-      captureDevTokenFile(line);
-    }
-  });
+  // Log hub output for debugging and capture the dev token file path
+  attachStream(hubProcess.stdout, 'stdout');
+  attachStream(hubProcess.stderr, 'stderr');
 
   hubProcess.on('error', (err) => {
     console.error(`[hub] Process error: ${err.message}`);
@@ -505,6 +541,9 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubState>
   if (options.runtimeBroker && !testIdentities) {
     throw new Error('startHub: runtimeBroker needs testIdentities (a private HOME)');
   }
+  if (options.decisionDismissMinAge && !testIdentities) {
+    throw new Error('startHub: decisionDismissMinAge needs testIdentities (--test-mode)');
+  }
 
   // Build assets and binary
   if (options.build ?? true) {
@@ -516,23 +555,21 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubState>
   const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'scion-e2e-db-'));
   const dbPath = path.join(dbDir, 'e2e.db');
 
-  // A member-level test hub gets its own HOME and hub id, and its database
-  // is marked as test infrastructure before the hub starts (the hub reads
-  // the marker, and the web session key in it, only at startup).
-  let hubId: string | undefined;
-  let homeDir: string | undefined;
-  let env: NodeJS.ProcessEnv = {
-    ...process.env,
-    // The binary restricts commands by CLI mode; server requires human mode
-    SCION_CLI_MODE: 'human',
-  };
-  if (testIdentities) {
-    hubId = crypto.randomBytes(6).toString('hex');
-    homeDir = path.join(dbDir, 'home');
-    fs.mkdirSync(homeDir, { mode: 0o700 });
-    // --test-mode=member requires the hub class "test" and the marker for
-    // this hub id (written below); the hub id binding is in the flag value.
-    env = isolatedEnv(homeDir, { SCION_SERVER_HUB_HUBID: hubId, SCION_SERVER_HUB_CLASS: 'test' });
+  // Every throwaway hub is a member-level test hub (--test-mode=member)
+  // with a fresh temporary HOME under dbDir and a SCION_*-scrubbed
+  // environment, so the caller's Scion settings and home directory never
+  // leak into it. Its database is marked as test infrastructure before the
+  // hub starts (the hub reads the marker, and the web session key in it,
+  // only at startup): a hosted server runs with dev auth only on a
+  // designated test hub, which needs the hub class "test", a pinned hub id
+  // that matches the --test-mode binding, and the marker for this hub id
+  // (written below).
+  const hubId = crypto.randomBytes(6).toString('hex');
+  const testHubEnv = { SCION_SERVER_HUB_HUBID: hubId, SCION_SERVER_HUB_CLASS: 'test' };
+  const homeDir = path.join(dbDir, 'home');
+  fs.mkdirSync(homeDir, { mode: 0o700 });
+  let env: NodeJS.ProcessEnv = isolatedEnv(homeDir, testHubEnv);
+  {
     console.info(`[hub] Marking ${dbPath} as test infrastructure for hub ${hubId}...`);
     const markOut = execFileSync(
       binary,
@@ -568,6 +605,13 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubState>
 
   // Start the hub binary
   const webAssetsDir = path.join(WEB_DIR, 'dist', 'client');
+  // Tell the hub its public base URL matches baseURL (127.0.0.1:<port>) unless
+  // the caller explicitly overrides it via env; otherwise it defaults to
+  // http://localhost:<port>, which mismatches 127.0.0.1 in CSP host-sources.
+  const hasExplicitBaseURL = Object.keys(extraEnv).some((key) => {
+    const upper = key.toUpperCase();
+    return upper === 'SCION_SERVER_BASE_URL' || upper === 'SCION_SERVER_HUB_ENDPOINT';
+  });
   const args = [
     'server',
     'start',
@@ -576,6 +620,7 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubState>
     '127.0.0.1',
     '--web-port',
     String(port),
+    ...(hasExplicitBaseURL ? [] : ['--base-url', baseURL]),
     '--enable-hub',
     '--enable-web',
     '--hosted',
@@ -596,10 +641,23 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubState>
     args.push('--enable-runtime-broker=false');
   }
   if (testLogin) args.push('--enable-test-login', '--session-secret', E2E_SESSION_SECRET);
-  if (testIdentities) args.push(`--test-mode=member:${hubId}`);
+  args.push(`--test-mode=member:${hubId}`);
+  if (options.decisionDismissMinAge) {
+    args.push(`--test-decision-dismiss-min-age=${options.decisionDismissMinAge}`);
+  }
   args.push('--db', dbPath, '--web-assets-dir', webAssetsDir);
-  const cwd = homeDir ?? WORKSPACE_ROOT;
-  let { hubProcess, devToken } = await launchHub(binary, args, env, cwd, baseURL);
+  const cwd = homeDir;
+  const logFile = options.logFile;
+  let { hubProcess, devToken } = await launchHub(
+    binary,
+    args,
+    env,
+    cwd,
+    baseURL,
+    undefined,
+    true,
+    logFile
+  );
 
   // Startup-read experiments: set the overrides through the admin API,
   // then restart the hub on the same database, port, HOME and hub id, so
@@ -615,9 +673,18 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubState>
         `[hub] Restarting the hub for startup experiments: ${startupExperiments.join(', ')}`
       );
       await stopProcessGroup(hubProcess);
-      ({ hubProcess, devToken } = await launchHub(binary, args, env, cwd, baseURL, (child) => {
-        current = child;
-      }));
+      ({ hubProcess, devToken } = await launchHub(
+        binary,
+        args,
+        env,
+        cwd,
+        baseURL,
+        (child) => {
+          current = child;
+        },
+        true,
+        logFile
+      ));
     } catch (err) {
       killProcessGroup(current);
       throw err;
@@ -644,9 +711,10 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubState>
     baseURL,
     dbDir,
     devToken,
-    ...(hubId ? { hubId } : {}),
-    ...(homeDir ? { homeDir } : {}),
+    hubId,
+    homeDir,
     startFlags: flagNames(args),
+    ...(logFile ? { logFile } : {}),
   };
 
   // Write state file for teardown. It holds the dev token: owner-only, and
@@ -658,7 +726,15 @@ export async function startHub(options: StartHubOptions = {}): Promise<HubState>
   // Unref so the parent process can exit cleanly
   hubProcess.unref();
 
-  launches.set(path.resolve(stateFile), { binary, args, env, cwd, baseURL, child: hubProcess });
+  launches.set(path.resolve(stateFile), {
+    binary,
+    args,
+    env,
+    cwd,
+    baseURL,
+    child: hubProcess,
+    ...(logFile ? { logFile } : {}),
+  });
   return state;
 }
 
@@ -702,7 +778,8 @@ export async function restartHubWithoutDevAuth(stateFile: string = STATE_FILE): 
       (child) => {
         current = child;
       },
-      false
+      false,
+      launch.logFile
     ));
   } catch (err) {
     if (current) killProcessGroup(current);

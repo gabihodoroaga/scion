@@ -246,27 +246,32 @@ describe('chat thread row model memoization', () => {
   });
 
   it('does not rebuild the row model for context menu, preview, reply or edit state', async () => {
-    const thread = await mountThread();
-    const rows = vi.spyOn(thread, 'renderMessages');
-    const msg = thread.messages[0];
+    window.__SCION_FEATURES__ = { 'hub.attachment_artifacts': false };
+    try {
+      const thread = await mountThread();
+      const rows = vi.spyOn(thread, 'renderMessages');
+      const msg = thread.messages[0];
 
-    thread.contextMenuMessage = msg;
-    thread.contextMenuPosition = { x: 10, y: 10 };
-    thread.contextMenuAsSheet = false;
-    await thread.updateComplete;
-    thread.contextMenuMessage = null;
-    thread.composerReplyTo = { messageId: msg.id, senderName: 'me', content: 'hello' };
-    await thread.updateComplete;
-    thread.composerReplyTo = null;
-    thread.composerEditMessage = { messageId: msg.id, content: msg.msg };
-    await thread.updateComplete;
-    thread.composerEditMessage = null;
-    thread.filePreview = { kind: 'gcs', messageId: msg.id, bucket: 'b', object: 'o', name: 'o' };
-    await thread.updateComplete;
-    thread.filePreview = null;
-    await thread.updateComplete;
+      thread.contextMenuMessage = msg;
+      thread.contextMenuPosition = { x: 10, y: 10 };
+      thread.contextMenuAsSheet = false;
+      await thread.updateComplete;
+      thread.contextMenuMessage = null;
+      thread.composerReplyTo = { messageId: msg.id, senderName: 'me', content: 'hello' };
+      await thread.updateComplete;
+      thread.composerReplyTo = null;
+      thread.composerEditMessage = { messageId: msg.id, content: msg.msg };
+      await thread.updateComplete;
+      thread.composerEditMessage = null;
+      thread.filePreview = { kind: 'gcs', messageId: msg.id, bucket: 'b', object: 'o', name: 'o' };
+      await thread.updateComplete;
+      thread.filePreview = null;
+      await thread.updateComplete;
 
-    expect(rows).toHaveBeenCalledTimes(0);
+      expect(rows).toHaveBeenCalledTimes(0);
+    } finally {
+      delete window.__SCION_FEATURES__;
+    }
   });
 
   it('labels dates and names senders correctly after ingest', async () => {
@@ -365,20 +370,18 @@ describe('composer input work', () => {
     document.body.append(composer);
     await composer.updateComplete;
     const mention = composer.shadowRoot.querySelector('scion-mention-autocomplete');
-    const slash = composer.shadowRoot.querySelector('scion-slash-autocomplete');
-    await Promise.all([mention.updateComplete, slash.updateComplete]);
+    expect(composer.shadowRoot.querySelector('scion-slash-autocomplete')).toBeNull();
+    await mention.updateComplete;
     const mentionRender = vi.spyOn(mention, 'render');
-    const slashRender = vi.spyOn(slash, 'render');
     const textarea = document.createElement('textarea');
     vi.spyOn(composer, 'getTextareaElement').mockReturnValue(textarea);
     for (const value of ['h', 'he', 'hello']) {
       textarea.value = value;
       composer.handleInput({ target: { value } });
       await composer.updateComplete;
-      await Promise.all([mention.updateComplete, slash.updateComplete]);
+      await mention.updateComplete;
     }
     expect(mentionRender).not.toHaveBeenCalled();
-    expect(slashRender).not.toHaveBeenCalled();
   });
 
   it('preserves grapheme counts and does not rebuild the agent menu while typing', async () => {

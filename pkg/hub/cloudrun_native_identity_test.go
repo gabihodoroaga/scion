@@ -29,10 +29,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/agent/state"
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
+	"github.com/GoogleCloudPlatform/scion/pkg/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -242,7 +244,7 @@ func TestCloudRunIdentityRefusal_RelayNamesNoAccount(t *testing.T) {
 	}
 	// An unset mode names itself rather than an explicit block.
 	pre := &identityNotMappedPrecheck{Profile: "cr", Broker: "broker-cr", CloudRun: cloudRunRefusalNoBlockAccount, Agent: "agent-x"}
-	assert.Contains(t, pre.translate().Message, "an unset GCP identity")
+	assert.Contains(t, pre.Translate().Message, "an unset GCP identity")
 }
 
 // A Cloud Run refusal raised on the executing node is carried on the
@@ -910,9 +912,10 @@ func TestDispatch_CloudRunNativeRecordFailureRefuses(t *testing.T) {
 	}
 }
 
-// A broker read that fails refuses the native decision (the precheck
-// before it leaves an unreadable broker to the dispatch); with the
-// experiment off nothing is read.
+// A broker read that fails refuses the native decision whether the
+// hub.cloudrun_native_identity experiment is on or off (since a flat Cloud Run
+// broker is native regardless of the experiment); when the read succeeds with
+// the experiment off, a profile-based broker is not native.
 func TestMarkCloudRunNative_BrokerReadFailureRefuses(t *testing.T) {
 	ctx := context.Background()
 	injected := errors.New("injected store fault")
@@ -925,11 +928,15 @@ func TestMarkCloudRunNative_BrokerReadFailureRefuses(t *testing.T) {
 	assert.False(t, cloudRunNativeFrom(got))
 
 	d.SetDispatchExperimentsProvider(func() []string { return nil })
-	fs.brokerReads = 0
+	got, err = d.markCloudRunNative(ctx, a)
+	require.ErrorIs(t, err, injected)
+	assert.ErrorIs(t, err, errStartRequestNotSent)
+	assert.False(t, cloudRunNativeFrom(got))
+
+	fs.brokerErr = nil
 	got, err = d.markCloudRunNative(ctx, a)
 	require.NoError(t, err)
 	assert.False(t, cloudRunNativeFrom(got))
-	assert.Zero(t, fs.brokerReads, "experiment off: the broker is not read")
 }
 
 // The record is removed only by a confirmed stop or delete; a failed stop
@@ -978,6 +985,79 @@ func TestDispatch_CloudRunNativeClearedOnConfirmedStopOrDelete(t *testing.T) {
 	})
 }
 
+// nativeRecordedBrokerAgent returns a broker agent in phase with the native
+// Cloud Run decision recorded on its row, on a hub that soft-deletes.
+func nativeRecordedBrokerAgent(t *testing.T, srv *Server, s store.Store, suffix string, phase state.Phase) *store.Agent {
+	t.Helper()
+	srv.config.SoftDeleteRetention = time.Hour
+	agent := setupBrokerAgentInPhase(t, s, suffix, phase)
+	require.NoError(t, s.SetAgentNativeCloudRun(context.Background(), agent.ID, true))
+	require.True(t, crRecorded(t, s, agent.ID))
+	return agent
+}
+
+// A best-effort delete (a created row with no launch) that finalizes
+// without a confirmed broker delete removes the recorded native decision
+// before the soft delete, so the retained row does not keep it
+// (ptone/scion#7620). A failed mandatory dispatch keeps it.
+func TestAgentDelete_BestEffortClearsCloudRunNative(t *testing.T) {
+	t.Run("broker delete fails", func(t *testing.T) {
+		srv, s, _, disp := engineTestServer(t)
+		disp.setFn(func(context.Context, *store.Agent) error { return errors.New("broker delete failed") })
+		agent := nativeRecordedBrokerAgent(t, srv, s, "crbe-fail", state.PhaseCreated)
+
+		softDeleteForTest(t, srv, agent.ID)
+		assert.Equal(t, 1, disp.callCount(), "the broker is reachable, so the best-effort delete is sent")
+		got := mustGetAgent(t, s, agent.ID)
+		require.False(t, got.DeletedAt.IsZero(), "soft-deleted")
+		assert.False(t, crRecorded(t, s, agent.ID), "the soft-deleted row keeps no native decision")
+	})
+	t.Run("broker unreachable", func(t *testing.T) {
+		srv, s, _, disp := engineTestServer(t)
+		agent := nativeRecordedBrokerAgent(t, srv, s, "crbe-unreach", state.PhaseCreated)
+		broker, err := s.GetRuntimeBroker(context.Background(), agent.RuntimeBrokerID)
+		require.NoError(t, err)
+		broker.Status = store.BrokerStatusOffline
+		require.NoError(t, s.UpdateRuntimeBroker(context.Background(), broker))
+		require.False(t, srv.brokerReachable(context.Background(), agent))
+
+		softDeleteForTest(t, srv, agent.ID)
+		assert.Zero(t, disp.callCount(), "no dispatch to an unreachable broker")
+		got := mustGetAgent(t, s, agent.ID)
+		require.False(t, got.DeletedAt.IsZero(), "soft-deleted")
+		assert.False(t, crRecorded(t, s, agent.ID), "the soft-deleted row keeps no native decision")
+	})
+	t.Run("failed mandatory dispatch keeps it", func(t *testing.T) {
+		srv, s, _, disp := engineTestServer(t)
+		disp.setFn(func(context.Context, *store.Agent) error { return errors.New("broker delete failed") })
+		agent := nativeRecordedBrokerAgent(t, srv, s, "crbe-mand", state.PhaseRunning)
+
+		rec := doRequest(t, srv, http.MethodDelete, "/api/v1/agents/"+agent.ID, nil)
+		require.Equal(t, http.StatusBadGateway, rec.Code, rec.Body.String())
+		assert.True(t, mustGetAgent(t, s, agent.ID).DeletedAt.IsZero(), "the row is kept")
+		assert.True(t, crRecorded(t, s, agent.ID), "fails closed: the agent may still run")
+	})
+}
+
+// A restore removes a native decision the soft-deleted row still carries:
+// the restored agent runs nowhere until a later start (ptone/scion#7620).
+func TestRestoreAgent_ClearsCloudRunNative(t *testing.T) {
+	srv, s, _, _ := engineTestServer(t)
+	agent := nativeRecordedBrokerAgent(t, srv, s, "crrestore", state.PhaseStopped)
+
+	// The stub dispatcher confirms the teardown without the HTTP
+	// dispatcher's clear, so the soft-deleted row keeps the decision (the
+	// store clears only a live row).
+	softDeleteForTest(t, srv, agent.ID)
+	require.False(t, mustGetAgent(t, s, agent.ID).DeletedAt.IsZero(), "soft-deleted")
+	require.True(t, crRecorded(t, s, agent.ID), "precondition: the soft-deleted row carries the decision")
+
+	rec := restoreForTest(t, srv, agent.ID)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.True(t, mustGetAgent(t, s, agent.ID).DeletedAt.IsZero(), "restored")
+	assert.False(t, crRecorded(t, s, agent.ID), "the restored row carries no native decision")
+}
+
 // The recorded decision alone withholds the scope and refuses mint, with
 // the experiment off and a profile that is not native: it is read from the
 // agent row, so it holds across a hub restart.
@@ -1013,39 +1093,43 @@ func (s *crMintFaultStore) GetRuntimeBroker(ctx context.Context, id string) (*st
 
 // A broker lookup error with the experiment on fails the grant with
 // errMintLookup and answers both mint endpoints 500 with no GCP token
-// generated; with the experiment off nothing reads the broker.
+// A broker lookup failure refuses both token authorization and mint, with no
+// GCP token generated, whether hub.cloudrun_native_identity is on or off
+// (since flat Cloud Run brokers are native regardless of the experiment);
+// when the lookup succeeds with the experiment off, a profile-based broker is
+// allowed to mint.
 func TestAgentGCPToken_CloudRunLookupErrorRefuses(t *testing.T) {
 	srv, s := testServer(t)
-	wrapped, fault := installStoreFault(t, srv, func(inner store.Store, f *storeFaultSwitch) *crMintFaultStore {
+	_, fault := installStoreFault(t, srv, func(inner store.Store, f *storeFaultSwitch) *crMintFaultStore {
 		return &crMintFaultStore{Store: inner, fault: f}
 	})
 	f := newGCPMintFixtureOn(t, "crlookup", srv, s)
 	f.attachCRBroker(t, crProfile(time.Now()))
-	gen := &countingGCPTokenGenerator{}
-
-	setCloudRunNativeIdentity(t, srv, true)
-	fault.Arm()
-	_, err := srv.AuthorizeAgentToken(context.Background(), f.getAgent(t))
-	require.ErrorIs(t, err, errMintLookup)
-	srv.SetGCPTokenGenerator(gen)
-	for _, tc := range []struct {
-		path string
-		body interface{}
-	}{
-		{"/api/v1/agent/gcp-token", nil},
-		{"/api/v1/agent/gcp-identity-token", map[string]string{"audience": "https://example.com"}},
-	} {
-		rec := doRequestWithAgentToken(t, srv, http.MethodPost, tc.path, tc.body, f.Token)
-		assert.Equal(t, http.StatusInternalServerError, rec.Code, tc.path)
-	}
-	assert.Zero(t, gen.calls, "no GCP token generated")
 
 	setCloudRunNativeIdentity(t, srv, false)
-	wrapped.reads = 0
 	srv.SetGCPTokenGenerator(&mockGCPTokenGenerator{email: "hub-sa@test-hub-project.iam.gserviceaccount.com"})
 	assert.True(t, grantHasGCPScope(t, f))
 	assertMintAllowed(t, f)
-	assert.Zero(t, wrapped.reads, "experiment off: the broker is not read")
+
+	gen := &countingGCPTokenGenerator{}
+	srv.SetGCPTokenGenerator(gen)
+	fault.Arm()
+	for _, on := range []bool{true, false} {
+		setCloudRunNativeIdentity(t, srv, on)
+		_, err := srv.AuthorizeAgentToken(context.Background(), f.getAgent(t))
+		require.ErrorIs(t, err, errMintLookup)
+		for _, tc := range []struct {
+			path string
+			body interface{}
+		}{
+			{"/api/v1/agent/gcp-token", nil},
+			{"/api/v1/agent/gcp-identity-token", map[string]string{"audience": "https://example.com"}},
+		} {
+			rec := doRequestWithAgentToken(t, srv, http.MethodPost, tc.path, tc.body, f.Token)
+			assert.Equal(t, http.StatusInternalServerError, rec.Code, tc.path)
+		}
+	}
+	assert.Zero(t, gen.calls, "no GCP token generated")
 }
 
 // The gs:// link fetch resolves no account for a natively assigned agent
@@ -1055,19 +1139,21 @@ func TestResolveCurrentSA_CloudRunNativeIdentity(t *testing.T) {
 	f := newGCPMintFixture(t, "crgcs")
 	f.attachCRBroker(t, crProfile(time.Now()))
 
+	svc := f.Server.gcpSvc()
+
 	setCloudRunNativeIdentity(t, f.Server, false)
-	sa, reason := f.Server.resolveCurrentSA(ctx, f.getAgent(t))
+	sa, reason := svc.ResolveCurrentSA(ctx, f.getAgent(t))
 	require.NotNil(t, sa, "baseline: the account resolves")
 	assert.Empty(t, reason)
 
 	setCloudRunNativeIdentity(t, f.Server, true)
-	sa, reason = f.Server.resolveCurrentSA(ctx, f.getAgent(t))
+	sa, reason = svc.ResolveCurrentSA(ctx, f.getAgent(t))
 	assert.Nil(t, sa)
 	assert.Equal(t, GCSLinkReasonNativeIdentity, reason)
 
 	setCloudRunNativeIdentity(t, f.Server, false)
 	require.NoError(t, f.Store.SetAgentNativeCloudRun(ctx, f.AgentID, true))
-	sa, reason = f.Server.resolveCurrentSA(ctx, f.getAgent(t))
+	sa, reason = svc.ResolveCurrentSA(ctx, f.getAgent(t))
 	assert.Nil(t, sa)
 	assert.Equal(t, GCSLinkReasonNativeIdentity, reason, "the recorded decision alone gates it")
 }
@@ -1081,7 +1167,8 @@ func TestResolveCurrentSA_CloudRunLookupError(t *testing.T) {
 	f.attachCRBroker(t, crProfile(time.Now()))
 	setCloudRunNativeIdentity(t, srv, true)
 	fault.Arm()
-	sa, reason := srv.resolveCurrentSA(context.Background(), f.getAgent(t))
+	svc := srv.gcpSvc()
+	sa, reason := svc.ResolveCurrentSA(context.Background(), f.getAgent(t))
 	assert.Nil(t, sa)
 	assert.Equal(t, GCSLinkReasonSALookupFailed, reason)
 }
@@ -1095,7 +1182,7 @@ func TestNativeCloudRunEnvKeyReserved(t *testing.T) {
 	env := map[string]string{envNativeCloudRun: "1", "OTHER": "x"}
 	cls := map[string]api.EnvKind{envNativeCloudRun: api.EnvKindPlain}
 	applyNativeCloudRunEnv(env, &cls, false)
-	assert.Equal(t, map[string]string{"OTHER": "x"}, env)
+	testutil.AssertEnvMapEqual(t, map[string]string{"OTHER": "x"}, env)
 	_, classified := cls[envNativeCloudRun]
 	assert.False(t, classified)
 	applyNativeCloudRunEnv(env, &cls, true)
@@ -1155,6 +1242,9 @@ func TestGCPSARemove_CloudRunAllowListNotABrokerMapping(t *testing.T) {
 func TestValidateAgentConfigPatch_ReservedEnvEdits(t *testing.T) {
 	ctx := context.Background()
 	srv, _ := testServer(t)
+	// The echo rule is the same in both modes; a hosted hub also refuses
+	// reserved env names in agent config outright (hostedguard).
+	srv.workstation = true
 	stored := map[string]string{"A": "1", "SCION_HUB_ENDPOINT": "https://hub", envNativeCloudRun: "1"}
 	agent := &store.Agent{ID: tid("agent-patch-cr"), ProjectID: tid("project-patch-cr"),
 		AppliedConfig: &store.AgentAppliedConfig{Env: stored}}
@@ -1173,7 +1263,7 @@ func TestValidateAgentConfigPatch_ReservedEnvEdits(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			ok := srv.validateAgentConfigPatch(ctx, rec, agent, &api.ScionConfig{Env: tc.env}, false)
+			ok := srv.validateAgentConfigPatch(ctx, rec, agent, &api.ScionConfig{Env: tc.env}, nil)
 			if tc.refused == "" {
 				assert.True(t, ok, rec.Body.String())
 				return
@@ -1186,13 +1276,16 @@ func TestValidateAgentConfigPatch_ReservedEnvEdits(t *testing.T) {
 	}
 
 	// Without the stored marker, a byte-identical echo of the other stored
-	// reserved key passes, and dropping it is a removal.
+	// reserved key passes, omitting it keeps it (merge semantics), and
+	// explicitly removing it with null is refused.
 	clean := &store.Agent{ID: tid("agent-patch-cr2"), ProjectID: tid("project-patch-cr"),
 		AppliedConfig: &store.AgentAppliedConfig{Env: map[string]string{"A": "1", "SCION_HUB_ENDPOINT": "https://hub"}}}
 	rec := httptest.NewRecorder()
-	assert.True(t, srv.validateAgentConfigPatch(ctx, rec, clean, &api.ScionConfig{Env: map[string]string{"A": "2", "SCION_HUB_ENDPOINT": "https://hub"}}, false), rec.Body.String())
+	assert.True(t, srv.validateAgentConfigPatch(ctx, rec, clean, &api.ScionConfig{Env: map[string]string{"A": "2", "SCION_HUB_ENDPOINT": "https://hub"}}, nil), rec.Body.String())
 	rec = httptest.NewRecorder()
-	assert.False(t, srv.validateAgentConfigPatch(ctx, rec, clean, &api.ScionConfig{Env: map[string]string{"A": "2"}}, false), "a removal is refused")
+	assert.True(t, srv.validateAgentConfigPatch(ctx, rec, clean, &api.ScionConfig{Env: map[string]string{"A": "2"}}, map[string]json.RawMessage{"env": json.RawMessage(`{"A":"2"}`)}), "omitting a reserved key leaves it untouched")
+	rec = httptest.NewRecorder()
+	assert.False(t, srv.validateAgentConfigPatch(ctx, rec, clean, &api.ScionConfig{Env: map[string]string{"A": "2", "SCION_HUB_ENDPOINT": ""}}, map[string]json.RawMessage{"env": json.RawMessage(`{"A":"2","SCION_HUB_ENDPOINT":null}`)}), "explicit null removal of a reserved key is refused")
 	assert.Contains(t, rec.Body.String(), "SCION_HUB_ENDPOINT")
 }
 
@@ -1203,6 +1296,7 @@ func TestValidateAgentConfigPatch_ReservedEnvEdits(t *testing.T) {
 func TestValidateAgentConfigPatch_ReservedEnvConcurrentChange(t *testing.T) {
 	ctx := context.Background()
 	srv, s := testServer(t)
+	srv.workstation = true // as in TestValidateAgentConfigPatch_ReservedEnvEdits
 	require.NoError(t, s.CreateProject(ctx, &store.Project{ID: tid("project-patch-race"), Name: "race", Slug: "race"}))
 	row := &store.Agent{ID: tid("agent-patch-race"), Name: "race", Slug: "race", ProjectID: tid("project-patch-race"),
 		AppliedConfig: &store.AgentAppliedConfig{Env: map[string]string{"SCION_HUB_ENDPOINT": "https://hub"}}}
@@ -1217,7 +1311,7 @@ func TestValidateAgentConfigPatch_ReservedEnvConcurrentChange(t *testing.T) {
 
 	cfg := &api.ScionConfig{Env: map[string]string{"SCION_HUB_ENDPOINT": "https://hub"}}
 	rec := httptest.NewRecorder()
-	require.True(t, srv.validateAgentConfigPatch(ctx, rec, read, cfg, false), "an echo of what this request read")
+	require.True(t, srv.validateAgentConfigPatch(ctx, rec, read, cfg, nil), "an echo of what this request read")
 	read.AppliedConfig.Env = cfg.Env
 	assert.ErrorIs(t, s.UpdateAgent(ctx, read), store.ErrVersionConflict, "the write is refused")
 	got, err := s.GetAgent(ctx, row.ID)
@@ -1280,8 +1374,7 @@ func TestDispatch_CloudRunNativeWithoutRowRefuses(t *testing.T) {
 		crPersist(t, d, a)
 		row, err := d.store.GetAgent(ctx, a.ID)
 		require.NoError(t, err)
-		row.DeletedAt = time.Now()
-		require.NoError(t, d.store.UpdateAgent(ctx, row))
+		markAgentSoftDeletedAt(t, ctx, d.store, row.ID, time.Now())
 		got, err := d.markCloudRunNative(ctx, a)
 		require.ErrorIs(t, err, store.ErrNotFound)
 		assert.ErrorIs(t, err, errStartRequestNotSent)
@@ -1363,6 +1456,7 @@ func TestValidateAgentConfigPatch_NativeMarkerEdits(t *testing.T) {
 		name    string
 		stored  map[string]string
 		env     map[string]string
+		raw     string
 		refused string
 	}{
 		{name: "added to an env without one is refused", stored: map[string]string{"A": "1"},
@@ -1372,16 +1466,20 @@ func TestValidateAgentConfigPatch_NativeMarkerEdits(t *testing.T) {
 		{name: "byte-identical echo is refused", stored: withMarker,
 			env: map[string]string{"A": "1", envNativeCloudRun: "marker-value-stored"}, refused: envNativeCloudRun},
 		{name: "removing a stored marker passes", stored: withMarker,
-			env: map[string]string{"A": "2"}},
+			raw: `{"A":"2","` + envNativeCloudRun + `":null}`},
 		{name: "removing another stored reserved key is refused", stored: map[string]string{"A": "1", "SCION_HUB_ENDPOINT": "marker-value-hub"},
-			env: map[string]string{"A": "1"}, refused: "SCION_HUB_ENDPOINT"},
+			raw: `{"A":"1","SCION_HUB_ENDPOINT":null}`, refused: "SCION_HUB_ENDPOINT"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			agent := &store.Agent{ID: tid("agent-marker-edit"), ProjectID: tid("project-marker-edit"),
 				AppliedConfig: &store.AgentAppliedConfig{Env: tc.stored}}
 			rec := httptest.NewRecorder()
-			ok := srv.validateAgentConfigPatch(ctx, rec, agent, &api.ScionConfig{Env: tc.env}, false)
+			var raw map[string]json.RawMessage
+			if tc.raw != "" {
+				raw = map[string]json.RawMessage{"env": json.RawMessage(tc.raw)}
+			}
+			ok := srv.validateAgentConfigPatch(ctx, rec, agent, &api.ScionConfig{Env: tc.env}, raw)
 			if tc.refused == "" {
 				assert.True(t, ok, rec.Body.String())
 				return
@@ -1460,9 +1558,9 @@ func TestDispatch_StoredMetadataEnvRemoved(t *testing.T) {
 	}
 }
 
-// A held edit that names env with a null value clears the env, so it is
-// checked as an empty env: it removes a stored reserved key (refused) but
-// may drop a stored marker; on the live path a nil env changes nothing.
+// A top-level null env is a no-op under key-level merge semantics, while an
+// explicit per-key null removes that key (refused for reserved keys, allowed
+// for the native Cloud Run marker and auto-expose keys).
 func TestValidateAgentConfigPatch_HeldNullEnv(t *testing.T) {
 	ctx := context.Background()
 	srv, _ := testServer(t)
@@ -1472,19 +1570,22 @@ func TestValidateAgentConfigPatch_HeldNullEnv(t *testing.T) {
 		AppliedConfig: &store.AgentAppliedConfig{Env: map[string]string{"A": "1", envNativeCloudRun: "1"}}}
 
 	rec := httptest.NewRecorder()
-	assert.False(t, srv.validateAgentConfigPatch(ctx, rec, reserved, &api.ScionConfig{}, true), "held null env removes a reserved key")
+	assert.False(t, srv.validateAgentConfigPatch(ctx, rec, reserved, &api.ScionConfig{},
+		map[string]json.RawMessage{"env": json.RawMessage(`{"SCION_HUB_ENDPOINT":null}`)}), "explicit null removal of a reserved key is refused")
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 	assert.Contains(t, rec.Body.String(), "SCION_HUB_ENDPOINT")
 	assert.NotContains(t, rec.Body.String(), "https://")
 
 	rec = httptest.NewRecorder()
-	assert.True(t, srv.validateAgentConfigPatch(ctx, rec, markerOnly, &api.ScionConfig{}, true), rec.Body.String())
+	assert.True(t, srv.validateAgentConfigPatch(ctx, rec, markerOnly, &api.ScionConfig{},
+		map[string]json.RawMessage{"env": json.RawMessage(`{"` + envNativeCloudRun + `":null}`)}), rec.Body.String())
 	rec = httptest.NewRecorder()
-	assert.True(t, srv.validateAgentConfigPatch(ctx, rec, reserved, &api.ScionConfig{}, false), "live nil env changes nothing")
+	assert.True(t, srv.validateAgentConfigPatch(ctx, rec, reserved, &api.ScionConfig{},
+		map[string]json.RawMessage{"env": json.RawMessage(`null`)}), "top-level null env changes nothing")
 }
 
-// A held edit with a null env removes the whole stored env: an allowed
-// auto-expose key may go with it, a SCION_METADATA_ key may not.
+// Explicit null removal of an auto-expose key is allowed, while explicit null
+// removal of a SCION_METADATA_ key is refused.
 func TestValidateAgentConfigPatch_HeldNullEnvAutoExposeKeys(t *testing.T) {
 	ctx := context.Background()
 	srv, _ := testServer(t)
@@ -1494,10 +1595,12 @@ func TestValidateAgentConfigPatch_HeldNullEnvAutoExposeKeys(t *testing.T) {
 		AppliedConfig: &store.AgentAppliedConfig{Env: map[string]string{"A": "1", "SCION_AUTO_EXPOSE_PORTS": "true", "SCION_METADATA_MODE": "block"}}}
 
 	rec := httptest.NewRecorder()
-	assert.True(t, srv.validateAgentConfigPatch(ctx, rec, autoExpose, &api.ScionConfig{}, true), rec.Body.String())
+	assert.True(t, srv.validateAgentConfigPatch(ctx, rec, autoExpose, &api.ScionConfig{},
+		map[string]json.RawMessage{"env": json.RawMessage(`{"SCION_AUTO_EXPOSE_PORTS":null}`)}), rec.Body.String())
 
 	rec = httptest.NewRecorder()
-	assert.False(t, srv.validateAgentConfigPatch(ctx, rec, withMetadata, &api.ScionConfig{}, true), "held null env removes a metadata key")
+	assert.False(t, srv.validateAgentConfigPatch(ctx, rec, withMetadata, &api.ScionConfig{},
+		map[string]json.RawMessage{"env": json.RawMessage(`{"SCION_METADATA_MODE":null}`)}), "explicit null removal of a metadata key is refused")
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 	assert.Contains(t, rec.Body.String(), "SCION_METADATA_MODE")
 }
@@ -1515,16 +1618,22 @@ func TestValidateAgentConfigPatch_AutoExposeKeysPatchable(t *testing.T) {
 		"SCION_AUTO_EXPOSE_PORTS_LIST": "80",
 		"SCION_AUTO_EXPOSE_INTERVAL":   "3s",
 	}
-	with := func(edit func(m map[string]string)) map[string]string {
-		m := maps.Clone(stored)
-		edit(m)
-		return m
+	setPatch := func(kv map[string]string) envPatch {
+		return envPatch{present: true, set: kv}
+	}
+	removePatch := func(keys ...string) envPatch {
+		rem := make(map[string]bool, len(keys))
+		for _, k := range keys {
+			rem[k] = true
+		}
+		return envPatch{present: true, remove: rem}
 	}
 	for key := range patchableReservedEnvKeys {
-		without := with(func(m map[string]string) { delete(m, key) })
-		assert.Empty(t, reservedEnvEditKey(without, stored), "adding %s", key)
-		assert.Empty(t, reservedEnvEditKey(stored, with(func(m map[string]string) { m[key] = "changed" })), "changing %s", key)
-		assert.Empty(t, reservedEnvEditKey(stored, without), "removing %s", key)
+		without := maps.Clone(stored)
+		delete(without, key)
+		assert.Empty(t, reservedEnvEditKey(without, setPatch(map[string]string{key: stored[key]})), "adding %s", key)
+		assert.Empty(t, reservedEnvEditKey(stored, setPatch(map[string]string{key: "changed"})), "changing %s", key)
+		assert.Empty(t, reservedEnvEditKey(stored, removePatch(key)), "removing %s", key)
 	}
 	for _, tc := range []struct{ key, value string }{
 		{"SCION_AUTO_EXPOSE_PORTS", "true"},
@@ -1533,16 +1642,15 @@ func TestValidateAgentConfigPatch_AutoExposeKeysPatchable(t *testing.T) {
 		{"SCION_AUTO_EXPOSE_INTERVAL", "9s"},
 		{"SCION_AUTO_EXPOSE_MODE", "denylist"},
 	} {
-		assert.Empty(t, reservedEnvEditKey(stored, with(func(m map[string]string) { m[tc.key] = tc.value })), "%s=%q", tc.key, tc.value)
+		assert.Empty(t, reservedEnvEditKey(stored, setPatch(map[string]string{tc.key: tc.value})), "%s=%q", tc.key, tc.value)
 	}
 
 	// The same auto-expose edit with a metadata key added is refused,
 	// naming the metadata key.
-	mixed := with(func(m map[string]string) {
-		m["SCION_AUTO_EXPOSE_PORTS"] = "false"
-		m["SCION_METADATA_MODE"] = "passthrough"
-	})
-	assert.Equal(t, "SCION_METADATA_MODE", reservedEnvEditKey(stored, mixed))
+	assert.Equal(t, "SCION_METADATA_MODE", reservedEnvEditKey(stored, setPatch(map[string]string{
+		"SCION_AUTO_EXPOSE_PORTS": "false",
+		"SCION_METADATA_MODE":     "passthrough",
+	})))
 
 	for _, key := range []string{
 		"SCION_METADATA_MODE",
@@ -1558,9 +1666,9 @@ func TestValidateAgentConfigPatch_AutoExposeKeysPatchable(t *testing.T) {
 		"SCION_AUTO_EXPOSE_ports",
 		"SCION_Auto_Expose_Ports",
 	} {
-		assert.Equal(t, key, reservedEnvEditKey(stored, with(func(m map[string]string) { m[key] = "v" })), "adding %s", key)
+		assert.Equal(t, key, reservedEnvEditKey(stored, setPatch(map[string]string{key: "v"})), "adding %s", key)
 	}
-	assert.Empty(t, reservedEnvEditKey(stored, with(func(m map[string]string) { m["scion_auto_expose_ports"] = "true" })),
+	assert.Empty(t, reservedEnvEditKey(stored, setPatch(map[string]string{"scion_auto_expose_ports": "true"})),
 		"a fully lower-case name is a plain user key")
 }
 
@@ -1614,9 +1722,7 @@ func TestValidateAgentConfigPatch_SealedKeysRefused(t *testing.T) {
 		keys[k] = true
 	}
 	for k := range keys {
-		requested := maps.Clone(base)
-		requested[k] = "v"
-		assert.Equal(t, k, reservedEnvEditKey(base, requested), "%s must be patch-refused", k)
+		assert.Equal(t, k, reservedEnvEditKey(base, envPatch{present: true, set: map[string]string{"A": "1", k: "v"}}), "%s must be patch-refused", k)
 	}
 }
 

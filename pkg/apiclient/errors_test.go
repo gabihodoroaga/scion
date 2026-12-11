@@ -34,8 +34,8 @@ func TestAPIError_MessageDeniedReason(t *testing.T) {
 		{
 			name: "message_denied with full details",
 			err: &APIError{StatusCode: 403, Code: ErrCodeMessageDenied, Message: "Message delivery denied",
-				Details: map[string]interface{}{"reason": "mode_branch_no_edge", "senderMode": "branch", "recipientMode": "branch"}},
-			want: "message_denied: Message delivery denied [reason: mode_branch_no_edge, sender mode: branch, recipient mode: branch] (status: 403)",
+				Details: map[string]interface{}{"reason": "mode_direct_no_edge", "senderMode": "direct", "recipientMode": "direct"}},
+			want: "message_denied: Message delivery denied [reason: mode_direct_no_edge, sender mode: direct, recipient mode: direct] (status: 403)",
 		},
 		{
 			name: "message_denied with request ID and partial details",
@@ -81,6 +81,20 @@ func TestParseErrorResponse_MessageDeniedReason(t *testing.T) {
 
 	apiErr := ParseErrorResponse(rec.Result())
 	want := "message_denied: Message delivery denied [reason: mode_none_sender, sender mode: none, recipient mode: project] (status: 403)"
+	if got := apiErr.Error(); got != want {
+		t.Errorf("Error() = %q\nwant      %q", got, want)
+	}
+}
+
+func TestParseErrorResponse_MessagePolicyRejected(t *testing.T) {
+	rec := httptest.NewRecorder()
+	rec.Header().Set("Content-Type", "application/json")
+	rec.WriteHeader(http.StatusUnprocessableEntity)
+	_, _ = rec.WriteString(`{"error":{"code":"message_policy_rejected","message":"Prose choices are not allowed.",` +
+		`"details":{"policy":"no-prose-choices","policy_revision":2,"class":"violation","remediation":"Re-send using structured choice options."}}}`)
+
+	apiErr := ParseErrorResponse(rec.Result())
+	want := "message_policy_rejected: Prose choices are not allowed. [policy: no-prose-choices; remediation: Re-send using structured choice options.] (status: 422)"
 	if got := apiErr.Error(); got != want {
 		t.Errorf("Error() = %q\nwant      %q", got, want)
 	}

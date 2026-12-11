@@ -20,13 +20,11 @@
  * marked shows raw HTML in markdown as text, so disallowed tags normally never reach
  * the sanitizer. Here marked is replaced by a pass-through, so each case goes
  * through the real renderFragment path (the real DOMPurify instance, its
- * configuration and the link hook) exactly as written. The nodeName fixture
- * is what lets DOMPurify work in the test DOM; markdown-sanitize-control
- * shows the same cases are NOT cleaned without it, so these results come
- * from the sanitizer and not from the test DOM.
+ * configuration and the link hook) exactly as written. Suite-wide DOMPurify
+ * sanitization in the test DOM is enabled by web/vitest.setup.ts and guarded
+ * by sanitizer-setup.test.ts.
  */
 
-import './__fixtures__/sanitizer-node-name.js';
 import { describe, it, expect, vi, beforeAll } from 'vitest';
 import { DISALLOWED_CASES, disallowedLeft, roundTrip } from './__fixtures__/disallowed-markup.js';
 
@@ -96,14 +94,27 @@ describe('renderFragment removes disallowed markup', () => {
     expect(fragment.querySelector('img')?.getAttribute('src')).toBe('/x.png');
   });
 
-  it('drops disallowed images the same way with the image rule on', () => {
+  it('replaces disallowed off-origin images safely with links or plain text', () => {
     const fragment = renderer.renderFragment(
-      '<img src="https://elsewhere.example/a.png" onerror="alert(1)" alt="alt"><img src="/x.png" onerror="alert(1)">',
+      '<img src="https://elsewhere.example/a.png" onerror="alert(1)" alt="alt">' +
+        '<img srcset="https://elsewhere.example/hi.png 2x" alt="hi">' +
+        '<img srcset="javascript:alert(1) 2x" alt="bad">' +
+        '<img src="/x.png" onerror="alert(1)">',
       { sameOriginImagesOnly: true }
     );
     expect(disallowedLeft(fragment)).toEqual([]);
     expect(Array.from(fragment.querySelectorAll('img')).map((i) => i.getAttribute('src'))).toEqual([
       '/x.png',
     ]);
+    const links = Array.from(fragment.querySelectorAll('a'));
+    expect(links.map((a) => [a.getAttribute('href'), a.textContent])).toEqual([
+      ['https://elsewhere.example/a.png', 'alt'],
+      ['https://elsewhere.example/hi.png', 'hi'],
+    ]);
+    for (const a of links) {
+      expect(a.getAttribute('target')).toBe('_blank');
+      expect(a.getAttribute('rel')).toBe('noopener noreferrer');
+    }
+    expect(fragment.textContent).toContain('bad');
   });
 });

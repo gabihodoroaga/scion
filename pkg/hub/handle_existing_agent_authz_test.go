@@ -61,6 +61,7 @@ func TestHandleExistingAgent_RequiresLifecycleAuthorization(t *testing.T) {
 		rec := doRequestAsUser(t, f.srv, f.member, http.MethodPost, "/api/v1/agents", map[string]interface{}{
 			"name":      agent.Slug,
 			"projectId": f.project.ID,
+			"resume":    true,
 		})
 		assert.Equal(t, http.StatusConflict, rec.Code,
 			"a plain project member must not restart another member's suspended agent by name; got: %s", rec.Body.String())
@@ -68,6 +69,26 @@ func TestHandleExistingAgent_RequiresLifecycleAuthorization(t *testing.T) {
 		got, err := f.store.GetAgent(context.Background(), agent.ID)
 		require.NoError(t, err)
 		assert.Equal(t, string(state.PhaseSuspended), got.Phase, "the denied restart must not have changed the agent's phase")
+	})
+
+	t.Run("plain create against another member's suspended agent returns conflict without leaking phase", func(t *testing.T) {
+		f := handleExistingAgentAuthzSetup(t)
+		agent := f.agent(t, "hea-plain-suspended-agent", string(state.PhaseSuspended))
+
+		rec := doRequestAsUser(t, f.srv, f.member, http.MethodPost, "/api/v1/agents", map[string]interface{}{
+			"name":      agent.Slug,
+			"projectId": f.project.ID,
+		})
+		assert.Equal(t, http.StatusConflict, rec.Code,
+			"a plain project member must get a generic conflict, not agent_exists_resumable; got: %s", rec.Body.String())
+		assert.Contains(t, rec.Body.String(), `"`+ErrCodeConflict+`"`,
+			"a non-owner create collision must return ErrCodeConflict; got: %s", rec.Body.String())
+		assert.NotContains(t, rec.Body.String(), ErrCodeAgentExistsResumable,
+			"a non-owner create collision must not leak phase via agent_exists_resumable; got: %s", rec.Body.String())
+
+		got, err := f.store.GetAgent(context.Background(), agent.ID)
+		require.NoError(t, err)
+		assert.Equal(t, string(state.PhaseSuspended), got.Phase, "the denied create must not have changed the agent's phase")
 	})
 
 	t.Run("provisionOnly create against A's agent is denied", func(t *testing.T) {
@@ -94,6 +115,7 @@ func TestHandleExistingAgent_RequiresLifecycleAuthorization(t *testing.T) {
 		rec := doRequestAsUser(t, f.srv, f.owner, http.MethodPost, "/api/v1/agents", map[string]interface{}{
 			"name":      agent.Slug,
 			"projectId": f.project.ID,
+			"resume":    true,
 		})
 		// The owner has no runtime broker configured in this test server, so
 		// the dispatch itself fails after the authorization gate passes --
@@ -105,4 +127,46 @@ func TestHandleExistingAgent_RequiresLifecycleAuthorization(t *testing.T) {
 		assert.NotEqual(t, http.StatusForbidden, rec.Code,
 			"the owner must not be denied by the new authorization gate; got: %s", rec.Body.String())
 	})
+
+	// Path 4 security invariant (ptone/scion#9958): an unauthorized caller
+	// sending resume=true against another member's agent in running, error, or
+	// stopping phase must still receive the exact generic "already exists" 409
+	// conflict — never 200 OK or phase-specific messages.
+	for _, tc := range []struct {
+		name        string
+		phase       state.Phase
+		forceResume bool
+	}{
+		{"running", state.PhaseRunning, false},
+		{"running-force", state.PhaseRunning, true},
+		{"error", state.PhaseError, false},
+		{"stopping", state.PhaseStopping, false},
+	} {
+		t.Run("non-owner resume against "+tc.name+" agent returns generic conflict without leaking phase", func(t *testing.T) {
+			f := handleExistingAgentAuthzSetup(t)
+			agent := f.agent(t, "hea-authz-"+tc.name, string(tc.phase))
+
+			body := map[string]interface{}{
+				"name":      agent.Slug,
+				"projectId": f.project.ID,
+				"resume":    true,
+			}
+			if tc.forceResume {
+				body["forceResume"] = true
+			}
+			rec := doRequestAsUser(t, f.srv, f.member, http.MethodPost, "/api/v1/agents", body)
+			assert.Equal(t, http.StatusConflict, rec.Code,
+				"unauthorized resume must return 409 conflict; got: %s", rec.Body.String())
+			assert.Contains(t, rec.Body.String(), `already exists in this project`,
+				"unauthorized resume must return generic conflict message; got: %s", rec.Body.String())
+			assert.NotContains(t, rec.Body.String(), "already running")
+			assert.NotContains(t, rec.Body.String(), "error phase")
+			assert.NotContains(t, rec.Body.String(), "currently stopping")
+			assert.NotContains(t, rec.Body.String(), "--force")
+
+			got, err := f.store.GetAgent(context.Background(), agent.ID)
+			require.NoError(t, err)
+			assert.Equal(t, string(tc.phase), got.Phase, "denied resume must not mutate phase")
+		})
+	}
 }

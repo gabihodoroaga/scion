@@ -13,6 +13,7 @@ import (
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/schema"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/testidentitylogincode"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/user"
+	"github.com/GoogleCloudPlatform/scion/pkg/ent/userexeccontainer"
 	"github.com/GoogleCloudPlatform/scion/pkg/ent/userterminalworkspace"
 	"github.com/google/uuid"
 )
@@ -64,6 +65,12 @@ type User struct {
 	HomeIssuer *string `json:"home_issuer,omitempty"`
 	// ID of the issuer delegation a test_fixture user was issued through; empty for session and PAT issuance
 	IssuerDelegationID *string `json:"issuer_delegation_id,omitempty"`
+	// ScimExternalID holds the value of the "scim_external_id" field.
+	ScimExternalID *string `json:"scim_external_id,omitempty"`
+	// ScimManaged holds the value of the "scim_managed" field.
+	ScimManaged bool `json:"scim_managed,omitempty"`
+	// Updated holds the value of the "updated" field.
+	Updated *time.Time `json:"updated,omitempty"`
 	// Edges holds the relations/edges for other nodes in the graph.
 	// The values are being populated by the UserQuery when eager-loading is set.
 	Edges        UserEdges `json:"edges"`
@@ -82,11 +89,13 @@ type UserEdges struct {
 	ExternalIdentities []*ExternalIdentity `json:"external_identities,omitempty"`
 	// TerminalWorkspace holds the value of the terminal_workspace edge.
 	TerminalWorkspace *UserTerminalWorkspace `json:"terminal_workspace,omitempty"`
+	// ExecContainer holds the value of the exec_container edge.
+	ExecContainer *UserExecContainer `json:"exec_container,omitempty"`
 	// TestIdentityLoginCode holds the value of the test_identity_login_code edge.
 	TestIdentityLoginCode *TestIdentityLoginCode `json:"test_identity_login_code,omitempty"`
 	// loadedTypes holds the information for reporting if a
 	// type was loaded (or requested) in eager-loading or not.
-	loadedTypes [6]bool
+	loadedTypes [7]bool
 }
 
 // OwnedGroupsOrErr returns the OwnedGroups value or an error if the edge
@@ -136,12 +145,23 @@ func (e UserEdges) TerminalWorkspaceOrErr() (*UserTerminalWorkspace, error) {
 	return nil, &NotLoadedError{edge: "terminal_workspace"}
 }
 
+// ExecContainerOrErr returns the ExecContainer value or an error if the edge
+// was not loaded in eager-loading, or loaded but was not found.
+func (e UserEdges) ExecContainerOrErr() (*UserExecContainer, error) {
+	if e.ExecContainer != nil {
+		return e.ExecContainer, nil
+	} else if e.loadedTypes[5] {
+		return nil, &NotFoundError{label: userexeccontainer.Label}
+	}
+	return nil, &NotLoadedError{edge: "exec_container"}
+}
+
 // TestIdentityLoginCodeOrErr returns the TestIdentityLoginCode value or an error if the edge
 // was not loaded in eager-loading, or loaded but was not found.
 func (e UserEdges) TestIdentityLoginCodeOrErr() (*TestIdentityLoginCode, error) {
 	if e.TestIdentityLoginCode != nil {
 		return e.TestIdentityLoginCode, nil
-	} else if e.loadedTypes[5] {
+	} else if e.loadedTypes[6] {
 		return nil, &NotFoundError{label: testidentitylogincode.Label}
 	}
 	return nil, &NotLoadedError{edge: "test_identity_login_code"}
@@ -154,11 +174,13 @@ func (*User) scanValues(columns []string) ([]any, error) {
 		switch columns[i] {
 		case user.FieldPreferences:
 			values[i] = new([]byte)
+		case user.FieldScimManaged:
+			values[i] = new(sql.NullBool)
 		case user.FieldSessionGeneration:
 			values[i] = new(sql.NullInt64)
-		case user.FieldEmail, user.FieldDisplayName, user.FieldAvatarURL, user.FieldRole, user.FieldStatus, user.FieldInvitedBy, user.FieldInviteNote, user.FieldKind, user.FieldIssuedBy, user.FieldPurpose, user.FieldIssuanceID, user.FieldIssuerCredentialID, user.FieldFederatedEmail, user.FieldHomeIssuer, user.FieldIssuerDelegationID:
+		case user.FieldEmail, user.FieldDisplayName, user.FieldAvatarURL, user.FieldRole, user.FieldStatus, user.FieldInvitedBy, user.FieldInviteNote, user.FieldKind, user.FieldIssuedBy, user.FieldPurpose, user.FieldIssuanceID, user.FieldIssuerCredentialID, user.FieldFederatedEmail, user.FieldHomeIssuer, user.FieldIssuerDelegationID, user.FieldScimExternalID:
 			values[i] = new(sql.NullString)
-		case user.FieldCreated, user.FieldLastLogin, user.FieldLastSeen, user.FieldExpiresAt:
+		case user.FieldCreated, user.FieldLastLogin, user.FieldLastSeen, user.FieldExpiresAt, user.FieldUpdated:
 			values[i] = new(sql.NullTime)
 		case user.FieldID:
 			values[i] = new(uuid.UUID)
@@ -323,6 +345,26 @@ func (_m *User) assignValues(columns []string, values []any) error {
 				_m.IssuerDelegationID = new(string)
 				*_m.IssuerDelegationID = value.String
 			}
+		case user.FieldScimExternalID:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field scim_external_id", values[i])
+			} else if value.Valid {
+				_m.ScimExternalID = new(string)
+				*_m.ScimExternalID = value.String
+			}
+		case user.FieldScimManaged:
+			if value, ok := values[i].(*sql.NullBool); !ok {
+				return fmt.Errorf("unexpected type %T for field scim_managed", values[i])
+			} else if value.Valid {
+				_m.ScimManaged = value.Bool
+			}
+		case user.FieldUpdated:
+			if value, ok := values[i].(*sql.NullTime); !ok {
+				return fmt.Errorf("unexpected type %T for field updated", values[i])
+			} else if value.Valid {
+				_m.Updated = new(time.Time)
+				*_m.Updated = value.Time
+			}
 		default:
 			_m.selectValues.Set(columns[i], values[i])
 		}
@@ -359,6 +401,11 @@ func (_m *User) QueryExternalIdentities() *ExternalIdentityQuery {
 // QueryTerminalWorkspace queries the "terminal_workspace" edge of the User entity.
 func (_m *User) QueryTerminalWorkspace() *UserTerminalWorkspaceQuery {
 	return NewUserClient(_m.config).QueryTerminalWorkspace(_m)
+}
+
+// QueryExecContainer queries the "exec_container" edge of the User entity.
+func (_m *User) QueryExecContainer() *UserExecContainerQuery {
+	return NewUserClient(_m.config).QueryExecContainer(_m)
 }
 
 // QueryTestIdentityLoginCode queries the "test_identity_login_code" edge of the User entity.
@@ -474,6 +521,19 @@ func (_m *User) String() string {
 	if v := _m.IssuerDelegationID; v != nil {
 		builder.WriteString("issuer_delegation_id=")
 		builder.WriteString(*v)
+	}
+	builder.WriteString(", ")
+	if v := _m.ScimExternalID; v != nil {
+		builder.WriteString("scim_external_id=")
+		builder.WriteString(*v)
+	}
+	builder.WriteString(", ")
+	builder.WriteString("scim_managed=")
+	builder.WriteString(fmt.Sprintf("%v", _m.ScimManaged))
+	builder.WriteString(", ")
+	if v := _m.Updated; v != nil {
+		builder.WriteString("updated=")
+		builder.WriteString(v.Format(time.ANSIC))
 	}
 	builder.WriteByte(')')
 	return builder.String()

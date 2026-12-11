@@ -26,12 +26,14 @@ import '@shoelace-style/shoelace/dist/themes/dark.css';
 
 import type { AuthMeResponse, PageData, User } from '../shared/types.js';
 import { stateManager } from './state.js';
-import { setDocumentTitle } from './page-title.js';
+import { getAppName, setDocumentTitle } from './page-title.js';
+import { applyBranding, BRANDING_STYLE_ID } from './branding.js';
 import { readInitialPageData, setInitialPageData, takeInitialPageData } from './ssr-page-data.js';
 import { configureReadinessMarks, readinessNavigationStarted } from './readiness-marks.js';
 import { legacyAgentRedirect } from './agent-routes.js';
+import { legacyIntegrationRedirect } from '../components/pages/admin-integrations-tabs.js';
+import { legacyMonitoringRedirect } from '../components/pages/admin-monitoring-tabs.js';
 import { CHAT_DM_ROUTE, CHAT_SPACE_ROUTE, CHAT_THREAD_ROUTE } from './chat-routes.js';
-import { chatNotifications } from './chat-notifications.js';
 import { chatUnread, startChatUnreadIfEligible } from './chat-unread.js';
 import type { TerminalCoordinator } from './terminal-coordinator.js';
 import type { TerminalWorkspaceRoot } from './terminal-workspace-root.js';
@@ -48,11 +50,16 @@ import {
   type TerminalWorkspaceModule,
 } from './terminal-workspace-loader.js';
 import { showToast } from '../utils/toast.js';
-import { FLAT_BROKERS_FLAG, isFeatureEnabled } from '../utils/feature-flags.js';
+import {
+  ACCESS_CONSTRAINTS_FLAG,
+  FLAT_BROKERS_FLAG,
+  isFeatureEnabled,
+} from '../utils/feature-flags.js';
 import { resolveBrokerRoute } from './broker-routes.js';
 import { applyServerFeatureFlags } from './server-feature-flags.js';
 import { apiFetch } from './api.js';
 import { setPreferredTimeZone } from '../utils/time.js';
+import { setPreselectRecommendedChoices } from './decision-preferences.js';
 import { withTimeout } from './with-timeout.js';
 import {
   type AdminStatus,
@@ -62,13 +69,15 @@ import {
 } from '../lib/admin-permissions.js';
 import { ACCOUNT_TEARDOWN_EVENT, type AccountTeardownDetail } from '../utils/auth.js';
 import { clearAdminStatus, loadAdminStatus } from './admin-status.js';
-import { chatRecentFiles } from './chat-recent-files.js';
+import { setAdminPathChecker } from './admin-route-check.js';
 import { isInPagePop, pushRouteEntry, type RouteShell } from './route-history.js';
 import {
   browserPath,
+  consumeVetoRestore,
   fullPageUrl,
   mayLeave,
   noteShownEntry,
+  openInNewTab,
   stripBasePath,
   vetoPopState,
 } from './navigation.js';
@@ -77,6 +86,8 @@ import { deepActiveElement } from '../components/shared/deep-active-element.js';
 import { installViewportFrame } from './viewport.js';
 import {
   buildRecentFilesScope,
+  clearRecentFilesForLogout,
+  setRecentFilesScope,
   shouldClearRecentFilesOnTeardown,
 } from './chat-recent-files-lifecycle.js';
 
@@ -92,14 +103,22 @@ const TZ_LOAD_BUDGET_MS = 1500;
 {
   const style = document.createElement('style');
   style.textContent = themeCSS;
-  document.head.appendChild(style);
+  const brandingStyle = document.getElementById(BRANDING_STYLE_ID);
+  if (brandingStyle?.parentNode === document.head) {
+    document.head.insertBefore(style, brandingStyle);
+  } else {
+    document.head.appendChild(style);
+  }
 }
 
-// Import Shoelace base path config (needed for icons).
-// Icons are copied to public/shoelace/ by scripts/copy-shoelace-icons.mjs
-// so they are available under both the Vite dev server and the Go server.
+// Import Shoelace base path config (needed for icons) and install the Trusted
+// Types-safe `<sl-icon>` resolver. ES imports are hoisted above statements, so
+// both calls run after all module imports evaluate (and before the first Lit
+// render).
 import { setBasePath } from '@shoelace-style/shoelace/dist/utilities/base-path.js';
+import { installTrustedShoelaceIcons } from './shoelace-trusted-icons.js';
 setBasePath('/shoelace');
+installTrustedShoelaceIcons();
 
 // Explicitly import all Shoelace components used in the app. This is the
 // only place Shoelace components are registered: the SPA shell loads no CDN
@@ -108,8 +127,6 @@ setBasePath('/shoelace');
 // tag used in src/ must be imported here; shoelace-registration.test.ts
 // enforces it.
 import '@shoelace-style/shoelace/dist/components/badge/badge.js';
-import '@shoelace-style/shoelace/dist/components/breadcrumb/breadcrumb.js';
-import '@shoelace-style/shoelace/dist/components/breadcrumb-item/breadcrumb-item.js';
 import '@shoelace-style/shoelace/dist/components/button/button.js';
 import '@shoelace-style/shoelace/dist/components/button-group/button-group.js';
 import '@shoelace-style/shoelace/dist/components/card/card.js';
@@ -147,8 +164,8 @@ import '@shoelace-style/shoelace/dist/components/tag/tag.js';
 import '../components/app-shell.js';
 import '../components/shared/nav.js';
 import '../components/shared/header.js';
-import '../components/shared/breadcrumb.js';
 import '../components/shared/status-badge.js';
+import { onCurrentUserUpdated } from './current-user.js';
 
 // Profile shell (lazy-loaded with profile routes)
 // import '../components/profile/profile-shell.js';
@@ -158,6 +175,13 @@ import '../components/shared/status-badge.js';
 
 /** Current authenticated user, fetched once on init */
 let currentUser: User | null = null;
+
+onCurrentUserUpdated((u) => {
+  if (currentUser && currentUser.id === u.id) {
+    currentUser = { ...currentUser, name: u.displayName };
+    terminalWorkspace?.setUser(currentUser);
+  }
+});
 
 /**
  * The admin-status flags the route guard last fetched fresh on entering an
@@ -414,6 +438,7 @@ async function fetchCurrentUser(): Promise<User | null> {
       testIdentity: data.testIdentity?.expiresAt
         ? { expiresAt: data.testIdentity.expiresAt }
         : undefined,
+      viewAsMember: data.viewAsMember === true ? true : undefined,
     };
   } catch {
     return null;
@@ -422,7 +447,8 @@ async function fetchCurrentUser(): Promise<User | null> {
 
 /**
  * Refreshes the display-timezone preference and applies it to the
- * effective-zone store (`setPreferredTimeZone`). Used when the SSR-injected
+ * effective-zone store (`setPreferredTimeZone`), and the decision-card
+ * preference (`setPreselectRecommendedChoices`). Used when the SSR-injected
  * user (`prefetchPageData`, `pkg/hub/web.go`) already supplied `currentUser`
  * without `preferences` — that field is deliberately never cached on the
  * session (`webSessionUser.Preferences`) and so is absent from SSR data,
@@ -454,6 +480,7 @@ async function loadPreferredTimeZone(): Promise<void> {
     if (!res.ok) return;
     const data = (await res.json()) as AuthMeResponse;
     setPreferredTimeZone(data.preferences?.timezone);
+    setPreselectRecommendedChoices(data.preferences?.preselectRecommendedChoices);
   } catch {
     // Non-critical — the effective zone falls back to the browser zone.
   }
@@ -468,6 +495,7 @@ interface RouteConfig {
   pattern: RegExp;
   tag: string;
   load: () => Promise<unknown>;
+  shell?: ShellType;
 }
 
 const ROUTES: RouteConfig[] = [
@@ -513,16 +541,6 @@ const ROUTES: RouteConfig[] = [
     pattern: /^\/skills\/[^/]+$/,
     tag: 'scion-page-skill-detail',
     load: () => import('../components/pages/skill-detail.js'),
-  },
-  {
-    pattern: /^\/admin\/skill-registries$/,
-    tag: 'scion-page-admin-skill-registries',
-    load: () => import('../components/pages/admin-skill-registries.js'),
-  },
-  {
-    pattern: /^\/admin\/skill-registries\/[^/]+$/,
-    tag: 'scion-page-admin-skill-registry-detail',
-    load: () => import('../components/pages/admin-skill-registry-detail.js'),
   },
   {
     pattern: /^\/admin\/scheduler$/,
@@ -580,34 +598,19 @@ const ROUTES: RouteConfig[] = [
     load: () => import('../components/pages/admin-quotas.js'),
   },
   {
+    pattern: /^\/admin\/pricing$/,
+    tag: 'scion-page-admin-pricing',
+    load: () => import('../components/pages/admin-pricing.js'),
+  },
+  {
     pattern: /^\/admin\/groups\/[^/]+$/,
     tag: 'scion-page-admin-group-detail',
     load: () => import('../components/pages/admin-group-detail.js'),
   },
   {
-    pattern: /^\/health$/,
-    tag: 'scion-page-health-dashboard',
-    load: () => import('../components/pages/health-dashboard.js'),
-  },
-  {
-    pattern: /^\/admin\/health$/,
-    tag: 'scion-page-health-dashboard',
-    load: () => import('../components/pages/health-dashboard.js'),
-  },
-  {
-    pattern: /^\/metrics$/,
-    tag: 'scion-page-metrics',
-    load: () => import('../components/pages/metrics-dashboard.js'),
-  },
-  {
-    pattern: /^\/admin\/metrics$/,
-    tag: 'scion-page-metrics',
-    load: () => import('../components/pages/metrics-dashboard.js'),
-  },
-  {
-    pattern: /^\/admin\/diagnostics$/,
-    tag: 'scion-page-diagnostics',
-    load: () => import('../components/pages/diagnostics.js'),
+    pattern: /^\/admin\/monitoring(?:\/(?:health|metrics|diagnostics))?$/,
+    tag: 'scion-page-admin-monitoring',
+    load: () => import('../components/pages/admin-monitoring.js'),
   },
   {
     pattern: /^\/admin\/maintenance$/,
@@ -615,19 +618,35 @@ const ROUTES: RouteConfig[] = [
     load: () => import('../components/pages/admin-maintenance.js'),
   },
   {
-    pattern: /^\/admin\/integrations$/,
+    pattern:
+      /^\/admin\/integrations(?:\/(?:chat(?:\/[^/]+)?|github|jira|scim|scm-providers|skill-registries(?:\/[^/]+)?))?$/,
     tag: 'scion-page-admin-integrations',
     load: () => import('../components/pages/admin-integrations.js'),
   },
   {
-    pattern: /^\/admin\/integrations\/[^/]+$/,
-    tag: 'scion-page-admin-integrations',
-    load: () => import('../components/pages/admin-integrations.js'),
+    pattern: /^\/admin\/system-one$/,
+    tag: 'scion-page-admin-system-one',
+    load: () => import('../components/pages/admin-system-one.js'),
   },
   {
     pattern: /^\/admin\/server-config$/,
     tag: 'scion-page-admin-server-config',
     load: () => import('../components/pages/admin-server-config.js'),
+  },
+  {
+    pattern: /^\/admin\/access-settings$/,
+    tag: 'scion-page-admin-access-settings',
+    load: () => import('../components/pages/admin-access-settings.js'),
+  },
+  {
+    pattern: /^\/admin\/operations-settings$/,
+    tag: 'scion-page-admin-operations-settings',
+    load: () => import('../components/pages/admin-operations-settings.js'),
+  },
+  {
+    pattern: /^\/admin\/branding$/,
+    tag: 'scion-page-admin-branding',
+    load: () => import('../components/pages/admin-branding.js'),
   },
   {
     pattern: /^\/admin\/federation$/,
@@ -670,6 +689,26 @@ const ROUTES: RouteConfig[] = [
     load: () => import('../components/pages/gcp-service-account-detail.js'),
   },
   {
+    pattern: /^\/profile\/inbox$/,
+    tag: 'scion-page-profile-inbox',
+    load: () => import('../components/pages/profile-inbox.js'),
+  },
+  {
+    pattern: /^\/profile\/decisions$/,
+    tag: 'scion-page-profile-decisions',
+    load: () => import('../components/pages/profile-decisions.js'),
+  },
+  {
+    pattern: /^\/profile\/agent-secrets$/,
+    tag: 'scion-page-profile-agent-secrets',
+    load: () => import('../components/pages/profile-agent-secrets.js'),
+  },
+  {
+    pattern: /^\/profile\/agent-executions$/,
+    tag: 'scion-page-profile-agent-executions',
+    load: () => import('../components/pages/profile-agent-executions.js'),
+  },
+  {
     pattern: /^\/profile\/env$/,
     tag: 'scion-page-profile-env-vars',
     load: () => import('../components/pages/profile-env-vars.js'),
@@ -683,6 +722,11 @@ const ROUTES: RouteConfig[] = [
     pattern: /^\/profile\/settings$/,
     tag: 'scion-page-profile-settings',
     load: () => import('../components/pages/profile-settings.js'),
+  },
+  {
+    pattern: /^\/profile\/budgets$/,
+    tag: 'scion-page-profile-budgets',
+    load: () => import('../components/pages/profile-budgets.js'),
   },
   {
     pattern: /^\/profile\/tokens$/,
@@ -705,6 +749,11 @@ const ROUTES: RouteConfig[] = [
     load: () => import('../components/pages/profile-discord.js'),
   },
   {
+    pattern: /^\/profile\/slack$/,
+    tag: 'scion-page-profile-slack',
+    load: () => import('../components/pages/profile-slack.js'),
+  },
+  {
     pattern: /^\/profile\/skills$/,
     tag: 'scion-page-profile-skills',
     load: () => import('../components/pages/profile-skills.js'),
@@ -712,6 +761,7 @@ const ROUTES: RouteConfig[] = [
   {
     pattern: /^\/profile\/templates\/[^/]+$/,
     tag: 'scion-page-template-detail',
+    shell: 'profile',
     load: () => import('../components/pages/template-detail.js'),
   },
   {
@@ -767,6 +817,30 @@ const ROUTES: RouteConfig[] = [
     load: () => import('../components/pages/project-schedules.js'),
   },
   {
+    // Project GitHub page (shown when remote is on App host and App is configured; renders 404 otherwise).
+    pattern: /^\/projects\/[^/]+\/github$/,
+    tag: 'scion-page-project-github',
+    load: () => import('../components/pages/project-github.js'),
+  },
+  {
+    // Project Triggers page (experiment hub.triggers; renders 404 when off).
+    pattern: /^\/projects\/[^/]+\/triggers$/,
+    tag: 'scion-page-project-triggers',
+    load: () => import('../components/pages/project-triggers.js'),
+  },
+  {
+    // Project Message Policies page (experiment hub.message_policies; renders 404 when off).
+    pattern: /^\/projects\/[^/]+\/message-policies$/,
+    tag: 'scion-page-project-message-policies',
+    load: () => import('../components/pages/project-message-policies.js'),
+  },
+  {
+    // Project Decisions page (experiment web.decisions; renders 404 when off).
+    pattern: /^\/projects\/[^/]+\/decisions$/,
+    tag: 'scion-page-project-decisions',
+    load: () => import('../components/pages/project-decisions.js'),
+  },
+  {
     pattern: /^\/projects\/[^/]+\/metrics$/,
     tag: 'scion-page-project-metrics',
     load: () => import('../components/pages/metrics-dashboard.js'),
@@ -796,6 +870,18 @@ const ROUTES: RouteConfig[] = [
     pattern: /^\/agents\/[^/]+$/,
     tag: 'scion-page-agent-detail',
     load: () => import('../components/pages/agent-detail.js'),
+  },
+  {
+    // Standalone secret request page (experiment hub.agent_secrets; renders 404 when off).
+    pattern: /^\/secret-requests\/[^/]+$/,
+    tag: 'scion-page-secret-request',
+    load: () => import('../components/pages/secret-request.js'),
+  },
+  {
+    // Standalone command request page (experiment hub.command_requests; renders 404 when off).
+    pattern: /^\/command-requests\/[^/]+$/,
+    tag: 'scion-page-command-request',
+    load: () => import('../components/pages/command-request.js'),
   },
   // Chat mode routes (Phase 5 — top-level chat)
   {
@@ -834,25 +920,32 @@ const ROUTES: RouteConfig[] = [
 ];
 
 /**
- * Routes that render without the app shell (full-page layout)
+ * Routes that render without the app shell (full-page layout), mapped to
+ * their document title segment.
  */
-const STANDALONE_ROUTES = new Set([
-  'scion-login-page',
-  'scion-page-invite',
-  'scion-page-onboarding',
+const STANDALONE_ROUTE_TITLES = new Map<string, string>([
+  ['scion-login-page', 'Login'],
+  ['scion-page-invite', 'Invite'],
+  ['scion-page-onboarding', 'Setup'],
 ]);
 
 /**
  * Routes that render inside the profile shell instead of the main app shell
  */
 const PROFILE_ROUTES = new Set([
+  'scion-page-profile-inbox',
+  'scion-page-profile-decisions',
+  'scion-page-profile-agent-secrets',
+  'scion-page-profile-agent-executions',
   'scion-page-profile-env-vars',
   'scion-page-profile-secrets',
   'scion-page-profile-settings',
+  'scion-page-profile-budgets',
   'scion-page-profile-tokens',
   'scion-page-profile-telegram',
   'scion-page-profile-teams',
   'scion-page-profile-discord',
+  'scion-page-profile-slack',
   'scion-page-profile-skills',
   'scion-page-profile-templates',
 ]);
@@ -862,6 +955,13 @@ const PROFILE_ROUTES = new Set([
  * NOT standalone (chat has chrome, just different chrome from app shell).
  */
 const CHAT_ROUTES = new Set(['scion-page-chat']);
+
+/** Admin routes gated on the hub.access_constraints experiment. */
+const ACCESS_CONSTRAINTS_ROUTES = new Set([
+  'scion-page-admin-access-boundaries',
+  'scion-page-admin-access-boundary-detail',
+  'scion-page-admin-access-boundary-editor',
+]);
 
 /**
  * Routes that require admin role. Non-admin users are redirected to dashboard.
@@ -880,15 +980,18 @@ const ADMIN_ROUTES = new Set([
   'scion-page-admin-access-boundary-editor',
   'scion-page-admin-group-detail',
   'scion-page-admin-quotas',
+  'scion-page-admin-pricing',
   'scion-page-admin-server-config',
+  'scion-page-admin-access-settings',
+  'scion-page-admin-operations-settings',
+  'scion-page-admin-branding',
   'scion-page-admin-federation',
   'scion-page-admin-integrations',
-  'scion-page-admin-skill-registries',
-  'scion-page-admin-skill-registry-detail',
-  'scion-page-diagnostics',
-  'scion-page-health-dashboard',
-  'scion-page-metrics',
+  'scion-page-admin-system-one',
+  'scion-page-admin-monitoring',
 ]);
+
+setAdminPathChecker((pathname) => ADMIN_ROUTES.has(resolveRoute(pathname).tag));
 
 // ---------------------------------------------------------------------------
 // Global error boundary — registered once so all shells share it.
@@ -945,6 +1048,9 @@ async function init(): Promise<void> {
 
   // Get initial data from SSR
   const initialData = getInitialData();
+  if (initialData?.branding) {
+    applyBranding(initialData.branding);
+  }
   // Fixed for this document: a change of the setting applies on the next full load.
   configureReadinessMarks(initialData?.readinessMarks === true);
   if (initialData) {
@@ -975,6 +1081,7 @@ async function init(): Promise<void> {
     currentUser = await fetchCurrentUser();
     if (currentUser) {
       setPreferredTimeZone(currentUser.preferences?.timezone);
+      setPreselectRecommendedChoices(currentUser.preferences?.preselectRecommendedChoices);
     }
   } else {
     // SSR supplied the user without `preferences` (never cached on the
@@ -1006,16 +1113,27 @@ async function init(): Promise<void> {
   if (currentUser?.id) {
     stateManager.setCurrentUserId(currentUser.id);
     // Chat message popups are driven off those events. Started here rather
-    // than from the chat page because a DM has to reach you on any page.
-    chatNotifications.start({
+    // than from the chat page because a DM has to reach you on any page,
+    // but loaded lazily so chat-notifications (and audio/list-cache helpers)
+    // stay out of the initial entry bundle (ptone/scion#10290).
+    const chatNotificationIdentity = {
       id: currentUser.id,
       email: currentUser.email,
       name: currentUser.name,
-    });
+    };
+    void import('./chat-notifications.js')
+      .then(({ chatNotifications }) => {
+        if (!accountTornDown && currentUser?.id === chatNotificationIdentity.id) {
+          chatNotifications.start(chatNotificationIdentity);
+        }
+      })
+      .catch((err) => {
+        console.warn('[Scion] Failed to load chat notifications:', err);
+      });
     // The recent-files index (native chat quick palette "Documents") is
     // scoped to this identity + hub/base path; initialize only now that the
     // user is known.
-    chatRecentFiles.setScope(
+    setRecentFilesScope(
       buildRecentFilesScope(currentUser, window.location.origin, import.meta.env.BASE_URL)
     );
   }
@@ -1025,7 +1143,6 @@ async function init(): Promise<void> {
     customElements.whenDefined('scion-app'),
     customElements.whenDefined('scion-nav'),
     customElements.whenDefined('scion-header'),
-    customElements.whenDefined('scion-breadcrumb'),
     customElements.whenDefined('scion-status-badge'),
   ]);
 
@@ -1080,7 +1197,7 @@ async function init(): Promise<void> {
     // does not clear recents.
     const reason = (e as CustomEvent<AccountTeardownDetail>).detail?.reason;
     if (shouldClearRecentFilesOnTeardown(reason)) {
-      chatRecentFiles.clearForLogout();
+      clearRecentFilesForLogout();
     }
 
     clearTerminalLoading();
@@ -1130,6 +1247,9 @@ function resolveRoute(path: string): RouteConfig {
   if (brokerRoute) return brokerRoute;
   for (const route of ROUTES) {
     if (route.pattern.test(path)) {
+      if (ACCESS_CONSTRAINTS_ROUTES.has(route.tag) && !isFeatureEnabled(ACCESS_CONSTRAINTS_FLAG)) {
+        return NOT_FOUND_ROUTE;
+      }
       return route;
     }
   }
@@ -1141,10 +1261,11 @@ function resolveRoute(path: string): RouteConfig {
  */
 type ShellType = 'standalone' | 'profile' | 'chat' | 'app';
 
-function getShellType(tag: string): ShellType {
-  if (STANDALONE_ROUTES.has(tag)) return 'standalone';
-  if (PROFILE_ROUTES.has(tag)) return 'profile';
-  if (CHAT_ROUTES.has(tag)) return 'chat';
+function getShellType(route: RouteConfig): ShellType {
+  if (route.shell) return route.shell;
+  if (STANDALONE_ROUTE_TITLES.has(route.tag)) return 'standalone';
+  if (PROFILE_ROUTES.has(route.tag)) return 'profile';
+  if (CHAT_ROUTES.has(route.tag)) return 'chat';
   return 'app';
 }
 
@@ -1167,6 +1288,10 @@ function startRouteLoads(route: RouteConfig, shellType: ShellType): Promise<unkn
   return Promise.all(loads);
 }
 
+function legacyAdminRedirect(pathname: string): string | null {
+  return legacyIntegrationRedirect(pathname) ?? legacyMonitoringRedirect(pathname);
+}
+
 /**
  * Fetches the initial path's page chunk while the boot requests are in
  * flight (ptone/scion#5307). Nothing is rendered: renderRoute starts the same
@@ -1182,8 +1307,10 @@ function preloadInitialRoute(pathname: string): void {
   ) {
     return;
   }
-  const route = resolveRoute(legacyAgentRedirect(pathname) ?? pathname);
-  startRouteLoads(route, getShellType(route.tag)).catch(() => undefined);
+  const route = resolveRoute(
+    legacyAgentRedirect(pathname) ?? legacyAdminRedirect(pathname) ?? pathname
+  );
+  startRouteLoads(route, getShellType(route)).catch(() => undefined);
 }
 
 /** Cached shell element and its type, reused across navigations */
@@ -1192,13 +1319,18 @@ let activeShell: { type: ShellType; element: HTMLElement } | null = null;
 /** Navigation counter to cancel stale renders when rapid navigations occur */
 let navigationId = 0;
 
+interface RouteNavigationOptions {
+  /** Auto-open the "Jump to agent" picker when /terminals has no open terminals. */
+  openPickerWhenEmpty?: boolean;
+}
+
 /**
  * Renders the page component for the given path into #app.
  * Lazily imports the page module before creating the element.
  * Reuses the shell element (sidebar, header, etc.) when possible
  * to avoid full-page redraws on navigation.
  */
-async function renderRoute(path: string): Promise<void> {
+async function renderRoute(path: string, options?: RouteNavigationOptions): Promise<void> {
   const appContainer = ensureRoots();
   if (!appContainer) return;
   const thisNav = ++navigationId;
@@ -1218,7 +1350,7 @@ async function renderRoute(path: string): Promise<void> {
     window.history.replaceState({}, '', browserPath(path));
     noteShownEntry();
   }
-  const redirected = legacyAgentRedirect(pathname);
+  const redirected = legacyAgentRedirect(pathname) ?? legacyAdminRedirect(pathname);
   if (redirected) {
     pathname = redirected;
     path = redirected;
@@ -1337,16 +1469,23 @@ async function renderRoute(path: string): Promise<void> {
           if (!terminalMoveRunning) terminalWorkspace?.setStatusAction(null);
         }
       }
-    } else if (terminalPersistence && !terminalMoveRunning) {
-      // A bare /terminals in a window that does not own the terminals
-      // (for example a new window): show the same "open in another
-      // window" state as the other non-owner screens, not the empty one.
-      const elsewhere = await t.terminalsOpenElsewhere({
-        coordinator,
-        persistence: terminalPersistence,
-      });
-      if (elsewhere && thisNav === navigationId && !terminalMoveRunning) {
-        showTerminalsOpenElsewhere();
+    } else {
+      let elsewhere = false;
+      if (terminalPersistence && !terminalMoveRunning) {
+        // A bare /terminals in a window that does not own the terminals
+        // (for example a new window): show the same "open in another
+        // window" state as the other non-owner screens, not the empty one.
+        elsewhere = await t.terminalsOpenElsewhere({
+          coordinator,
+          persistence: terminalPersistence,
+        });
+        if (thisNav !== navigationId) return;
+        if (elsewhere && !terminalMoveRunning) {
+          showTerminalsOpenElsewhere();
+        }
+      }
+      if (options?.openPickerWhenEmpty && !elsewhere && !terminalMoveRunning && !accountTornDown) {
+        terminalWorkspace?.openPaletteIfEmpty();
       }
     }
     return;
@@ -1367,7 +1506,7 @@ async function renderRoute(path: string): Promise<void> {
   // takeInitialPageData) so page components can skip redundant API fetches.
   const pageData: PageData = {
     path,
-    title: 'Scion',
+    title: getAppName(),
     user: currentUser || undefined,
     data: initialData,
   };
@@ -1380,7 +1519,7 @@ async function renderRoute(path: string): Promise<void> {
     return;
   }
 
-  const shellType = getShellType(tag);
+  const shellType = getShellType(route);
 
   // Lazy-load the page component module (and profile/chat shell if needed).
   // Started before the admin-status request below so the chunk downloads
@@ -1399,18 +1538,21 @@ async function renderRoute(path: string): Promise<void> {
   // screen read that value once for this user, so only later nav renders
   // see it.
   //
-  // Per-route permission checks: super-admin-only routes (Diagnostics,
-  // Maintenance) require isSuperAdmin; other admin routes require at least
-  // one matching permission from ROUTE_PERMISSION_MAP.
+  // Per-route permission checks: super-admin-only routes (Maintenance)
+  // require isSuperAdmin; Diagnostics is a super-admin tab inside Monitoring
+  // (admin-monitoring-tabs.ts). Other admin routes require at least one
+  // matching permission from ROUTE_PERMISSION_MAP.
   if (ADMIN_ROUTES.has(tag)) {
     // A failed import is reported by the await below; a denied user is
     // redirected first and never reaches it.
     loadsReady.catch(() => undefined);
-    cachedAdminStatus = await loadAdminStatus(currentUser?.id, { fresh: true });
+    const adminStatus = await loadAdminStatus(currentUser?.id, { fresh: true });
     // A newer navigation started while the check ran: its result, allow or
     // deny, no longer applies (a deny must not redirect away from the newer
-    // page, ptone/scion#3767).
+    // page, ptone/scion#3767, and it must not overwrite cachedAdminStatus,
+    // ptone/scion#5887).
     if (thisNav !== navigationId) return;
+    cachedAdminStatus = adminStatus;
 
     if (SUPERADMIN_ROUTES.has(tag)) {
       if (!cachedAdminStatus?.isSuperAdmin) {
@@ -1443,13 +1585,7 @@ async function renderRoute(path: string): Promise<void> {
     activeShell = null;
     const page = document.createElement(tag);
     appContainer.appendChild(page);
-    setDocumentTitle(
-      tag === 'scion-login-page'
-        ? 'Login'
-        : tag === 'scion-page-invite'
-          ? 'Invite'
-          : 'Page Not Found'
-    );
+    setDocumentTitle(STANDALONE_ROUTE_TITLES.get(tag) ?? 'Page Not Found');
   } else if (activeShell) {
     // Reuse existing shell — just update properties and swap page content
     const shell = activeShell.element as HTMLElement & {
@@ -1547,15 +1683,15 @@ function setupRouter(): void {
     // window. The browser would open the raw app path, which misses a
     // non-root base path, so open the base-prefixed URL instead
     // (ptone/scion#4196), the same URL a full page load of the path gets.
-    // Served at the root, or for a relative href, the two agree: leave the
-    // browser's own handling alone.
+    // Served at the root, the two agree: leave the browser's own handling
+    // alone.
     const opensElsewhere =
       e.button === 1 || (e.button === 0 && (e.metaKey || e.ctrlKey || e.shiftKey));
     if (opensElsewhere) {
       const url = fullPageUrl(href);
       if (url === href) return;
       e.preventDefault();
-      window.open(url, '_blank', 'noopener');
+      openInNewTab(href);
       return;
     }
     if (e.button !== 0 || e.altKey) return;
@@ -1574,10 +1710,12 @@ function setupRouter(): void {
 
   // Handle nav-click events from shadow DOM components (e.g. sidebar nav)
   // These events use composed:true to cross shadow boundaries.
-  document.addEventListener('nav-click', ((e: CustomEvent<{ path: string }>) => {
+  document.addEventListener('nav-click', ((
+    e: CustomEvent<{ path: string; openPickerWhenEmpty?: boolean }>
+  ) => {
     const path = e.detail?.path;
     if (path) {
-      navigateTo(path);
+      navigateTo(path, e.detail?.openPickerWhenEmpty ? { openPickerWhenEmpty: true } : undefined);
     }
   }) as EventListener);
 
@@ -1586,6 +1724,7 @@ function setupRouter(): void {
   // A page's own in-page entry on the path already shown (a chat panel on a
   // phone) is restored by that page; rendering would rebuild it.
   window.addEventListener('popstate', (e: PopStateEvent) => {
+    if (consumeVetoRestore()) return;
     const path = stripBasePath(window.location.pathname);
     const search = window.location.search;
     const appPath = search ? `${path}${search}` : path;
@@ -1613,14 +1752,13 @@ function setupRouter(): void {
 
 /**
  * The app path of an in-app link's href attribute, which the router
- * handles; null for anything the browser must load itself: an external,
- * protocol-relative, javascript: or fragment-only link, or a server route
+ * handles; null for anything the browser must load itself: anything that
+ * does not start with a single `/` (external, protocol-relative, relative,
+ * mailto:, tel:, javascript:, or fragment-only links) or a server route
  * (/api/, /auth/, /events).
  */
 function inAppLinkPath(href: string | null): string | null {
-  if (!href) return null;
-  if (href.startsWith('http') || href.startsWith('//')) return null;
-  if (href.startsWith('javascript:') || href.startsWith('#')) return null;
+  if (!href || !href.startsWith('/') || href.startsWith('//')) return null;
   if (href.startsWith('/api/') || href.startsWith('/auth/') || href.startsWith('/events')) {
     return null;
   }
@@ -1649,10 +1787,10 @@ function leavesPage(path: string): boolean {
 /**
  * Navigates to a new path using the History API
  */
-function navigateTo(path: string): void {
+function navigateTo(path: string, options?: RouteNavigationOptions): void {
   const currentAppPath = stripBasePath(window.location.pathname);
   if (path === currentAppPath) {
-    if (path === '/terminals' || terminalAgentRoute.test(path)) void renderRoute(path);
+    if (path === '/terminals' || terminalAgentRoute.test(path)) void renderRoute(path, options);
     return;
   }
   // A page with unsaved changes may veto being removed.
@@ -1660,8 +1798,8 @@ function navigateTo(path: string): void {
 
   // Prefix app-relative paths with the base path for the browser URL bar
   window.history.pushState({}, '', browserPath(path));
-  noteShownEntry();
-  void renderRoute(path);
+  noteShownEntry(true);
+  void renderRoute(path, options);
 }
 
 /**
@@ -1703,7 +1841,7 @@ function pushRoute(path: string, state: Record<string, unknown> = {}): Promise<v
     browserPath(path),
     state
   );
-  noteShownEntry();
+  noteShownEntry(true);
   return done;
 }
 
@@ -1720,5 +1858,18 @@ if (document.readyState === 'loading') {
 // can reach them through the entry module without importing a second path.
 export { openTerminal, terminalHref } from './open-terminal.js';
 
+/** @internal Read-only accessor for unit tests verifying route-guard cache updates. */
+function getCachedAdminStatusForTests(): AdminStatus | null {
+  return cachedAdminStatus;
+}
+
 // Export for use in components and tests
-export { getInitialData, navigateTo, pushRoute, replaceRoute, stateManager };
+export {
+  getCachedAdminStatusForTests,
+  getInitialData,
+  inAppLinkPath,
+  navigateTo,
+  pushRoute,
+  replaceRoute,
+  stateManager,
+};

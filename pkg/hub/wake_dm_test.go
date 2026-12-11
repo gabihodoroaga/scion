@@ -38,6 +38,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -376,18 +377,19 @@ func TestExecuteAgentDM_NoWake_Suspended_Rejected(t *testing.T) {
 		SenderAgent:    sender,
 		SenderIdentity: &wakeDMTestIdentity{id: sender.ID, projectID: sender.ProjectID, ancestry: sender.Ancestry},
 		TargetAgent:    target,
-		Msg:            "should not be delivered",
+		Msg:            "should be queued until resume",
 		Type:           "instruction",
 		ProjectID:      sender.ProjectID,
 		Wake:           false,
 	})
 
-	assert.Nil(t, result)
-	require.NotNil(t, dmErr)
-	assert.Equal(t, ErrCodeAgentNotRunning, dmErr.Code)
-	assert.Equal(t, http.StatusConflict, dmErr.HTTPStatus)
-	assert.Contains(t, dmErr.Message, "suspended")
-	assert.Contains(t, dmErr.Message, "--wake")
+	require.Nil(t, dmErr)
+	require.NotNil(t, result)
+	assert.Equal(t, AgentDMAccepted, result.Outcome)
+	assert.True(t, result.Held)
+	assert.Equal(t, store.MessageHoldKindSuspended, result.HoldKind)
+	assert.Empty(t, disp.getStartCalls())
+	assert.Empty(t, disp.getMessageCalls())
 }
 
 // TestExecuteAgentDM_Wake_DeniedDoesNotResume verifies that an
@@ -622,7 +624,6 @@ func TestBrokerQuota_WakeReadinessTimeoutHoldsSlotThroughReconcile(t *testing.T)
 func TestBrokerQuota_WakeReadinessTimeoutThenConfirmedStopReleases(t *testing.T) {
 	srv, s, _, target := createWakeDMFixtures(t, string(state.PhaseSuspended))
 	setBrokerAgentCeiling(t, s, 1)
-	grantDevUserRuntimeBrokerAccess(t, s)
 
 	disp := &wakeTrackingDispatcher{}
 	srv.SetDispatcher(disp)
@@ -635,7 +636,7 @@ func TestBrokerQuota_WakeReadinessTimeoutThenConfirmedStopReleases(t *testing.T)
 	require.EqualValues(t, 1, brokerReservationCount(t, s, target.RuntimeBrokerID))
 
 	// The broker later reports, via heartbeat, that the container actually
-	// exited. This must drive reconcileBrokerQuotaOnPhaseChange and free the
+	// exited. This must drive reconcileBrokerQuotaAfterPhaseWrite and free the
 	// slot the normal way.
 	ec := 1
 	code := sendHeartbeat(t, srv, target.RuntimeBrokerID, target.ProjectID, brokerAgentHeartbeat{
@@ -694,4 +695,367 @@ func TestBrokerQuota_WakeReadinessTimeoutLiveCtxNoTransientRelease(t *testing.T)
 	rec := doRequest(t, u.srv, http.MethodPost, "/api/v1/agents/"+other.ID+"/start", nil)
 	assertBrokerQuotaExceeded(t, rec)
 	assert.EqualValues(t, 0, disp.startCount.Load(), "no second container dispatched")
+}
+
+// wakeOptionsRecordingDispatcher implements both AgentDispatcher and
+// startOptionsDispatcher so tests can verify StartDispatchOptions.WakeForMessage.
+type wakeOptionsRecordingDispatcher struct {
+	wakeTrackingDispatcher
+	optMu      sync.Mutex
+	optCalls   []StartDispatchOptions
+	plainCalls int
+}
+
+func (d *wakeOptionsRecordingDispatcher) DispatchAgentStart(ctx context.Context, agent *store.Agent, task string, resume bool) error {
+	d.optMu.Lock()
+	d.plainCalls++
+	d.optMu.Unlock()
+	return d.wakeTrackingDispatcher.DispatchAgentStart(ctx, agent, task, resume)
+}
+
+func (d *wakeOptionsRecordingDispatcher) DispatchAgentStartWithOptions(ctx context.Context, agent *store.Agent, task string, resume bool, opts StartDispatchOptions) (*StartDispatchResult, error) {
+	d.optMu.Lock()
+	d.optCalls = append(d.optCalls, opts)
+	d.optMu.Unlock()
+	if err := d.wakeTrackingDispatcher.DispatchAgentStart(ctx, agent, task, resume); err != nil {
+		return nil, err
+	}
+	return nil, nil
+}
+
+// TestWakeAgentForDM_SetsWakeForMessage (T9) verifies that wakeAgentForDM
+// dispatches with WakeForMessage=true (synchronous), whereas manual start
+// (StartClaimUser) and restart do not set WakeForMessage.
+func TestWakeAgentForDM_SetsWakeForMessage(t *testing.T) {
+	srv, s, _, target := createWakeDMFixtures(t, string(state.PhaseSuspended))
+
+	disp := &wakeOptionsRecordingDispatcher{}
+	srv.SetDispatcher(disp)
+
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		_ = s.UpdateAgentStatus(context.Background(), target.ID, store.AgentStatusUpdate{
+			Phase:    string(state.PhaseRunning),
+			Activity: "idle",
+		})
+	}()
+
+	result, dmErr := srv.wakeAgentForDM(context.Background(), target)
+	require.Nil(t, dmErr)
+	require.NotNil(t, result)
+	assert.Equal(t, WakeResumed, result.Outcome)
+
+	disp.optMu.Lock()
+	require.Len(t, disp.optCalls, 1, "wakeAgentForDM should call DispatchAgentStartWithOptions once")
+	assert.True(t, disp.optCalls[0].WakeForMessage, "wakeAgentForDM must set WakeForMessage=true")
+	assert.Equal(t, defaultMessageReadyHoldTTL, disp.optCalls[0].WakeReadyHoldTTL, "wakeAgentForDM must pass Hub's effective messageReadyHoldTTL")
+	assert.False(t, disp.optCalls[0].Async, "wakeAgentForDM must stay synchronous")
+	assert.Equal(t, 0, disp.plainCalls, "wakeAgentForDM should not fall back to plain DispatchAgentStart")
+	disp.optMu.Unlock()
+
+	// Custom server.hub.message_ready_hold propagates to StartDispatchOptions.
+	srv.config.MessageReadyHold = 7 * time.Minute
+	require.NoError(t, s.UpdateAgentStatus(context.Background(), target.ID, store.AgentStatusUpdate{
+		Phase: string(state.PhaseSuspended),
+	}))
+	target.Phase = string(state.PhaseSuspended)
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		_ = s.UpdateAgentStatus(context.Background(), target.ID, store.AgentStatusUpdate{
+			Phase:    string(state.PhaseRunning),
+			Activity: "idle",
+		})
+	}()
+	result, dmErr = srv.wakeAgentForDM(context.Background(), target)
+	require.Nil(t, dmErr)
+	require.NotNil(t, result)
+	assert.Equal(t, WakeResumed, result.Outcome)
+
+	disp.optMu.Lock()
+	require.Len(t, disp.optCalls, 2, "second wakeAgentForDM should call DispatchAgentStartWithOptions")
+	assert.True(t, disp.optCalls[1].WakeForMessage)
+	assert.Equal(t, 7*time.Minute, disp.optCalls[1].WakeReadyHoldTTL, "custom message_ready_hold must propagate")
+	disp.optMu.Unlock()
+
+	// Manual start (StartClaimUser) must not set WakeForMessage.
+	require.NoError(t, s.UpdateAgentStatus(context.Background(), target.ID, store.AgentStatusUpdate{
+		Phase: string(state.PhaseSuspended),
+	}))
+	target.Phase = string(state.PhaseSuspended)
+	err := srv.startAgentCore(context.Background(), target, StartOpts{
+		Kind:   store.StartClaimUser,
+		Resume: true,
+	})
+	require.NoError(t, err)
+
+	disp.optMu.Lock()
+	assert.Len(t, disp.optCalls, 2, "manual StartClaimUser must not pass WakeForMessage=true")
+	assert.Equal(t, 1, disp.plainCalls, "synchronous manual StartClaimUser uses plain DispatchAgentStart")
+	disp.optMu.Unlock()
+}
+
+// wakeDisconnectDispatcher cancels callerCancel as soon as the resume dispatch
+// starts, simulating a CLI client timing out and disconnecting mid-wake.
+type wakeDisconnectDispatcher struct {
+	wakeTrackingDispatcher
+	onStart func()
+}
+
+func (d *wakeDisconnectDispatcher) DispatchAgentStart(ctx context.Context, agent *store.Agent, task string, resume bool) error {
+	if d.onStart != nil {
+		d.onStart()
+	}
+	return d.wakeTrackingDispatcher.DispatchAgentStart(ctx, agent, task, resume)
+}
+
+// TestExecuteAgentDM_Wake_ClientDisconnectDuringWake_StillDelivers verifies
+// that when a sender disconnects while the target agent is resuming (e.g. a
+// CLI send timing out during a slow wake), ExecuteAgentDM still persists and
+// dispatches the message once the wake completes instead of dropping it
+// (ptone/scion#9757).
+func TestExecuteAgentDM_Wake_ClientDisconnectDuringWake_StillDelivers(t *testing.T) {
+	srv, s, sender, target := createWakeDMFixtures(t, string(state.PhaseSuspended))
+
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
+
+	disp := &wakeDisconnectDispatcher{
+		onStart: func() {
+			// Simulate client disconnect while wake is in flight.
+			cancelReq()
+		},
+	}
+	srv.SetDispatcher(disp)
+
+	// Simulate agent becoming ready after the client disconnected.
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		_ = s.UpdateAgentStatus(context.Background(), target.ID, store.AgentStatusUpdate{
+			Phase:    string(state.PhaseRunning),
+			Activity: "idle",
+		})
+	}()
+
+	result, dmErr := srv.ExecuteAgentDM(reqCtx, &AgentDMInput{
+		SenderAgent:    sender,
+		SenderIdentity: wakeDMSenderIdentity(sender, ScopeProjectRead, ScopeAgentLifecycle),
+		TargetAgent:    target,
+		Msg:            "do not drop me during slow wake",
+		Type:           "instruction",
+		ProjectID:      sender.ProjectID,
+		Wake:           true,
+	})
+
+	require.Nil(t, dmErr, "ExecuteAgentDM must not fail when client disconnects mid-wake")
+	require.NotNil(t, result)
+	assert.Equal(t, AgentDMAccepted, result.Outcome)
+	assert.NotEmpty(t, result.MessageID)
+
+	starts := disp.getStartCalls()
+	require.Len(t, starts, 1, "agent should be resumed once")
+	assert.True(t, starts[0].Continue)
+
+	disp.mu2.Lock()
+	msgs := append([]wakeDispatchMsg(nil), disp.messageCalls...)
+	disp.mu2.Unlock()
+	require.Len(t, msgs, 1, "message must be dispatched after wake completes")
+	assert.Equal(t, "do not drop me during slow wake", msgs[0].Message)
+
+	stored, err := s.GetMessage(context.Background(), result.MessageID)
+	require.NoError(t, err)
+	require.NotNil(t, stored)
+	assert.Equal(t, "do not drop me during slow wake", stored.Msg)
+}
+
+// TestHandleAgentMessage_HumanWake_ClientDisconnectDuringWake_StillDelivers
+// verifies that a human POST /api/v1/agents/{id}/message with wake=true still
+// persists and delivers the message if the HTTP client disconnects while the
+// agent is resuming (ptone/scion#9757).
+func TestHandleAgentMessage_HumanWake_ClientDisconnectDuringWake_StillDelivers(t *testing.T) {
+	srv, s, _, target := createWakeDMFixtures(t, string(state.PhaseSuspended))
+
+	reqCtx, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
+
+	disp := &wakeDisconnectDispatcher{
+		onStart: func() {
+			cancelReq()
+		},
+	}
+	srv.SetDispatcher(disp)
+
+	go func() {
+		time.Sleep(200 * time.Millisecond)
+		_ = s.UpdateAgentStatus(context.Background(), target.ID, store.AgentStatusUpdate{
+			Phase:    string(state.PhaseRunning),
+			Activity: "idle",
+		})
+	}()
+
+	body := map[string]any{
+		"message": "human message during slow wake",
+		"wake":    true,
+	}
+	raw, err := json.Marshal(body)
+	require.NoError(t, err)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/agents/"+target.ID+"/message", bytes.NewReader(raw))
+	req = req.WithContext(reqCtx)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+testDevToken)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+
+	starts := disp.getStartCalls()
+	require.Len(t, starts, 1, "agent should be resumed once")
+	assert.True(t, starts[0].Continue)
+
+	disp.mu2.Lock()
+	msgs := append([]wakeDispatchMsg(nil), disp.messageCalls...)
+	disp.mu2.Unlock()
+	require.Len(t, msgs, 1, "human message must still be dispatched after wake completes despite client disconnect")
+	assert.Equal(t, "human message during slow wake", msgs[0].Message)
+}
+
+// TestStartAgentCore_ManualResumeAndRestartWithDeliveryHold_SetsWakeForMessage
+// verifies that:
+//   - manual resume (StartClaimUser, Resume: true, Task: "") with a held message
+//     dispatches WakeForMessage=true with WakeReadyHoldTTL > 0;
+//   - manual resume with no held messages leaves WakeForMessage=false;
+//   - manual resume with an explicit Task leaves WakeForMessage=false even when
+//     held messages exist;
+//   - Conduit runtimes (cloudrun / cloudrun-instances) align WakeReadyHoldTTL
+//     to messageHoldTTL (10m) while non-Conduit runtimes keep messageReadyHoldTTL (5m);
+//   - non-resume start/restart (Resume: false, Task: "") with prior activity and
+//     held messages sets WakeForMessage=true so queued messages arrive ahead of
+//     the restart notice.
+func TestStartAgentCore_ManualResumeAndRestartWithDeliveryHold_SetsWakeForMessage(t *testing.T) {
+	ctx := context.Background()
+
+	queueSuspendedMessage := func(t *testing.T, srv *Server, s store.Store, ag *store.Agent) {
+		t.Helper()
+		require.NoError(t, s.UpdateAgentStatus(ctx, ag.ID, store.AgentStatusUpdate{
+			Phase:         string(state.PhaseSuspended),
+			SuspendReason: string(state.SuspendReasonUser),
+		}))
+		rec := doRequest(t, srv, http.MethodPost, "/api/v1/agents/"+ag.ID+"/message", map[string]any{
+			"message": "queued while suspended",
+		})
+		require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+		hasHold, err := s.HasAgentDeliveryHold(ctx, ag.ID)
+		require.NoError(t, err)
+		require.True(t, hasHold, "expected delivery hold marker after queueing suspended message")
+	}
+
+	t.Run("manual resume with held message sets WakeForMessage and default 5m TTL on non-Conduit runtime", func(t *testing.T) {
+		srv, s, _, target := createWakeDMFixtures(t, string(state.PhaseSuspended))
+		disp := &wakeOptionsRecordingDispatcher{}
+		srv.SetDispatcher(disp)
+
+		queueSuspendedMessage(t, srv, s, target)
+		fresh, err := s.GetAgent(ctx, target.ID)
+		require.NoError(t, err)
+		fresh.Runtime = "docker"
+
+		require.NoError(t, srv.startAgentCore(ctx, fresh, StartOpts{
+			Kind:   store.StartClaimUser,
+			Resume: true,
+		}))
+
+		disp.optMu.Lock()
+		defer disp.optMu.Unlock()
+		require.Len(t, disp.optCalls, 1)
+		assert.True(t, disp.optCalls[0].WakeForMessage)
+		assert.Equal(t, defaultMessageReadyHoldTTL, disp.optCalls[0].WakeReadyHoldTTL)
+		assert.Equal(t, 0, disp.plainCalls)
+	})
+
+	t.Run("manual resume with no held message leaves WakeForMessage false", func(t *testing.T) {
+		srv, _, _, target := createWakeDMFixtures(t, string(state.PhaseSuspended))
+		disp := &wakeOptionsRecordingDispatcher{}
+		srv.SetDispatcher(disp)
+
+		require.NoError(t, srv.startAgentCore(ctx, target, StartOpts{
+			Kind:   store.StartClaimUser,
+			Resume: true,
+		}))
+
+		disp.optMu.Lock()
+		defer disp.optMu.Unlock()
+		assert.Empty(t, disp.optCalls)
+		assert.Equal(t, 1, disp.plainCalls)
+	})
+
+	t.Run("manual resume with explicit task leaves WakeForMessage false even with held message", func(t *testing.T) {
+		srv, s, _, target := createWakeDMFixtures(t, string(state.PhaseSuspended))
+		disp := &wakeOptionsRecordingDispatcher{}
+		srv.SetDispatcher(disp)
+
+		queueSuspendedMessage(t, srv, s, target)
+		fresh, err := s.GetAgent(ctx, target.ID)
+		require.NoError(t, err)
+
+		require.NoError(t, srv.startAgentCore(ctx, fresh, StartOpts{
+			Kind:   store.StartClaimUser,
+			Resume: true,
+			Task:   "explicit override task",
+		}))
+
+		disp.optMu.Lock()
+		defer disp.optMu.Unlock()
+		assert.Empty(t, disp.optCalls)
+		assert.Equal(t, 1, disp.plainCalls)
+	})
+
+	t.Run("Conduit runtime aligns WakeReadyHoldTTL to 10m messageHoldTTL", func(t *testing.T) {
+		for _, rt := range []string{"cloudrun", "cloudrun-instances"} {
+			t.Run(rt, func(t *testing.T) {
+				srv, s, _, target := createWakeDMFixtures(t, string(state.PhaseSuspended))
+				disp := &wakeOptionsRecordingDispatcher{}
+				srv.SetDispatcher(disp)
+
+				queueSuspendedMessage(t, srv, s, target)
+				fresh, err := s.GetAgent(ctx, target.ID)
+				require.NoError(t, err)
+				fresh.Runtime = rt
+
+				require.NoError(t, srv.startAgentCore(ctx, fresh, StartOpts{
+					Kind:   store.StartClaimUser,
+					Resume: true,
+				}))
+
+				disp.optMu.Lock()
+				defer disp.optMu.Unlock()
+				require.Len(t, disp.optCalls, 1)
+				assert.True(t, disp.optCalls[0].WakeForMessage)
+				assert.Equal(t, messageHoldTTL, disp.optCalls[0].WakeReadyHoldTTL)
+			})
+		}
+	})
+
+	t.Run("non-resume start with prior status and held message sets WakeForMessage", func(t *testing.T) {
+		srv, s, _, target := createWakeDMFixtures(t, string(state.PhaseSuspended))
+		disp := &wakeOptionsRecordingDispatcher{}
+		srv.SetDispatcher(disp)
+
+		queueSuspendedMessage(t, srv, s, target)
+		require.NoError(t, s.UpdateAgentStatus(ctx, target.ID, store.AgentStatusUpdate{
+			Phase:    string(state.PhaseStopped),
+			Activity: string(state.ActivityIdle),
+		}))
+		fresh, err := s.GetAgent(ctx, target.ID)
+		require.NoError(t, err)
+		fresh.Activity = string(state.ActivityIdle)
+
+		require.NoError(t, srv.startAgentCore(ctx, fresh, StartOpts{
+			Kind:   store.StartClaimUser,
+			Resume: false,
+		}))
+
+		disp.optMu.Lock()
+		defer disp.optMu.Unlock()
+		require.Len(t, disp.optCalls, 1)
+		assert.True(t, disp.optCalls[0].WakeForMessage)
+		assert.Equal(t, defaultMessageReadyHoldTTL, disp.optCalls[0].WakeReadyHoldTTL)
+	})
 }

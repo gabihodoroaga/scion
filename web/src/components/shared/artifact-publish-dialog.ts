@@ -31,6 +31,7 @@
 import { LitElement, html, css, nothing } from 'lit';
 import type { TemplateResult } from 'lit';
 import { customElement, property, query, state } from 'lit/decorators.js';
+import { DialogKeyboardController, keyboardSafeDialogStyles } from './dialog-keyboard.js';
 
 import {
   PublishError,
@@ -92,6 +93,8 @@ export function defaultEntry(paths: string[]): string {
 
 @customElement('scion-artifact-publish-dialog')
 export class ScionArtifactPublishDialog extends LitElement {
+  readonly _dialogKeyboard = new DialogKeyboardController(this);
+
   /** Home project of a new artifact. */
   @property({ type: String }) projectId = '';
   /** Set to publish a new version of this artifact. */
@@ -132,6 +135,8 @@ export class ScionArtifactPublishDialog extends LitElement {
   @query('#folder-input') private folderInput?: HTMLInputElement;
 
   static override styles = css`
+    ${keyboardSafeDialogStyles}
+
     sl-dialog::part(panel) {
       width: min(560px, 95vw);
     }
@@ -159,7 +164,7 @@ export class ScionArtifactPublishDialog extends LitElement {
       font-size: 0.8125rem;
       background: var(--scion-bg-subtle, #f8fafc);
       border: 1px solid var(--scion-border, #e2e8f0);
-      border-radius: 0.375rem;
+      border-radius: calc(var(--scion-radius) * 0.75);
       padding: 0.4rem 0.6rem;
       margin-bottom: 0.75rem;
     }

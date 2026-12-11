@@ -49,273 +49,11 @@ import (
 
 	"github.com/GoogleCloudPlatform/scion/pkg/config/opsettings"
 	"github.com/GoogleCloudPlatform/scion/pkg/experiments"
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
 )
-
-// testAdminPolicy is the classification of one power for the admin test
-// identity kinds.
-type testAdminPolicy string
-
-const (
-	testAdminPolicyAllow testAdminPolicy = "allow"
-	testAdminPolicyDeny  testAdminPolicy = "deny"
-)
-
-// testAdminPermissionPolicy classifies every permission registry row.
-// Deny covers the initial deny set of the admin tier design (§3.6.1):
-// server configuration read and write, federation, the GitHub app, hub
-// environment variables and secret values, maintenance, auth reset,
-// experiments, test identity issuance, access constraint administration,
-// user promotion, and every other runtime-writable configuration or key
-// surface. Everything else the roles hold is allow.
-var testAdminPermissionPolicy = map[string]testAdminPolicy{
-	// Agents.
-	"agent.create":              testAdminPolicyAllow,
-	"agent.read":                testAdminPolicyAllow,
-	"agent.list":                testAdminPolicyAllow,
-	"agent.update":              testAdminPolicyAllow,
-	"agent.delete":              testAdminPolicyAllow,
-	"agent.attach":              testAdminPolicyAllow,
-	"agent.lifecycle":           testAdminPolicyAllow,
-	"agent.port_access":         testAdminPolicyAllow,
-	"agent.stop_all":            testAdminPolicyAllow,
-	"agent.message":             testAdminPolicyAllow,
-	"agent.set_message_mode":    testAdminPolicyAllow,
-	"agent.grant_hub_mode":      testAdminPolicyAllow,
-	"agent.delegation.create":   testAdminPolicyAllow,
-	"agent.delegation.exchange": testAdminPolicyAllow,
-	// Delegation-grant management (ptone/scion#2131) is deny, like
-	// delegation adoption: on the hub these read and revoke any user's
-	// grants. A test admin still reads and revokes the grants it issued
-	// and those on agents it owns: agentDelegationControlAllowed admits
-	// the issuer and the owner from the stored rows before it asks
-	// Decide. It may still grant them at project scope
-	// (testAdminGrantableAtProjectScope).
-	"agent.delegation.revoke":            testAdminPolicyDeny,
-	"agent.delegation.credential.revoke": testAdminPolicyDeny,
-	"agent.delegation.list":              testAdminPolicyDeny,
-	"agent.delegation.read":              testAdminPolicyDeny,
-	"agent.delegation.revoke_all":        testAdminPolicyDeny,
-	// Agent-principal permissions: only agent credentials use them.
-	"agent.status_update":  testAdminPolicyAllow,
-	"agent.log_append":     testAdminPolicyAllow,
-	"agent.notify":         testAdminPolicyAllow,
-	"agent.token_refresh":  testAdminPolicyAllow,
-	"agent.port_forward":   testAdminPolicyAllow,
-	"agent.identity_token": testAdminPolicyAllow,
-
-	// Projects.
-	"project.create":               testAdminPolicyAllow,
-	"project.read":                 testAdminPolicyAllow,
-	"project.update":               testAdminPolicyAllow,
-	"project.delete":               testAdminPolicyAllow,
-	"project.manage":               testAdminPolicyAllow,
-	"project.register":             testAdminPolicyAllow,
-	"project.set_messaging_policy": testAdminPolicyAllow,
-	"project.clone":                testAdminPolicyAllow,
-	"project.list":                 testAdminPolicyAllow,
-	// Posting into a project's chat threads, held by the built-in
-	// project roles.
-	"project.chat_post": testAdminPolicyAllow,
-	// Visitor access for federated accounts (ptone/scion#4603): deny. A
-	// test hub is not federated (A0 gate), like federation.project_visitors.
-	// Still grantable at project scope (testAdminGrantableAtProjectScope):
-	// the built-in project-owner and project-admin roles hold it.
-	"project.manage_visitors": testAdminPolicyDeny,
-	// project.secret_read is the project secret read gate of the agent
-	// material path (material_runtime.go), held inside the built-in
-	// project-owner and project-admin roles. Allow, on two grounds: (1) no
-	// user route exercises it: its only enforcement sites are in the agent
-	// fetch and resolution path, gated by the agent JWT scope
-	// ScopeProjectSecretRead; (2) hub-class containment: the test admin
-	// tier runs only on test-class hubs, so the blast radius is that test
-	// hub's project secrets. Accepted path: a test admin grants (or holds)
-	// project owner/admin, and an agent rooted in that project reads the
-	// project's secret values (normal owner semantics). Allow also keeps
-	// project roles grantable (CanDelegate refuses a role holding any deny
-	// permission). The hub env surface stays deny (hub.env_vars.read, the
-	// hub-scope env/secret role gate; TestTestAdminPolicy_SecretValueReadsDenied).
-	// Re-review if project.secret_read gains a user route, or if the
-	// test-class hub containment is relaxed.
-	"project.secret_read": testAdminPolicyAllow,
-
-	// Artifacts, skills, templates, harness configs.
-	"artifact.read":         testAdminPolicyAllow,
-	"artifact.create":       testAdminPolicyAllow,
-	"artifact.update":       testAdminPolicyAllow,
-	"artifact.delete":       testAdminPolicyAllow,
-	"artifact.manage":       testAdminPolicyAllow,
-	"artifact.steward":      testAdminPolicyAllow,
-	"skill.create":          testAdminPolicyAllow,
-	"skill.create_global":   testAdminPolicyAllow,
-	"skill.read":            testAdminPolicyAllow,
-	"skill.update":          testAdminPolicyAllow,
-	"skill.delete":          testAdminPolicyAllow,
-	"skill.list":            testAdminPolicyAllow,
-	"skill.register":        testAdminPolicyAllow,
-	"template.create":       testAdminPolicyAllow,
-	"template.read":         testAdminPolicyAllow,
-	"template.update":       testAdminPolicyAllow,
-	"template.delete":       testAdminPolicyAllow,
-	"template.list":         testAdminPolicyAllow,
-	"harness_config.create": testAdminPolicyAllow,
-	"harness_config.read":   testAdminPolicyAllow,
-	"harness_config.update": testAdminPolicyAllow,
-	"harness_config.delete": testAdminPolicyAllow,
-	"harness_config.list":   testAdminPolicyAllow,
-
-	// Groups, users, policies.
-	"group.create":       testAdminPolicyAllow,
-	"group.read":         testAdminPolicyAllow,
-	"group.update":       testAdminPolicyAllow,
-	"group.delete":       testAdminPolicyAllow,
-	"group.list":         testAdminPolicyAllow,
-	"group.addMember":    testAdminPolicyAllow,
-	"group.removeMember": testAdminPolicyAllow,
-	"user.read":          testAdminPolicyAllow,
-	"user.update":        testAdminPolicyAllow,
-	"user.list":          testAdminPolicyAllow,
-	"user.invite":        testAdminPolicyAllow,
-	"user.suspend":       testAdminPolicyAllow,
-	"user.delete":        testAdminPolicyAllow,
-	// User role change and promotion.
-	"user.promote":  testAdminPolicyDeny,
-	"policy.create": testAdminPolicyAllow,
-	"policy.read":   testAdminPolicyAllow,
-	"policy.update": testAdminPolicyAllow,
-	"policy.delete": testAdminPolicyAllow,
-	"policy.list":   testAdminPolicyAllow,
-
-	// Brokers (the test admin tier admits only the co-located broker).
-	"broker.create":       testAdminPolicyAllow,
-	"broker.read":         testAdminPolicyAllow,
-	"broker.update":       testAdminPolicyAllow,
-	"broker.delete":       testAdminPolicyAllow,
-	"broker.list":         testAdminPolicyAllow,
-	"broker.auto_provide": testAdminPolicyAllow,
-	"broker.dispatch":     testAdminPolicyAllow,
-
-	// GCP service accounts registered on this hub.
-	"gcp_service_account.create": testAdminPolicyAllow,
-	"gcp_service_account.read":   testAdminPolicyAllow,
-	"gcp_service_account.delete": testAdminPolicyAllow,
-	"gcp_service_account.list":   testAdminPolicyAllow,
-	"gcp_service_account.verify": testAdminPolicyAllow,
-	"gcp_service_account.mint":   testAdminPolicyAllow,
-	"gcp_service_account.assign": testAdminPolicyAllow,
-	"gcp_service_account.use":    testAdminPolicyAllow,
-
-	// Hub configuration and operations.
-	"hub.settings.read":   testAdminPolicyAllow,
-	"hub.settings.update": testAdminPolicyDeny, // hub-wide injected skills
-	"hub.config.read":     testAdminPolicyDeny,
-	"hub.config.update":   testAdminPolicyDeny,
-	// Maintenance operations (migrations, restart, update checks).
-	"hub.maintenance.execute": testAdminPolicyDeny,
-	"hub.diagnostics.read":    testAdminPolicyAllow,
-	"hub.health.read":         testAdminPolicyAllow,
-	"hub.admin_mode.read":     testAdminPolicyAllow,
-	"hub.admin_mode.update":   testAdminPolicyDeny,
-	// Integration settings carry credentials.
-	"hub.integrations.read":       testAdminPolicyDeny,
-	"hub.integrations.update":     testAdminPolicyDeny,
-	"hub.lifecycle_hooks.read":    testAdminPolicyAllow,
-	"hub.lifecycle_hooks.update":  testAdminPolicyDeny,
-	"hub.allow_list.read":         testAdminPolicyAllow,
-	"hub.allow_list.update":       testAdminPolicyDeny,
-	"hub.project_defaults.read":   testAdminPolicyAllow,
-	"hub.project_defaults.update": testAdminPolicyDeny,
-	"hub.messaging.update":        testAdminPolicyDeny,
-	"hub.experiments.update":      testAdminPolicyDeny,
-	// Signing key rotation.
-	"hub.conduit_grant_keys.execute": testAdminPolicyDeny,
-	"hub.auth_reset.execute":         testAdminPolicyDeny,
-	"hub.scheduler.read":             testAdminPolicyAllow,
-	"hub.scheduler.update":           testAdminPolicyDeny,
-	"hub.federation.read":            testAdminPolicyDeny,
-	"hub.federation.update":          testAdminPolicyDeny,
-	"federation_token.mint":          testAdminPolicyDeny, // a test hub is not federated (A0 gate); the handler also refuses non-human kinds
-	"hub.teams_manifest.read":        testAdminPolicyAllow,
-	"hub.teams_manifest.update":      testAdminPolicyDeny,
-	"hub.validate.execute":           testAdminPolicyAllow,
-	"hub.github_app.read":            testAdminPolicyDeny,
-	"hub.github_app.update":          testAdminPolicyDeny,
-	"hub.metrics.read":               testAdminPolicyAllow,
-	"hub.env_vars.read":              testAdminPolicyDeny,
-	// Explaining other principals' decisions is a read.
-	"hub.audit.read": testAdminPolicyAllow,
-
-	// Test identity issuance: test identities never issue.
-	"test_identity.issue":             testAdminPolicyDeny,
-	"test_identity.issue_admin":       testAdminPolicyDeny,
-	"test_identity.issue_super_admin": testAdminPolicyDeny,
-
-	// Quotas, roles, bindings, access constraints, schedules.
-	"quota.read":              testAdminPolicyAllow,
-	"quota.create":            testAdminPolicyAllow,
-	"quota.update":            testAdminPolicyAllow,
-	"quota.delete":            testAdminPolicyAllow,
-	"role.read":               testAdminPolicyAllow,
-	"role.create":             testAdminPolicyAllow,
-	"role.update":             testAdminPolicyAllow,
-	"role.delete":             testAdminPolicyAllow,
-	"role_binding.read":       testAdminPolicyAllow,
-	"role_binding.create":     testAdminPolicyAllow,
-	"role_binding.delete":     testAdminPolicyAllow,
-	"access_constraint.admin": testAdminPolicyDeny,
-	"access_constraint.read":  testAdminPolicyAllow,
-	"scheduled_event.read":    testAdminPolicyAllow,
-	"scheduled_event.list":    testAdminPolicyAllow,
-	"scheduled_event.create":  testAdminPolicyAllow,
-	"scheduled_event.delete":  testAdminPolicyAllow,
-	"scheduled_event.update":  testAdminPolicyAllow,
-
-	// Material delivery and runtime retrieval of secret values.
-	"secret.deliver":          testAdminPolicyDeny,
-	"env_var.deliver":         testAdminPolicyDeny,
-	"skill_injection.deliver": testAdminPolicyDeny,
-	"secret.use":              testAdminPolicyDeny,
-
-	// Self-scoped records.
-	"inbox.read":                  testAdminPolicyAllow,
-	"inbox.write":                 testAdminPolicyAllow,
-	"user_skill_injection.update": testAdminPolicyAllow,
-}
-
-// testAdminGrantableAtProjectScope names the deny-classified permissions
-// an admin-kind test identity may still grant through a project-scope
-// grant (a project role binding, project membership or a project-scope
-// custom role), while it can never exercise them itself (decide step 0c
-// stays deny). They are the permissions the built-in project-owner and
-// project-admin roles hold that are deny for a test admin: the agent
-// delegation grant management permissions and project.manage_visitors.
-// Granted on a project they reach only that project (grants bounded to
-// it; its visitor grants), which every project owner already manages, so
-// a test admin keeps appointing project owners and admins. At hub scope
-// they stay refused. No other deny entry is exempt: every other
-// deny-classified permission (for example secret.use) is refused at every
-// scope. The census pins every member as deny-classified and held by a
-// built-in project role.
-var testAdminGrantableAtProjectScope = map[string]bool{
-	"agent.delegation.revoke":            true,
-	"agent.delegation.credential.revoke": true,
-	"agent.delegation.list":              true,
-	"agent.delegation.read":              true,
-	"project.manage_visitors":            true,
-}
-
-// testAdminGrantRefuses reports whether an admin-kind test identity is
-// refused a grant conferring permissionID at scopeType: every
-// deny-classified permission, except a testAdminGrantableAtProjectScope
-// member granted at project scope.
-func testAdminGrantRefuses(permissionID, scopeType string) bool {
-	if !testAdminPermissionDenied(permissionID) {
-		return false
-	}
-	return scopeType != store.RoleScopeProject || !testAdminGrantableAtProjectScope[permissionID]
-}
 
 // testAdminMustDenyPermissions is the initial deny set of the admin tier
 // design (§3.6.1), pinned: each must be classified deny. Every
@@ -334,11 +72,12 @@ var testAdminMustDenyPermissions = []string{
 	"access_constraint.admin",
 	"user.promote",
 	"secret.use",
+	"project.manage_pre_start_hooks",
 }
 
 // testAdminMustDenyPermissionPrefixes are permission families that are
 // deny as a whole.
-var testAdminMustDenyPermissionPrefixes = []string{"hub.federation.", "hub.github_app."}
+var testAdminMustDenyPermissionPrefixes = []string{"hub.federation.", "hub.github_app.", "hub.jira.", "hub.scim."}
 
 // testAdminLegacyRoutePolicy classifies every legacy admin route: each
 // RouteHubAdmin route without a declared permission (the route guard falls
@@ -353,8 +92,45 @@ var testAdminLegacyRoutePolicy = map[string]testAdminPolicy{
 	"admin.keys.status": testAdminPolicyDeny,
 	// Lifting a governance hold on one agent.
 	"agents.hold.lift": testAdminPolicyAllow,
+	// Acknowledging an unverified missing-bind-source hold on one agent.
+	"agents.acknowledgeMounts": testAdminPolicyAllow,
 	// Revoking one user's web sessions.
 	"users.sessions.revoke": testAdminPolicyAllow,
+}
+
+// viewAsMemberGateKind classifies how an admin gate, DB-row role read, or
+// identity-rebuild site behaves when the caller's web session is in
+// "View as member" mode (ptone/scion#8648, design §4.2.4).
+// The zero value is intentionally invalid so omitting ViewAsMember fails the
+// census test. Additional census-only kinds (denied_first, not_a_request_gate)
+// and the census validator live in test_admin_policy_census_test.go.
+type viewAsMemberGateKind string
+
+const (
+	// viewAsMemberEffective means the site honours view-as-member by
+	// construction (effective Role(), clamped AuthzService store, or
+	// applyViewAsMemberFromContext / viewAsMemberUserFromContext).
+	viewAsMemberEffective viewAsMemberGateKind = "effective"
+	// viewAsMemberRealByDesign means the site intentionally evaluates real
+	// (unclamped) admin status (e.g., maintenance admission per D4,
+	// AuthorizeViewAsMemberChange, or non-caller principal checks). Requires
+	// Reason.
+	viewAsMemberRealByDesign viewAsMemberGateKind = "real_by_design"
+)
+
+// viewAsMemberGate records the view-as-member classification of a single site.
+type viewAsMemberGate struct {
+	Kind   viewAsMemberGateKind
+	Reason string
+	By     string
+}
+
+func vamEffective() viewAsMemberGate {
+	return viewAsMemberGate{Kind: viewAsMemberEffective}
+}
+
+func vamRealByDesign(reason string) viewAsMemberGate {
+	return viewAsMemberGate{Kind: viewAsMemberRealByDesign, Reason: reason}
 }
 
 // testAdminRoleGate is the classification of one role-claim admin gate: a
@@ -364,8 +140,9 @@ type testAdminRoleGate struct {
 	Policy testAdminPolicy
 	// EnforcedIn names the function that calls testAdminPolicyRefuses for
 	// this gate (deny entries only; empty means the gate's own function).
-	EnforcedIn string
-	Reason     string
+	EnforcedIn   string
+	Reason       string
+	ViewAsMember viewAsMemberGate
 }
 
 // testAdminRoleGatePolicy classifies every role-claim admin gate, keyed
@@ -373,49 +150,53 @@ type testAdminRoleGate struct {
 // them: the callers of IsUnscopedLocalPlatformAdmin, IsSystemAdmin and
 // IsHubAdmin, and the role gates of testAdminRoleAdminCensus).
 var testAdminRoleGatePolicy = map[string]testAdminRoleGate{
-	"authorize.go:requireAdminAt":                                 {Policy: testAdminPolicyAllow, Reason: "legacy admin routes: classified per route in testAdminLegacyRoutePolicy and enforced in requireAdminAt"},
-	"admin_delegation_adoption.go:isDelegationAdoptionAdmin":      {Policy: testAdminPolicyDeny, Reason: "agent authority migration"},
-	"admin_delegation_adoption.go:recheckDelegationAdoptionAdmin": {Policy: testAdminPolicyDeny, Reason: "agent authority migration"},
-	"admin_mode.go:adminModeMiddleware":                           {Policy: testAdminPolicyAllow, Reason: "admins pass while admin mode is on (the mode itself is hub.admin_mode.update, deny)"},
-	"admin_mode.go:adminModeWebMiddleware":                        {Policy: testAdminPolicyAllow, Reason: "admins pass while admin mode is on (web)"},
-	"agent_pending_config_authz.go:deferDuringMaintenance":        {Policy: testAdminPolicyAllow, Reason: "a held edit's fold mirrors adminModeMiddleware: an admin saver's keys are not deferred while admin mode is on"},
-	"gcp_iam_settings.go:gcpIAMHubAdmin":                          {Policy: testAdminPolicyDeny, EnforcedIn: "requireGCPIAMHubAdmin", Reason: "GCP permission check settings are runtime configuration"},
-	"handlers_env_secrets.go:authorizeHubEnvVarList":              {Policy: testAdminPolicyDeny, Reason: "hub environment variables (hub.env_vars.read)"},
-	"handlers_env_secrets.go:resolveEnvSecretAccess":              {Policy: testAdminPolicyDeny, Reason: "hub-scope environment variables and secrets"},
-	"handlers_env_secrets.go:authorizeBrokerMaterial":             {Policy: testAdminPolicyDeny, Reason: "runtime broker environment variables and secrets, matching the material root scopes"},
-	"handlers_runtime_brokers.go:updateRuntimeBroker":             {Policy: testAdminPolicyDeny, Reason: "runtime broker update, except a broker the test identity registered (the co-located broker)"},
-	"handlers_runtime_brokers.go:deleteRuntimeBroker":             {Policy: testAdminPolicyDeny, Reason: "runtime broker deregistration, except a broker the test identity registered (the co-located broker)"},
-	"web.go:authorizeSSESubjects":                                 {Policy: testAdminPolicyAllow, Reason: "event subscriptions (read)"},
-	"passthrough_gate.go:evaluatePassthroughIdentity":             {Policy: testAdminPolicyDeny, Reason: "exposes the co-located broker's host GCP identity to agents"},
-	"handlers_auth.go:handleAuthAdminStatus":                      {Policy: testAdminPolicyAllow, Reason: "display of the caller's own admin status"},
-	"perftrace_middleware.go:perfHeadersAllowed":                  {Policy: testAdminPolicyAllow, Reason: "request timing headers"},
-	"project_messaging_policy.go:messagingPolicyOwnerRule":        {Policy: testAdminPolicyAllow, Reason: "project messaging policy (project.set_messaging_policy is allow)"},
-	"authorize_message.go:authorizeAgentMessage":                  {Policy: testAdminPolicyAllow, Reason: "messaging agents"},
-	"handlers_agent_message_mode.go:handleSetMessageMode":         {Policy: testAdminPolicyAllow, Reason: "agent message mode"},
-	"deletion_redact.go:callerSeesDeletionDetail":                 {Policy: testAdminPolicyAllow, Reason: "deletion detail display"},
-	"authz_candelegate.go:CanDelegate":                            {Policy: testAdminPolicyAllow, Reason: "the role-claim shortcut runs after refuseTestAdminDeniedGrant, which refuses any grant by an admin kind holding a deny-classified permission (census-pinned), and refuseTestAdminUnshapedGrant; what remains is forced to expire with the identity by the store's grant shaping (A3)"},
+	"internal/authorize/authorize.go:RequireAdminAt":                            {Policy: testAdminPolicyAllow, Reason: "legacy admin routes: classified per route in testAdminLegacyRoutePolicy and enforced in requireAdminAt", ViewAsMember: vamEffective()},
+	"admin_delegation_adoption.go:isDelegationAdoptionAdmin":                    {Policy: testAdminPolicyDeny, Reason: "agent authority migration", ViewAsMember: vamEffective()},
+	"admin_delegation_adoption.go:recheckDelegationAdoptionAdmin":               {Policy: testAdminPolicyDeny, Reason: "agent authority migration", ViewAsMember: vamEffective()},
+	"admin_mode.go:adminModeMiddleware":                                         {Policy: testAdminPolicyAllow, Reason: "admins pass while admin mode is on (the mode itself is hub.admin_mode.update, deny)", ViewAsMember: vamRealByDesign("maintenance admission uses real stored admin status (D4) so an admin in view-as-member stays admitted and can exit")},
+	"admin_mode.go:adminModeWebMiddleware":                                      {Policy: testAdminPolicyAllow, Reason: "admins pass while admin mode is on (web)", ViewAsMember: vamRealByDesign("maintenance admission uses real stored admin status (D4) so an admin in view-as-member stays admitted and can exit")},
+	"agent_pending_config_authz.go:deferDuringMaintenance":                      {Policy: testAdminPolicyAllow, Reason: "a held edit's fold mirrors adminModeMiddleware: an admin saver's keys are not deferred while admin mode is on", ViewAsMember: vamRealByDesign("maintenance deferral mirrors adminModeMiddleware using real stored admin status (D4)")},
+	"gcp_iam_settings.go:gcpIAMHubAdmin":                                        {Policy: testAdminPolicyDeny, EnforcedIn: "requireGCPIAMHubAdmin", Reason: "GCP permission check settings are runtime configuration", ViewAsMember: vamEffective()},
+	"handlers_env_secrets.go:authorizeHubEnvVarList":                            {Policy: testAdminPolicyDeny, Reason: "hub environment variables (hub.env_vars.read)", ViewAsMember: vamEffective()},
+	"handlers_env_secrets.go:resolveEnvSecretAccess":                            {Policy: testAdminPolicyDeny, Reason: "hub-scope environment variables and secrets", ViewAsMember: vamEffective()},
+	"handlers_env_secrets.go:authorizeBrokerMaterial":                           {Policy: testAdminPolicyDeny, Reason: "runtime broker environment variables and secrets, matching the material root scopes", ViewAsMember: vamEffective()},
+	"handlers_runtime_brokers.go:updateRuntimeBroker":                           {Policy: testAdminPolicyDeny, Reason: "runtime broker update, except a broker the test identity registered (the co-located broker)", ViewAsMember: vamEffective()},
+	"handlers_runtime_brokers.go:deleteRuntimeBroker":                           {Policy: testAdminPolicyDeny, Reason: "runtime broker deregistration, except a broker the test identity registered (the co-located broker)", ViewAsMember: vamEffective()},
+	"web.go:authorizeSSESubjects":                                               {Policy: testAdminPolicyAllow, Reason: "event subscriptions (read)", ViewAsMember: vamEffective()},
+	"passthrough_gate.go:evaluatePassthroughIdentity":                           {Policy: testAdminPolicyDeny, Reason: "exposes the co-located broker's host GCP identity to agents", ViewAsMember: vamEffective()},
+	"handlers_auth.go:handleAuthAdminStatus":                                    {Policy: testAdminPolicyAllow, Reason: "display of the caller's own admin status", ViewAsMember: vamEffective()},
+	"perftrace_middleware.go:perfHeadersAllowed":                                {Policy: testAdminPolicyAllow, Reason: "request timing headers", ViewAsMember: vamEffective()},
+	"project_messaging_policy.go:messagingPolicyOwnerRule":                      {Policy: testAdminPolicyAllow, Reason: "project messaging policy (project.set_messaging_policy is allow)", ViewAsMember: vamEffective()},
+	"handlers_message_policies.go:messagePolicyOwnerOrAdminRule":                {Policy: testAdminPolicyAllow, Reason: "project message policies (project.manage_message_policies is allow)", ViewAsMember: vamEffective()},
+	"handlers_project_system_one_instances.go:projectSystemOneOwnerOrAdminRule": {Policy: testAdminPolicyDeny, Reason: "project System One instance allowlist (project.manage_system_one_instances is deny, matching system_one_instance.* and hub.system_one)", ViewAsMember: vamEffective()},
+	"internal/authorize/authorize_message.go:AuthorizeAgentMessage":             {Policy: testAdminPolicyAllow, Reason: "messaging agents", ViewAsMember: vamEffective()},
+	"handlers_agent_message_mode.go:handleSetMessageMode":                       {Policy: testAdminPolicyAllow, Reason: "agent message mode", ViewAsMember: vamEffective()},
+	"deletion_redact.go:callerSeesDeletionDetail":                               {Policy: testAdminPolicyAllow, Reason: "deletion detail display", ViewAsMember: vamEffective()},
+	"internal/authz/authz_candelegate.go:CanDelegate":                           {Policy: testAdminPolicyAllow, Reason: "the role-claim shortcut runs after refuseTestAdminDeniedGrant, which refuses any grant by an admin kind holding a deny-classified permission (census-pinned), and refuseTestAdminUnshapedGrant; what remains is forced to expire with the identity by the store's grant shaping (A3)", ViewAsMember: vamEffective()},
 	// System-admin binding checks outside decide (IsSystemAdmin, IsHubAdmin).
-	"handlers_agent_create_helpers.go:brokerProviderHasOwnerConsent": {Policy: testAdminPolicyAllow, Reason: "reads whether the broker provider's linker (not the caller) is a system admin"},
-	"handlers_brokers.go:brokerRemintTargetAuthorized":               {Policy: testAdminPolicyDeny, Reason: "runtime broker credential remint (key material)"},
-	"handlers_brokers.go:authorizedForBrokerRotate":                  {Policy: testAdminPolicyDeny, Reason: "runtime broker secret rotation (key material)"},
-	"authz_delegation_ceiling.go:evaluateUserDelegatorAuthority":     {Policy: testAdminPolicyAllow, Reason: "delegation ceiling of a system-admin delegator; an agent rooted at a test admin is issued no scope covering a deny-classified permission (clampTestAdminRootedScopes, A3)"},
-	"project_deletion_service.go:Delete":                             {Policy: testAdminPolicyAllow, Reason: "super-admin project deletion governance"},
-	"project_deletion_service.go:checkDeletionGovernance":            {Policy: testAdminPolicyAllow, Reason: "super-admin project deletion governance"},
+	"handlers_agent_create_helpers.go:brokerProviderHasOwnerConsent":            {Policy: testAdminPolicyAllow, Reason: "reads whether the broker provider's linker (not the caller) is a system admin", ViewAsMember: vamRealByDesign("checks the broker provider linker's admin status, not the caller's; clamp is keyed on caller user ID")},
+	"handlers_brokers.go:brokerRemintTargetAuthorized":                          {Policy: testAdminPolicyDeny, Reason: "runtime broker credential remint (key material)", ViewAsMember: vamEffective()},
+	"handlers_brokers.go:authorizedForBrokerRotate":                             {Policy: testAdminPolicyDeny, Reason: "runtime broker secret rotation (key material)", ViewAsMember: vamEffective()},
+	"broker_policy.go:authorizeBrokerManage":                                    {Policy: testAdminPolicyDeny, Reason: "approving or revoking admin-managed runtime broker status (ptone/scion#7829)", ViewAsMember: vamEffective()},
+	"internal/authz/authz_delegation_ceiling.go:EvaluateUserDelegatorAuthority": {Policy: testAdminPolicyAllow, Reason: "delegation ceiling of a system-admin delegator; an agent rooted at a test admin is issued no scope covering a deny-classified permission (clampTestAdminRootedScopes, A3)", ViewAsMember: vamEffective()},
+	"project_deletion_service.go:Delete":                                        {Policy: testAdminPolicyAllow, Reason: "super-admin project deletion governance", ViewAsMember: vamEffective()},
+	"project_deletion_service.go:checkDeletionGovernance":                       {Policy: testAdminPolicyAllow, Reason: "super-admin project deletion governance", ViewAsMember: vamEffective()},
 	// Test identity issuance and management: deny states the intent; each
 	// also refuses every test identity kind by kind or by the route
 	// permission.
-	"handlers_test_admin_identities.go:canIssueTestAdmin":                  {Policy: testAdminPolicyDeny, Reason: "test identities never issue (design 3.6.1: test_identity.issue* are deny); also refused by kind in testAdminIssuer"},
-	"handlers_test_admin_identities.go:handleRevokeAllTestAdminIdentities": {Policy: testAdminPolicyDeny, Reason: "revoke-all is for human super-admins only (design 3.3); also refused by kind first"},
-	"handlers_test_identities.go:testIdentityCallerSeesAll":                {Policy: testAdminPolicyDeny, Reason: "issuance and list visibility of every test identity (test_identity.issue routes are deny)"},
-	"handlers_test_admin_identities.go:recheckTestAdminDelegationGrantor":  {Policy: testAdminPolicyAllow, Reason: "reads the super-admin binding of a workload delegation's grantor (not of the caller, a workload) inside the issuance transaction, after requiring the grantor's stored kind to be human; test kinds never hold a delegation (delegation create refuses them)"},
-	"test_admin_purge.go:canPurgeTestAdminIdentity":                        {Policy: testAdminPolicyDeny, Reason: "purging an admin-kind identity is for its issuer or a human super-admin (A3); test identities are also refused as purge callers by testIdentityCaller"},
-	"test_admin_residue.go:handleTestAdminResidue":                         {Policy: testAdminPolicyDeny, Reason: "the residue report is for human super-admins only (A3); also refused by kind first"},
+	"handlers_test_admin_identities.go:canIssueTestAdmin":                  {Policy: testAdminPolicyDeny, Reason: "test identities never issue (design 3.6.1: test_identity.issue* are deny); also refused by kind in testAdminIssuer", ViewAsMember: vamEffective()},
+	"handlers_test_admin_identities.go:handleRevokeAllTestAdminIdentities": {Policy: testAdminPolicyDeny, Reason: "revoke-all is for human super-admins only (design 3.3); also refused by kind first", ViewAsMember: vamEffective()},
+	"handlers_test_identities.go:testIdentityCallerSeesAll":                {Policy: testAdminPolicyDeny, Reason: "issuance and list visibility of every test identity (test_identity.issue routes are deny)", ViewAsMember: vamEffective()},
+	"handlers_test_admin_identities.go:recheckTestAdminDelegationGrantor":  {Policy: testAdminPolicyAllow, Reason: "reads the super-admin binding of a workload delegation's grantor (not of the caller, a workload) inside the issuance transaction, after requiring the grantor's stored kind to be human; test kinds never hold a delegation (delegation create refuses them)", ViewAsMember: vamRealByDesign("checks a workload delegation grantor's super-admin binding, not a web session caller")},
+	"test_admin_purge.go:canPurgeTestAdminIdentity":                        {Policy: testAdminPolicyDeny, Reason: "purging an admin-kind identity is for its issuer or a human super-admin (A3); test identities are also refused as purge callers by testIdentityCaller", ViewAsMember: vamEffective()},
+	"test_admin_residue.go:handleTestAdminResidue":                         {Policy: testAdminPolicyDeny, Reason: "the residue report is for human super-admins only (A3); also refused by kind first", ViewAsMember: vamEffective()},
+	"view_as_member.go:AuthorizeViewAsMemberChange":                        {Policy: testAdminPolicyDeny, Reason: "view-as-member toggle is for human hub admins only; test identities are refused by kind first", ViewAsMember: vamRealByDesign("evaluates real (unclamped) admin eligibility to enter view-as-member")},
 	// The role-claim fast path itself, moved to pkg/hub/internal/principal
 	// (GoogleCloudPlatform/scion#3316) and scanned there since
 	// GoogleCloudPlatform/scion#3472. testAdminRoleAdminCensus labels it a
 	// role gate, so the census requires an entry here. It is not a gate of
 	// its own: every caller above is classified separately.
-	"internal/principal/identity.go:IsUnscopedLocalPlatformAdmin": {Policy: testAdminPolicyAllow, Reason: "definition of the role-claim admin fast path, not a gate; a test_super_admin does pass it, so each caller is its own classified gate in this table (an unclassified caller fails the census)"},
+	"internal/principal/identity.go:IsUnscopedLocalPlatformAdmin": {Policy: testAdminPolicyAllow, Reason: "definition of the role-claim admin fast path, not a gate; a test_super_admin does pass it, so each caller is its own classified gate in this table (an unclassified caller fails the census)", ViewAsMember: vamEffective()},
 }
 
 // testAdminSettingsSectionPolicy classifies every operational settings
@@ -428,12 +209,17 @@ var testAdminSettingsSectionPolicy = map[string]testAdminPolicy{
 	"telemetry":         testAdminPolicyDeny,
 	"auto_expose_ports": testAdminPolicyDeny,
 	"hub_observability": testAdminPolicyDeny,
+	"branding":          testAdminPolicyDeny,
+	"uploads":           testAdminPolicyDeny,
 	"quotas":            testAdminPolicyDeny,
 	"gcp_iam":           testAdminPolicyDeny,
 	"agent_secrets":     testAdminPolicyDeny,
+	"broker_policy":     testAdminPolicyDeny,
 	"agent_defaults":    testAdminPolicyDeny,
 	"endpoints":         testAdminPolicyDeny,
 	"github_app":        testAdminPolicyDeny,
+	"jira":              testAdminPolicyDeny,
+	"scim":              testAdminPolicyDeny,
 	"notifications":     testAdminPolicyDeny,
 	"project_defaults":  testAdminPolicyDeny,
 	"federation":        testAdminPolicyDeny,
@@ -444,105 +230,198 @@ var testAdminSettingsSectionPolicy = map[string]testAdminPolicy{
 	"artifacts":         testAdminPolicyDeny,
 	"profiling":         testAdminPolicyDeny,
 
-	"agent_delegation_policy": testAdminPolicyDeny,
-	"chat_retention":          testAdminPolicyDeny,
+	"agent_delegation_policy":           testAdminPolicyDeny,
+	"chat_retention":                    testAdminPolicyDeny,
+	"decision_retention":                testAdminPolicyDeny,
+	opsettings.AgentLimitsSectionName:   testAdminPolicyDeny,
+	opsettings.RuleProposalsSectionName: testAdminPolicyDeny,
 }
 
 // testAdminSettingsKeyPolicy classifies every operational settings key
 // (each section's KoanfPaths). All are deny.
 var testAdminSettingsKeyPolicy = map[string]testAdminPolicy{
-	"server.hub.admin_emails":                  testAdminPolicyDeny,
-	"server.auth.user_access_mode":             testAdminPolicyDeny,
-	"server.auth.default_user_role":            testAdminPolicyDeny,
-	"server.auth.authorized_domains":           testAdminPolicyDeny,
-	"server.hub.auto_suspend_stalled":          testAdminPolicyDeny,
-	"server.hub.stalled_threshold":             testAdminPolicyDeny,
-	"server.hub.soft_delete_retention":         testAdminPolicyDeny,
-	"server.hub.soft_delete_retain_files":      testAdminPolicyDeny,
-	"server.hub.start_claim_lease_ttl":         testAdminPolicyDeny,
-	"server.hub.start_max_duration":            testAdminPolicyDeny,
-	"server.hub.start_unconfirmed_hold":        testAdminPolicyDeny,
-	"server.hub.start_create_unconfirmed_hold": testAdminPolicyDeny,
-	"telemetry.enabled":                        testAdminPolicyDeny,
-	"telemetry.cloud":                          testAdminPolicyDeny,
-	"telemetry.cloud.enabled":                  testAdminPolicyDeny,
-	"telemetry.cloud.endpoint":                 testAdminPolicyDeny,
-	"telemetry.cloud.protocol":                 testAdminPolicyDeny,
-	"telemetry.cloud.headers":                  testAdminPolicyDeny,
-	"telemetry.cloud.provider":                 testAdminPolicyDeny,
-	"telemetry.cloud.gcp_project_id":           testAdminPolicyDeny,
-	"telemetry.cloud.tls":                      testAdminPolicyDeny,
-	"telemetry.cloud.tls.enabled":              testAdminPolicyDeny,
-	"telemetry.cloud.tls.insecure_skip_verify": testAdminPolicyDeny,
-	"telemetry.cloud.tls.ca_file":              testAdminPolicyDeny,
-	"telemetry.cloud.tls.cert_file":            testAdminPolicyDeny,
-	"telemetry.cloud.tls.key_file":             testAdminPolicyDeny,
-	"server.hub.observability.metrics_enabled": testAdminPolicyDeny,
-	"server.hub.observability.tracing_enabled": testAdminPolicyDeny,
-	"telemetry.cloud.batch":                    testAdminPolicyDeny,
-	"telemetry.cloud.batch.max_size":           testAdminPolicyDeny,
-	"telemetry.cloud.batch.timeout":            testAdminPolicyDeny,
-	"telemetry.hub":                            testAdminPolicyDeny,
-	"telemetry.hub.enabled":                    testAdminPolicyDeny,
-	"telemetry.hub.report_interval":            testAdminPolicyDeny,
-	"telemetry.local":                          testAdminPolicyDeny,
-	"telemetry.local.enabled":                  testAdminPolicyDeny,
-	"telemetry.local.file":                     testAdminPolicyDeny,
-	"telemetry.local.console":                  testAdminPolicyDeny,
-	"telemetry.filter":                         testAdminPolicyDeny,
-	"telemetry.filter.enabled":                 testAdminPolicyDeny,
-	"telemetry.filter.respect_debug_mode":      testAdminPolicyDeny,
-	"telemetry.filter.events":                  testAdminPolicyDeny,
-	"telemetry.filter.events.include":          testAdminPolicyDeny,
-	"telemetry.filter.events.exclude":          testAdminPolicyDeny,
-	"telemetry.filter.attributes":              testAdminPolicyDeny,
-	"telemetry.filter.attributes.redact":       testAdminPolicyDeny,
-	"telemetry.filter.attributes.hash":         testAdminPolicyDeny,
-	"telemetry.filter.sampling":                testAdminPolicyDeny,
-	"telemetry.filter.sampling.default":        testAdminPolicyDeny,
-	"telemetry.filter.sampling.rates":          testAdminPolicyDeny,
-	"telemetry.resource":                       testAdminPolicyDeny,
-	"auto_expose_ports.enabled":                testAdminPolicyDeny,
-	"quotas.enforce_broker_quotas":             testAdminPolicyDeny,
-	"server.hub.gcp_iam_check_mode":            testAdminPolicyDeny,
-	"server.hub.gcp_iam_deny_unknown_policy":   testAdminPolicyDeny,
-	"agent_secrets.user_scope_only":            testAdminPolicyDeny,
-	"default_template":                         testAdminPolicyDeny,
-	"default_harness_config":                   testAdminPolicyDeny,
-	"default_max_turns":                        testAdminPolicyDeny,
-	"default_max_model_calls":                  testAdminPolicyDeny,
-	"default_max_duration":                     testAdminPolicyDeny,
-	"default_resources":                        testAdminPolicyDeny,
-	"default_model":                            testAdminPolicyDeny,
-	"default_thinking_level":                   testAdminPolicyDeny,
-	"default_max_agent_role":                   testAdminPolicyDeny,
-	"default_agent_role":                       testAdminPolicyDeny,
-	"default_runtime_broker":                   testAdminPolicyDeny,
-	"default_timezone":                         testAdminPolicyDeny,
-	"default_gcp_identity_mode":                testAdminPolicyDeny,
-	"default_gcp_identity_service_account_id":  testAdminPolicyDeny,
-	"server.hub.public_url":                    testAdminPolicyDeny,
-	"server.hub.hub_name":                      testAdminPolicyDeny,
-	"server.hub.content_url":                   testAdminPolicyDeny,
-	"server.hub.content_url_allow_same_site":   testAdminPolicyDeny,
-	"image_registry":                           testAdminPolicyDeny,
-	"server.hub.monitoring_dashboard_url":      testAdminPolicyDeny,
-	"server.github_app":                        testAdminPolicyDeny,
-	"server.github_app.app_id":                 testAdminPolicyDeny,
-	"server.github_app.api_base_url":           testAdminPolicyDeny,
-	"server.github_app.webhooks_enabled":       testAdminPolicyDeny,
-	"server.github_app.installation_url":       testAdminPolicyDeny,
-	"server.github_app.private_key_path":       testAdminPolicyDeny,
-	"server.notification_channels":             testAdminPolicyDeny,
-	"project_defaults.default_scratchpad":      testAdminPolicyDeny,
-	"server.federation.enabled":                testAdminPolicyDeny,
-	"server.federation.trusted_issuers":        testAdminPolicyDeny,
-	"server.federation.algorithms":             testAdminPolicyDeny,
-	"server.federation.refresh_interval":       testAdminPolicyDeny,
-	"server.federation.debounce_interval":      testAdminPolicyDeny,
-	"runtimes":                                 testAdminPolicyDeny,
-	"profiles":                                 testAdminPolicyDeny,
-	"harness_configs":                          testAdminPolicyDeny,
+	"server.hub.admin_emails":                          testAdminPolicyDeny,
+	"server.auth.user_access_mode":                     testAdminPolicyDeny,
+	"server.auth.default_user_role":                    testAdminPolicyDeny,
+	"server.auth.authorized_domains":                   testAdminPolicyDeny,
+	"server.hub.auto_suspend_stalled":                  testAdminPolicyDeny,
+	"server.hub.stalled_threshold":                     testAdminPolicyDeny,
+	"server.hub.auto_suspend_idle":                     testAdminPolicyDeny,
+	"server.hub.idle_suspend_after":                    testAdminPolicyDeny,
+	"server.hub.background_liveness_cap_local":         testAdminPolicyDeny,
+	"server.hub.background_liveness_cap_reserved":      testAdminPolicyDeny,
+	"server.hub.soft_delete_retention":                 testAdminPolicyDeny,
+	"server.hub.soft_delete_retain_files":              testAdminPolicyDeny,
+	"server.hub.start_claim_lease_ttl":                 testAdminPolicyDeny,
+	"server.hub.start_max_duration":                    testAdminPolicyDeny,
+	"server.hub.start_unconfirmed_hold":                testAdminPolicyDeny,
+	"server.hub.start_create_unconfirmed_hold":         testAdminPolicyDeny,
+	"telemetry.enabled":                                testAdminPolicyDeny,
+	"telemetry.cloud":                                  testAdminPolicyDeny,
+	"telemetry.cloud.enabled":                          testAdminPolicyDeny,
+	"telemetry.cloud.endpoint":                         testAdminPolicyDeny,
+	"telemetry.cloud.protocol":                         testAdminPolicyDeny,
+	"telemetry.cloud.headers":                          testAdminPolicyDeny,
+	"telemetry.cloud.provider":                         testAdminPolicyDeny,
+	"telemetry.cloud.gcp_project_id":                   testAdminPolicyDeny,
+	"telemetry.cloud.tls":                              testAdminPolicyDeny,
+	"telemetry.cloud.tls.enabled":                      testAdminPolicyDeny,
+	"telemetry.cloud.tls.insecure_skip_verify":         testAdminPolicyDeny,
+	"telemetry.cloud.tls.ca_file":                      testAdminPolicyDeny,
+	"telemetry.cloud.tls.cert_file":                    testAdminPolicyDeny,
+	"telemetry.cloud.tls.key_file":                     testAdminPolicyDeny,
+	"server.hub.observability.metrics_enabled":         testAdminPolicyDeny,
+	"server.hub.observability.tracing_enabled":         testAdminPolicyDeny,
+	"server.hub.uploads.max_attachment_size":           testAdminPolicyDeny,
+	"server.hub.uploads.max_workspace_file_size":       testAdminPolicyDeny,
+	"server.hub.uploads.chunk_bytes":                   testAdminPolicyDeny,
+	"server.hub.uploads.session_idle_ttl":              testAdminPolicyDeny,
+	"server.hub.uploads.session_max_lifetime":          testAdminPolicyDeny,
+	"server.hub.uploads.max_sessions_per_user":         testAdminPolicyDeny,
+	"server.hub.uploads.max_pending_bytes_per_user":    testAdminPolicyDeny,
+	"server.hub.uploads.max_pending_bytes_hub":         testAdminPolicyDeny,
+	"server.hub.branding":                              testAdminPolicyDeny,
+	"server.hub.branding.name":                         testAdminPolicyDeny,
+	"server.hub.branding.short_name":                   testAdminPolicyDeny,
+	"server.hub.branding.subtitle":                     testAdminPolicyDeny,
+	"server.hub.branding.attribution":                  testAdminPolicyDeny,
+	"server.hub.branding.corners":                      testAdminPolicyDeny,
+	"server.hub.branding.font_sans":                    testAdminPolicyDeny,
+	"server.hub.branding.logo":                         testAdminPolicyDeny,
+	"server.hub.branding.logo.light":                   testAdminPolicyDeny,
+	"server.hub.branding.logo.dark":                    testAdminPolicyDeny,
+	"server.hub.branding.icons":                        testAdminPolicyDeny,
+	"server.hub.branding.icons.favicon":                testAdminPolicyDeny,
+	"server.hub.branding.icons.apple_touch_icon":       testAdminPolicyDeny,
+	"server.hub.branding.icons.icon_192":               testAdminPolicyDeny,
+	"server.hub.branding.icons.icon_512":               testAdminPolicyDeny,
+	"server.hub.branding.icons.icon_maskable_512":      testAdminPolicyDeny,
+	"server.hub.branding.accent_color":                 testAdminPolicyDeny,
+	"server.hub.branding.palette":                      testAdminPolicyDeny,
+	"server.hub.branding.palette.primary":              testAdminPolicyDeny,
+	"server.hub.branding.palette.neutral":              testAdminPolicyDeny,
+	"server.hub.branding.palette.success":              testAdminPolicyDeny,
+	"server.hub.branding.palette.warning":              testAdminPolicyDeny,
+	"server.hub.branding.palette.danger":               testAdminPolicyDeny,
+	"server.hub.branding.palette.light":                testAdminPolicyDeny,
+	"server.hub.branding.palette.light.bg":             testAdminPolicyDeny,
+	"server.hub.branding.palette.light.bg_subtle":      testAdminPolicyDeny,
+	"server.hub.branding.palette.light.surface":        testAdminPolicyDeny,
+	"server.hub.branding.palette.light.surface_raised": testAdminPolicyDeny,
+	"server.hub.branding.palette.light.text":           testAdminPolicyDeny,
+	"server.hub.branding.palette.light.text_secondary": testAdminPolicyDeny,
+	"server.hub.branding.palette.light.text_muted":     testAdminPolicyDeny,
+	"server.hub.branding.palette.light.border":         testAdminPolicyDeny,
+	"server.hub.branding.palette.light.primary":        testAdminPolicyDeny,
+	"server.hub.branding.palette.light.primary_hover":  testAdminPolicyDeny,
+	"server.hub.branding.palette.light.primary_active": testAdminPolicyDeny,
+	"server.hub.branding.palette.light.primary_text":   testAdminPolicyDeny,
+	"server.hub.branding.palette.dark":                 testAdminPolicyDeny,
+	"server.hub.branding.palette.dark.bg":              testAdminPolicyDeny,
+	"server.hub.branding.palette.dark.bg_subtle":       testAdminPolicyDeny,
+	"server.hub.branding.palette.dark.surface":         testAdminPolicyDeny,
+	"server.hub.branding.palette.dark.surface_raised":  testAdminPolicyDeny,
+	"server.hub.branding.palette.dark.text":            testAdminPolicyDeny,
+	"server.hub.branding.palette.dark.text_secondary":  testAdminPolicyDeny,
+	"server.hub.branding.palette.dark.text_muted":      testAdminPolicyDeny,
+	"server.hub.branding.palette.dark.border":          testAdminPolicyDeny,
+	"server.hub.branding.palette.dark.primary":         testAdminPolicyDeny,
+	"server.hub.branding.palette.dark.primary_hover":   testAdminPolicyDeny,
+	"server.hub.branding.palette.dark.primary_active":  testAdminPolicyDeny,
+	"server.hub.branding.palette.dark.primary_text":    testAdminPolicyDeny,
+	"telemetry.cloud.batch":                            testAdminPolicyDeny,
+	"telemetry.cloud.batch.max_size":                   testAdminPolicyDeny,
+	"telemetry.cloud.batch.timeout":                    testAdminPolicyDeny,
+	"telemetry.hub":                                    testAdminPolicyDeny,
+	"telemetry.hub.enabled":                            testAdminPolicyDeny,
+	"telemetry.hub.report_interval":                    testAdminPolicyDeny,
+	"telemetry.local":                                  testAdminPolicyDeny,
+	"telemetry.local.enabled":                          testAdminPolicyDeny,
+	"telemetry.local.file":                             testAdminPolicyDeny,
+	"telemetry.local.console":                          testAdminPolicyDeny,
+	"telemetry.filter":                                 testAdminPolicyDeny,
+	"telemetry.filter.enabled":                         testAdminPolicyDeny,
+	"telemetry.filter.respect_debug_mode":              testAdminPolicyDeny,
+	"telemetry.filter.events":                          testAdminPolicyDeny,
+	"telemetry.filter.events.include":                  testAdminPolicyDeny,
+	"telemetry.filter.events.exclude":                  testAdminPolicyDeny,
+	"telemetry.filter.attributes":                      testAdminPolicyDeny,
+	"telemetry.filter.attributes.redact":               testAdminPolicyDeny,
+	"telemetry.filter.attributes.hash":                 testAdminPolicyDeny,
+	"telemetry.filter.sampling":                        testAdminPolicyDeny,
+	"telemetry.filter.sampling.default":                testAdminPolicyDeny,
+	"telemetry.filter.sampling.rates":                  testAdminPolicyDeny,
+	"telemetry.retention":                              testAdminPolicyDeny,
+	"telemetry.retention.usage_events_days":            testAdminPolicyDeny,
+	"telemetry.retention.hourly_rollups_days":          testAdminPolicyDeny,
+	"telemetry.retention.daily_rollups_days":           testAdminPolicyDeny,
+	"telemetry.retention.scope_counters_days":          testAdminPolicyDeny,
+	"telemetry.retention.group_rollups_days":           testAdminPolicyDeny,
+	"telemetry.retention.budget_state_days":            testAdminPolicyDeny,
+	"telemetry.retention.meter_health_days":            testAdminPolicyDeny,
+	"telemetry.retention.sweep_interval":               testAdminPolicyDeny,
+	"telemetry.retention.batch_size":                   testAdminPolicyDeny,
+	"telemetry.resource":                               testAdminPolicyDeny,
+	"auto_expose_ports.enabled":                        testAdminPolicyDeny,
+	"quotas.enforce_broker_quotas":                     testAdminPolicyDeny,
+	"server.hub.gcp_iam_check_mode":                    testAdminPolicyDeny,
+	"server.hub.gcp_iam_deny_unknown_policy":           testAdminPolicyDeny,
+	"agent_secrets.user_scope_only":                    testAdminPolicyDeny,
+	"broker_policy.admin_managed_only":                 testAdminPolicyDeny,
+	"default_template":                                 testAdminPolicyDeny,
+	"default_harness_config":                           testAdminPolicyDeny,
+	"default_max_turns":                                testAdminPolicyDeny,
+	"default_max_model_calls":                          testAdminPolicyDeny,
+	"default_max_duration":                             testAdminPolicyDeny,
+	"default_resources":                                testAdminPolicyDeny,
+	"default_model":                                    testAdminPolicyDeny,
+	"default_thinking_level":                           testAdminPolicyDeny,
+	"default_max_agent_role":                           testAdminPolicyDeny,
+	"default_agent_role":                               testAdminPolicyDeny,
+	"default_installation_agent_role":                  testAdminPolicyDeny,
+	"default_runtime_broker":                           testAdminPolicyDeny,
+	"default_timezone":                                 testAdminPolicyDeny,
+	"default_gcp_identity_mode":                        testAdminPolicyDeny,
+	"default_gcp_identity_service_account_id":          testAdminPolicyDeny,
+	"server.hub.public_url":                            testAdminPolicyDeny,
+	"server.hub.hub_name":                              testAdminPolicyDeny,
+	"server.hub.content_url":                           testAdminPolicyDeny,
+	"server.hub.content_url_allow_same_site":           testAdminPolicyDeny,
+	"image_registry":                                   testAdminPolicyDeny,
+	"server.hub.monitoring_dashboard_url":              testAdminPolicyDeny,
+	"server.github_app":                                testAdminPolicyDeny,
+	"server.github_app.app_id":                         testAdminPolicyDeny,
+	"server.github_app.api_base_url":                   testAdminPolicyDeny,
+	"server.github_app.webhooks_enabled":               testAdminPolicyDeny,
+	"server.github_app.installation_url":               testAdminPolicyDeny,
+	"server.github_app.private_key_path":               testAdminPolicyDeny,
+	"server.github_app.app_slug":                       testAdminPolicyDeny,
+	"server.github_app.command_mention_aliases":        testAdminPolicyDeny,
+	"server.github_app.extra_repos_policy":             testAdminPolicyDeny,
+	"server.jira":                                      testAdminPolicyDeny,
+	"server.jira.site_url":                             testAdminPolicyDeny,
+	"server.jira.cloud_id":                             testAdminPolicyDeny,
+	"server.jira.webhooks_enabled":                     testAdminPolicyDeny,
+	"server.jira.mcp_enabled":                          testAdminPolicyDeny,
+	"server.jira.mcp_url":                              testAdminPolicyDeny,
+	"server.jira.api_base_url":                         testAdminPolicyDeny,
+	"server.jira.auth_url":                             testAdminPolicyDeny,
+	"server.scim":                                      testAdminPolicyDeny,
+	"server.scim.enabled":                              testAdminPolicyDeny,
+	"server.scim.max_tokens":                           testAdminPolicyDeny,
+	"server.scim.token_max_expiry_days":                testAdminPolicyDeny,
+	"server.scim.rate_limit_per_minute":                testAdminPolicyDeny,
+	"server.scim.delete_mode":                          testAdminPolicyDeny,
+	"server.notification_channels":                     testAdminPolicyDeny,
+	"project_defaults.default_scratchpad":              testAdminPolicyDeny,
+	"server.federation.enabled":                        testAdminPolicyDeny,
+	"server.federation.trusted_issuers":                testAdminPolicyDeny,
+	"server.federation.algorithms":                     testAdminPolicyDeny,
+	"server.federation.refresh_interval":               testAdminPolicyDeny,
+	"server.federation.debounce_interval":              testAdminPolicyDeny,
+	"runtimes":                                         testAdminPolicyDeny,
+	"profiles":                                         testAdminPolicyDeny,
+	"harness_configs":                                  testAdminPolicyDeny,
 }
 
 // testAdminFileLiveKeyPolicy classifies every file-live key (fileLiveKeys:
@@ -557,44 +436,108 @@ var testAdminFileLiveKeyPolicy = map[string]testAdminPolicy{
 // testAdminExperimentPolicy classifies every registered experiment. All
 // are deny: test identities never change an experiment.
 var testAdminExperimentPolicy = map[string]testAdminPolicy{
-	experiments.FederationProjectVisitors:    testAdminPolicyDeny,
-	experiments.AsyncAgentLaunch:             testAdminPolicyDeny,
-	experiments.AsyncAgentStart:              testAdminPolicyDeny,
-	experiments.AgentDelegation:              testAdminPolicyDeny,
-	experiments.AuthorizationDecisionAuditV2: testAdminPolicyDeny,
-	"web.gcs_links":                          testAdminPolicyDeny,
-	experiments.K8sNFSHome:                   testAdminPolicyDeny,
-	experiments.CloudRunNativeIdentity:       testAdminPolicyDeny,
-	experiments.FlatRuntimeBrokers:           testAdminPolicyDeny,
-	experiments.FlatCloudRunTarget:           testAdminPolicyDeny,
-	experiments.Artifacts:                    testAdminPolicyDeny,
-	"hub.conduit":                            testAdminPolicyDeny,
-	experiments.ConduitDeliver:               testAdminPolicyDeny,
-	experiments.ChatScheduledSend:            testAdminPolicyDeny,
-	experiments.ChatStarredMessages:          testAdminPolicyDeny,
-	experiments.ChatChoices:                  testAdminPolicyDeny,
-	experiments.ChatRetention:                testAdminPolicyDeny,
-	experiments.AgentEdit:                    testAdminPolicyDeny,
-	experiments.AgentEditHeld:                testAdminPolicyDeny,
-	experiments.AttachmentArtifacts:          testAdminPolicyDeny,
-	experiments.AgentPlugins:                 testAdminPolicyDeny,
-	experiments.PortView:                     testAdminPolicyDeny,
-	experiments.AgentBadges:                  testAdminPolicyDeny,
-	experiments.SSEHiddenTabClose:            testAdminPolicyDeny,
-	experiments.SecretRotation:               testAdminPolicyDeny,
-	experiments.ContentHashV2:                testAdminPolicyDeny,
-	experiments.LifecycleEvents:              testAdminPolicyDeny,
-	experiments.ArtifactReviewEditor:         testAdminPolicyDeny,
-	experiments.ArtifactManageAccess:         testAdminPolicyDeny,
-	experiments.ArtifactSponsorReviewGrant:   testAdminPolicyDeny,
-	experiments.SkillContentHashV2:           testAdminPolicyDeny,
-	experiments.UserDeleteForceCascade:       testAdminPolicyDeny,
-	experiments.ArtifactArchive:              testAdminPolicyDeny,
-	experiments.ImageTagSetting:              testAdminPolicyDeny,
-	experiments.ImageTagVersionDefault:       testAdminPolicyDeny,
-	experiments.ArtifactsOpenReviewCheck:     testAdminPolicyDeny,
-	experiments.ProjectSelfLeave:             testAdminPolicyDeny,
-	experiments.WelcomeProject:               testAdminPolicyDeny,
+	experiments.FederationProjectVisitors:            testAdminPolicyDeny,
+	experiments.AsyncAgentLaunch:                     testAdminPolicyDeny,
+	experiments.AsyncAgentStart:                      testAdminPolicyDeny,
+	experiments.MessageDeliveryStatus:                testAdminPolicyDeny,
+	experiments.AgentDelegation:                      testAdminPolicyDeny,
+	experiments.K8sNFSHome:                           testAdminPolicyDeny,
+	experiments.CloudRunNativeIdentity:               testAdminPolicyDeny,
+	experiments.CloudRunEphemeralAgents:              testAdminPolicyDeny,
+	experiments.BrokerLayoutRepair:                   testAdminPolicyDeny,
+	experiments.K8sWorkloadIdentitySetup:             testAdminPolicyDeny,
+	experiments.FlatRuntimeBrokers:                   testAdminPolicyDeny,
+	experiments.FlatCloudRunTarget:                   testAdminPolicyDeny,
+	experiments.Artifacts:                            testAdminPolicyDeny,
+	"hub.conduit":                                    testAdminPolicyDeny,
+	experiments.ConduitDeliver:                       testAdminPolicyDeny,
+	experiments.ExecSchedules:                        testAdminPolicyDeny,
+	experiments.Decisions:                            testAdminPolicyDeny,
+	experiments.InboxDashboard:                       testAdminPolicyDeny,
+	experiments.ChatRetention:                        testAdminPolicyDeny,
+	experiments.DecisionRetention:                    testAdminPolicyDeny,
+	experiments.ConversationWatch:                    testAdminPolicyDeny,
+	experiments.AgentEdit:                            testAdminPolicyDeny,
+	experiments.AgentEditHeld:                        testAdminPolicyDeny,
+	experiments.AttachmentArtifacts:                  testAdminPolicyDeny,
+	experiments.AgentPlugins:                         testAdminPolicyDeny,
+	experiments.PortView:                             testAdminPolicyDeny,
+	experiments.AgentBadges:                          testAdminPolicyDeny,
+	experiments.ProfileDisplayName:                   testAdminPolicyDeny,
+	experiments.SSEHiddenTabClose:                    testAdminPolicyDeny,
+	experiments.TerminalKeyBar:                       testAdminPolicyDeny,
+	experiments.AgentsColumnPicker:                   testAdminPolicyDeny,
+	experiments.SecretRotation:                       testAdminPolicyDeny,
+	experiments.ContentHashV2:                        testAdminPolicyDeny,
+	experiments.LifecycleEvents:                      testAdminPolicyDeny,
+	experiments.ArtifactReviewEditor:                 testAdminPolicyDeny,
+	experiments.ArtifactManageAccess:                 testAdminPolicyDeny,
+	experiments.ArtifactSponsorReviewGrant:           testAdminPolicyDeny,
+	experiments.SkillContentHashV2:                   testAdminPolicyDeny,
+	experiments.UserDeleteForceCascade:               testAdminPolicyDeny,
+	experiments.ArtifactArchive:                      testAdminPolicyDeny,
+	experiments.ImageTagSetting:                      testAdminPolicyDeny,
+	experiments.ImageTagVersionDefault:               testAdminPolicyDeny,
+	experiments.IdleSuspend:                          testAdminPolicyDeny,
+	experiments.NativeSuspend:                        testAdminPolicyDeny,
+	experiments.ReincarnateHarnessSwitch:             testAdminPolicyDeny,
+	experiments.RuntimeOrphanReconcile:               testAdminPolicyDeny,
+	experiments.ArtifactsOpenReviewCheck:             testAdminPolicyDeny,
+	experiments.ArtifactsReviewDrafts:                testAdminPolicyDeny,
+	experiments.ArtifactsTransfer:                    testAdminPolicyDeny,
+	experiments.ArtifactsReviewRequests:              testAdminPolicyDeny,
+	experiments.ProjectSelfLeave:                     testAdminPolicyDeny,
+	experiments.WelcomeProject:                       testAdminPolicyDeny,
+	experiments.SystemOne:                            testAdminPolicyDeny,
+	experiments.SystemOneEvaluate:                    testAdminPolicyDeny,
+	experiments.SystemOneBatching:                    testAdminPolicyDeny,
+	experiments.ChatTriggers:                         testAdminPolicyDeny,
+	experiments.GitHubTriggers:                       testAdminPolicyDeny,
+	experiments.HubPublicIngress:                     testAdminPolicyDeny,
+	experiments.JiraIntegration:                      testAdminPolicyDeny,
+	experiments.JiraTriggers:                         testAdminPolicyDeny,
+	experiments.SCIMProvisioning:                     testAdminPolicyDeny,
+	experiments.Triggers:                             testAdminPolicyDeny,
+	experiments.RuleProposals:                        testAdminPolicyDeny,
+	experiments.TriggerFireReclaim:                   testAdminPolicyDeny,
+	experiments.TriggersTargetAgentRead:              testAdminPolicyDeny,
+	experiments.MessagePolicies:                      testAdminPolicyDeny,
+	experiments.EffectivePermissions:                 testAdminPolicyDeny,
+	experiments.AdminManagedBrokers:                  testAdminPolicyDeny,
+	experiments.CustomDefaultUserRole:                testAdminPolicyDeny,
+	experiments.TemplateConfigValidation:             testAdminPolicyDeny,
+	experiments.TemplateDriftWarning:                 testAdminPolicyDeny,
+	experiments.AgentSecrets:                         testAdminPolicyDeny,
+	experiments.CodeSpanMentions:                     testAdminPolicyDeny,
+	experiments.ViewAsMember:                         testAdminPolicyDeny,
+	experiments.ExecContainers:                       testAdminPolicyDeny,
+	experiments.CommandRequests:                      testAdminPolicyDeny,
+	experiments.SuspendScreen:                        testAdminPolicyDeny,
+	experiments.AgentMoveBundle:                      testAdminPolicyDeny,
+	experiments.AccessConstraints:                    testAdminPolicyDeny,
+	experiments.NeverSuspend:                         testAdminPolicyDeny,
+	experiments.TokenomicsUsageLedger:                testAdminPolicyDeny,
+	experiments.TokenomicsTokenBudgets:               testAdminPolicyDeny,
+	experiments.TokenomicsTrajectoryCapture:          testAdminPolicyDeny,
+	experiments.TokenomicsAnalyticsExport:            testAdminPolicyDeny,
+	experiments.TokenomicsCloudLoggingUsageForwarder: testAdminPolicyDeny,
+	experiments.TokenomicsPricing:                    testAdminPolicyDeny,
+	experiments.AgentPolicyLimitCeilings:             testAdminPolicyDeny,
+	experiments.AgentPolicyTelemetryEnforcement:      testAdminPolicyDeny,
+	experiments.AgentPolicyDurationBackstop:          testAdminPolicyDeny,
+	experiments.LargeUploads:                         testAdminPolicyDeny,
+	// All experiments are deny for test identities (admin tier design §3.6.1);
+	// a human admin enables hub.mcp_server for live E2E.
+	experiments.MCPServer:              testAdminPolicyDeny,
+	experiments.ConversationLifecycle:  testAdminPolicyDeny,
+	experiments.GitHubExtraRepos:       testAdminPolicyDeny,
+	experiments.SCMMultiProvider:       testAdminPolicyDeny,
+	experiments.ProjectSSHKey:          testAdminPolicyDeny,
+	experiments.ProjectTemplateBundles: testAdminPolicyDeny,
+	experiments.ProjectApplications:    testAdminPolicyDeny,
+	experiments.ChatReactions:          testAdminPolicyDeny,
+	experiments.WorkspaceMigration:     testAdminPolicyDeny,
+	experiments.UATSecretReadSelector:  testAdminPolicyDeny,
 }
 
 // testAdminPolicyInputs are the vocabularies the classification must cover.
@@ -635,7 +578,7 @@ func currentTestAdminPolicyInputs() testAdminPolicyInputs {
 
 // testAdminRequireAdminAtSites are the site names handlers pass to
 // requireAdminAt (the census pins this list against the code).
-var testAdminRequireAdminAtSites = []string{"agents.hold.lift", "users.sessions.revoke"}
+var testAdminRequireAdminAtSites = []string{"agents.acknowledgeMounts", "agents.hold.lift", "users.sessions.revoke"}
 
 // legacyAdminRouteIDs returns the RouteID of every RouteHubAdmin route
 // without a declared permission: the routes whose guard falls back to
@@ -675,18 +618,18 @@ func testAdminPolicyProblems(in testAdminPolicyInputs) []string {
 			}
 		}
 	}
-	check("permission", in.Permissions, testAdminPermissionPolicy)
+	check("permission", in.Permissions, authz.TestAdminPermissionPolicy)
 	check("legacy admin route", in.LegacyRoutes, testAdminLegacyRoutePolicy)
 	check("settings section", in.SettingsSections, testAdminSettingsSectionPolicy)
 	check("settings key", in.SettingsKeys, testAdminSettingsKeyPolicy)
 	check("file-live key", in.FileLiveKeys, testAdminFileLiveKeyPolicy)
 	check("experiment", in.Experiments, testAdminExperimentPolicy)
 	for _, id := range testAdminMustDenyPermissions {
-		if testAdminPermissionPolicy[id] != testAdminPolicyDeny {
+		if authz.TestAdminPermissionPolicy[id] != testAdminPolicyDeny {
 			problems = append(problems, fmt.Sprintf("permission %q is in the initial deny set but is not classified deny", id))
 		}
 	}
-	for id, p := range testAdminPermissionPolicy {
+	for id, p := range authz.TestAdminPermissionPolicy {
 		for _, prefix := range testAdminMustDenyPermissionPrefixes {
 			if strings.HasPrefix(id, prefix) && p != testAdminPolicyDeny {
 				problems = append(problems, fmt.Sprintf("permission %q (%s*) must be classified deny", id, prefix))
@@ -718,13 +661,6 @@ func TestAdminPolicyComplete() error {
 	return nil
 }
 
-// testAdminPermissionDenied reports whether the test-admin policy denies
-// permissionID to the admin test identity kinds. An unclassified
-// permission is denied.
-func testAdminPermissionDenied(permissionID string) bool {
-	return testAdminPermissionPolicy[permissionID] != testAdminPolicyAllow
-}
-
 // testAdminCallerIsAdminKind reports whether the caller identified in ctx
 // is an admin-kind test identity, through kindForPrincipal. It is false
 // while the test admin tier is off (no admin-kind identity authenticates
@@ -742,7 +678,7 @@ func (s *Server) testAdminCallerIsAdminKind(ctx context.Context) (string, bool) 
 	if err != nil {
 		return user.ID(), true
 	}
-	return user.ID(), k.isTestAdmin()
+	return user.ID(), k.IsTestAdmin()
 }
 
 // testAdminPolicyRefuses reports whether the role-claim admin gate key
@@ -764,7 +700,7 @@ func (s *Server) testAdminPolicyRefusesUser(ctx context.Context, userID, key str
 		return false
 	}
 	k, err := s.kindForPrincipal(ctx, userID)
-	if err == nil && !k.isTestAdmin() {
+	if err == nil && !k.IsTestAdmin() {
 		return false
 	}
 	return s.testAdminRoleGateRefused(ctx, userID, key)
@@ -927,7 +863,7 @@ func (d *HTTPAgentDispatcher) testAdminRootScopes(ctx context.Context, agent *st
 	if root == "" {
 		return false, nil, ""
 	}
-	caged, err := d.authzService.principalIsCagedTestAdmin(ctx, root)
+	caged, err := d.authzService.PrincipalIsCagedTestAdmin(ctx, root)
 	if err == nil && !caged {
 		return false, nil, root
 	}
@@ -937,11 +873,13 @@ func (d *HTTPAgentDispatcher) testAdminRootScopes(ctx context.Context, agent *st
 	}
 	if agent.OwnerID == root {
 		allowed[store.ScopeUser] = true
+		allowed[store.ScopeAgent] = true
 	}
 	// Project-scope secrets are material: the project-viewer role
 	// alone does not admit them (ptone/scion#5519, AdmitsBeyondViewer).
 	if m := checkEffectiveMembership(ctx, d.store, d.authzService, root, agent.ProjectID); m.Err == nil && m.AdmitsBeyondViewer() {
 		allowed[store.ScopeProject] = true
+		allowed[store.ScopeAgent] = true
 	}
 	return true, allowed, root
 }
@@ -972,7 +910,7 @@ func (d *HTTPAgentDispatcher) applyTestAdminSecretScopes(ctx context.Context, ag
 		}
 	}
 	if len(withheld) > 0 {
-		d.authzService.reportTestAdminPolicyDenial(ctx, root, "secrets", "agent:"+agent.ID+" project:"+agent.ProjectID+" withheld scopes:"+strings.Join(withheld, ","))
+		d.authzService.ReportTestAdminPolicyDenial(ctx, root, "secrets", "agent:"+agent.ID+" project:"+agent.ProjectID+" withheld scopes:"+strings.Join(withheld, ","))
 	}
 	return out
 }
@@ -983,7 +921,17 @@ func (d *HTTPAgentDispatcher) applyTestAdminSecretScopes(ctx context.Context, ag
 // as_needed pass); the TZ chain (resolveStorageTZ)
 // reads only TZ and keeps every scope.
 func (d *HTTPAgentDispatcher) envScopesForDispatch(ctx context.Context, agent *store.Agent) []store.EnvVarFilter {
-	filters := d.envScopesInPrecedenceOrder(agent)
+	var filters []store.EnvVarFilter
+	if isShellAgent(agent) {
+		// Shell execution containers receive only the owning user's user-scope
+		// env vars (plus reserved SCION_* control variables), never project,
+		// broker, hub, or progeny env (ptone/scion#8817 H2).
+		if agent.OwnerID != "" {
+			filters = []store.EnvVarFilter{{Scope: store.ScopeUser, ScopeID: agent.OwnerID}}
+		}
+	} else {
+		filters = d.envScopesInPrecedenceOrder(agent)
+	}
 	restricted, allowed, root := d.testAdminRootScopes(ctx, agent)
 	if !restricted {
 		return filters
@@ -998,7 +946,7 @@ func (d *HTTPAgentDispatcher) envScopesForDispatch(ctx context.Context, agent *s
 		withheld = append(withheld, f.Scope)
 	}
 	if len(withheld) > 0 {
-		d.authzService.reportTestAdminPolicyDenial(ctx, root, "env", "agent:"+agent.ID+" project:"+agent.ProjectID+" withheld scopes:"+strings.Join(withheld, ","))
+		d.authzService.ReportTestAdminPolicyDenial(ctx, root, "env", "agent:"+agent.ID+" project:"+agent.ProjectID+" withheld scopes:"+strings.Join(withheld, ","))
 	}
 	return out
 }

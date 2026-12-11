@@ -538,8 +538,7 @@ func TestAgentListSecrets_UnrecordedChainMatchesPerItemCheck(t *testing.T) {
 		Phase: string(state.PhaseRunning), StateVersion: 1, Ancestry: []string{f.UserID, midAgentID, deletedLineageAgentID},
 		Created: time.Now(), Updated: time.Now(),
 	}))
-	childToken, err := f.Server.agentTokenService.GenerateAgentToken(childID, f.ProjectID, []AgentTokenScope{ScopeProjectSecretRead}, []string{f.UserID, midAgentID, deletedLineageAgentID})
-	require.NoError(t, err)
+	childToken := f.Server.generateRecordedAgentToken(t, childID, f.ProjectID, []AgentTokenScope{ScopeProjectSecretRead}, []string{f.UserID, midAgentID, deletedLineageAgentID})
 
 	outsiderAgentID := tid("parity-outsider-agent")
 	require.NoError(t, f.Store.CreateAgent(ctx, &store.Agent{
@@ -574,8 +573,7 @@ func TestAgentListSecrets_UnrecordedChainMatchesPerItemCheck(t *testing.T) {
 
 	deletedLineageAgent, err := f.Store.GetAgent(ctx, deletedLineageAgentID)
 	require.NoError(t, err)
-	deletedLineageAgent.DeletedAt = time.Now()
-	require.NoError(t, f.Store.UpdateAgent(ctx, deletedLineageAgent))
+	markAgentSoftDeletedAt(t, ctx, f.Store, deletedLineageAgent.ID, time.Now())
 
 	listRec := doRequestWithAgentToken(t, f.Server, http.MethodGet, "/api/v1/agents/"+childID+"/secrets?scope=user", nil, childToken)
 	if listRec.Code != http.StatusOK {
@@ -804,7 +802,7 @@ func TestAgentListSecrets_LivenessErrorRecordsAuditItem(t *testing.T) {
 		getUserErr:       errors.New("injected liveness lookup failure"),
 		getUserErrCaller: "progenySourceLive",
 	}
-	f.Server.store = failing
+	f.Server.store = failing.asStore()
 
 	auditor := newRecordingMaterialAuditor()
 	f.Server.SetAuditLogger(auditor)

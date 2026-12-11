@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
+	"github.com/GoogleCloudPlatform/scion/pkg/gcp/gcperrors"
 )
 
 // MissingEnvVars writes a 422 Unprocessable Entity response when required
@@ -78,6 +79,16 @@ func isBrokerRuntimeUnavailable(err error) bool {
 	var se *brokerStatusError
 	return errors.As(err, &se) && se.StatusCode == http.StatusServiceUnavailable &&
 		se.brokerErrorCode() == brokerCodeRuntimeUnavailable
+}
+
+// isStartRefusedBeforeCreate reports whether err is a start error where no
+// container was created on the broker: either isConfirmedStartNotActedOnError
+// accepts err, or the broker refused the start with 503 runtime_unavailable
+// before entering Manager.Start (no startAttempted marker). It leaves
+// isConfirmedStartNotActedOnError unchanged.
+func isStartRefusedBeforeCreate(err error) bool {
+	return isConfirmedStartNotActedOnError(err) ||
+		(isBrokerRuntimeUnavailable(err) && !brokerStartAttempted(err))
 }
 
 // isBrokerDraining reports whether err is a runtime broker's 503 answer with
@@ -136,11 +147,12 @@ const restartStopFailedRetryAfter = "30"
 // brokerCodePattern bounds a broker error code copied into a hub response.
 var brokerCodePattern = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
 
-// brokerRuntimeCauseDetails returns {"cause": code} when err is a broker
-// runtime_error answer whose details.cause is one of the known codes
-// (api.IsBrokerRuntimeCause) and well-formed (brokerCodePattern), else nil.
-// Only the fixed code is copied, never the broker's message or any other
-// detail (ptone/scion#4555).
+// brokerRuntimeCauseDetails returns {"cause": code} (plus a fixed redacted
+// "hint" for gcp_permission_denied) when err is a broker runtime_error answer
+// whose details.cause is one of the known codes (api.IsBrokerRuntimeCause) and
+// well-formed (brokerCodePattern), else nil. Only the fixed code and Hub-owned
+// hint are returned, never the broker's message or any other detail
+// (ptone/scion#4555, ptone/scion#3935).
 func brokerRuntimeCauseDetails(err error) map[string]interface{} {
 	var se *brokerStatusError
 	if !errors.As(err, &se) || se.brokerErrorCode() != ErrCodeRuntimeError {
@@ -150,7 +162,20 @@ func brokerRuntimeCauseDetails(err error) map[string]interface{} {
 	if code = relayableRuntimeCause(code); code == "" {
 		return nil
 	}
-	return map[string]interface{}{"cause": code}
+	out := map[string]interface{}{"cause": code}
+	if hint := runtimeCauseHint(code); hint != "" {
+		out["hint"] = hint
+	}
+	return out
+}
+
+// runtimeCauseHint returns a fixed, client-safe troubleshooting hint for
+// allowlisted runtime causes that have one, or "" otherwise.
+func runtimeCauseHint(code string) string {
+	if code == api.BrokerRuntimeCauseGCPPermissionDenied {
+		return gcperrors.BrokerPermissionDeniedClientHint()
+	}
+	return ""
 }
 
 // relayableRuntimeCause returns code when it is a broker runtime cause the
@@ -200,10 +225,15 @@ func writeRestartStopFailed(w http.ResponseWriter, stopErr error) {
 //
 // A runtime_unavailable answer whose details carry
 // api.BrokerErrorReasonProfileUnresolved (a stored-profile miss on a
-// co-located broker, ptone/scion#4955) keeps the code and the 503, but gets
+// co-located broker, ptone/scion#4955, or an unresolvable settings profile on
+// a legacy broker, ptone/scion#3817) keeps the code and the 503, but gets
 // the hub's own text naming the profile, without the retry-later wording
 // and without Retry-After: it lasts until the profiles or runtimes are
-// changed. The broker's message is not relayed.
+// changed. The broker's message is not relayed. Because
+// writeBrokerRuntimeUnavailable serves existing-agent operations (start,
+// restart, exec, logs, etc.) where the caller cannot pick a different
+// profile, it uses brokerExistingProfileUnresolvedMessage (ptone/scion#5686);
+// create/provision/finalize uses writeCreateBrokerRuntimeUnavailable instead.
 func writeBrokerRuntimeUnavailable(w http.ResponseWriter, err error, runtime string) bool {
 	if isBrokerDraining(err) {
 		w.Header().Set("Retry-After", brokerRetryAfter(err, defaultBrokerDrainingRetryAfter))
@@ -213,8 +243,8 @@ func writeBrokerRuntimeUnavailable(w http.ResponseWriter, err error, runtime str
 	if !isBrokerRuntimeUnavailable(err) {
 		return false
 	}
-	if profile, ok := brokerProfileUnresolved(err); ok {
-		writeError(w, http.StatusServiceUnavailable, brokerCodeRuntimeUnavailable, brokerProfileUnresolvedMessage(profile), nil)
+	if detail, ok := brokerProfileUnresolved(err); ok {
+		writeError(w, http.StatusServiceUnavailable, brokerCodeRuntimeUnavailable, brokerExistingProfileUnresolvedMessage(detail), nil)
 		return true
 	}
 	w.Header().Set("Retry-After", brokerRuntimeRetryAfter(err))
@@ -255,42 +285,79 @@ func brokerRuntimeUnavailableMessage(runtime string) string {
 // puts in its own text.
 const maxRelayedProfileNameLen = 128
 
+// brokerProfileUnresolvedDetail is the parsed profile detail from a broker's
+// profile_unresolved 503 response.
+type brokerProfileUnresolvedDetail struct {
+	// Profile is the broker-supplied profile name when valid (non-empty and
+	// at most maxRelayedProfileNameLen bytes).
+	Profile string
+	// UnsetDefault is true only when the broker explicitly reported an empty
+	// profile (""), meaning the dispatch needed the default profile and
+	// active_profile is unset. When Profile is "" and UnsetDefault is false,
+	// the profile detail was missing, non-string, or too long and must not be
+	// described as an unset active_profile (ptone/scion#5685).
+	UnsetDefault bool
+}
+
 // brokerProfileUnresolved reports whether err is a broker answer whose
 // details carry api.BrokerErrorReasonProfileUnresolved, and returns the
-// profile it names ("" for an unset active_profile). A profile detail that
-// is not a string, or is longer than maxRelayedProfileNameLen, is dropped
-// to "".
-func brokerProfileUnresolved(err error) (string, bool) {
+// parsed profile detail. A profile detail that is missing, not a string, or
+// longer than maxRelayedProfileNameLen leaves both Profile and UnsetDefault
+// zero so callers render neutral text instead of "active_profile is unset"
+// (ptone/scion#5685).
+func brokerProfileUnresolved(err error) (brokerProfileUnresolvedDetail, bool) {
 	var se *brokerStatusError
 	if !errors.As(err, &se) {
-		return "", false
+		return brokerProfileUnresolvedDetail{}, false
 	}
 	details := se.brokerErrorDetails()
 	if reason, _ := details[api.BrokerErrorDetailReason].(string); reason != api.BrokerErrorReasonProfileUnresolved {
-		return "", false
+		return brokerProfileUnresolvedDetail{}, false
 	}
-	profile, _ := details[api.BrokerErrorDetailProfile].(string)
-	if len(profile) > maxRelayedProfileNameLen {
-		profile = ""
+	if profile, ok := details[api.BrokerErrorDetailProfile].(string); ok {
+		if profile == "" {
+			return brokerProfileUnresolvedDetail{UnsetDefault: true}, true
+		}
+		if len(profile) <= maxRelayedProfileNameLen {
+			return brokerProfileUnresolvedDetail{Profile: profile}, true
+		}
 	}
-	return profile, true
+	return brokerProfileUnresolvedDetail{}, true
 }
 
-// brokerProfileUnresolvedMessage is the hub's client-facing text for a
-// broker's profile_unresolved refusal; profile is "" when the dispatch
-// needed the default profile and active_profile is unset.
-func brokerProfileUnresolvedMessage(profile string) string {
-	if profile == "" {
-		return "The agent's runtime profile cannot be resolved on its runtime broker: active_profile is unset or not one of the hub's stored profiles; set active_profile to a stored profile, or give the agent an explicit profile"
+// brokerExistingProfileUnresolvedMessage is the hub's client-facing text for
+// a broker's profile_unresolved refusal on an existing agent (start, restart,
+// exec, logs, etc., where the caller cannot choose a different profile;
+// ptone/scion#5685, ptone/scion#5686).
+func brokerExistingProfileUnresolvedMessage(detail brokerProfileUnresolvedDetail) string {
+	if detail.UnsetDefault {
+		return "The agent's runtime profile cannot be resolved on its runtime broker: active_profile is unset or is not configured for this broker; set active_profile to an available profile, or reincarnate or re-create the agent with an explicit profile"
 	}
-	return fmt.Sprintf("Runtime profile %q cannot be resolved on the agent's runtime broker: it is not one of the hub's stored profiles, or its runtime is not one of the hub's stored runtimes; choose a stored profile, or fix the server's profiles and runtimes settings", profile)
+	if detail.Profile == "" {
+		return "The agent's runtime profile cannot be resolved on its runtime broker: the profile or its runtime is not configured for this broker; restore the profile in the broker or hub settings, or reincarnate or re-create the agent"
+	}
+	return fmt.Sprintf("Runtime profile %q cannot be resolved on the agent's runtime broker: the profile or its runtime is not configured for this broker; restore the profile in the broker or hub settings, or reincarnate or re-create the agent", detail.Profile)
+}
+
+// brokerCreateProfileUnresolvedMessage is the hub's client-facing text for a
+// broker's profile_unresolved refusal on create, provision, or finalize, where
+// the caller can choose another profile (ptone/scion#5685, ptone/scion#5686).
+func brokerCreateProfileUnresolvedMessage(detail brokerProfileUnresolvedDetail) string {
+	if detail.UnsetDefault {
+		return "The agent's runtime profile cannot be resolved on its runtime broker: active_profile is unset or is not configured for this broker; set active_profile to an available profile, or give the agent an explicit profile"
+	}
+	if detail.Profile == "" {
+		return "The agent's runtime profile cannot be resolved on its runtime broker: the profile or its runtime is not configured for this broker; choose an available profile, or check the profiles and runtimes configured on the broker or hub"
+	}
+	return fmt.Sprintf("Runtime profile %q cannot be resolved on the agent's runtime broker: the profile or its runtime is not configured for this broker; choose an available profile, or check the profiles and runtimes configured on the broker or hub", detail.Profile)
 }
 
 // RuntimeTargetRefusal is a typed flat Runtime Broker refusal raised by the
 // Hub (.design/flat-runtime-brokers-contract.md sections 7 and 9): a
 // correctness or compatibility refusal, never an authorization result.
 // Handlers write it with its own Status, Code and Details; it is classified
-// as a confirmed not-acted-on start error.
+// as a confirmed not-acted-on start error. It also carries the Hub's other
+// pre-dispatch refusals, such as hosted_config_refused (hostedConfigRefusal).
 type RuntimeTargetRefusal struct {
 	Code    string
 	Status  int

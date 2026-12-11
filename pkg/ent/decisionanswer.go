@@ -34,6 +34,10 @@ type DecisionAnswer struct {
 	ChoiceID string `json:"choice_id,omitempty"`
 	// ChoiceLabel holds the value of the "choice_label" field.
 	ChoiceLabel string `json:"choice_label,omitempty"`
+	// OtherText holds the value of the "other_text" field.
+	OtherText *string `json:"other_text,omitempty"`
+	// Comment holds the value of the "comment" field.
+	Comment *string `json:"comment,omitempty"`
 	// AnsweredByUserID holds the value of the "answered_by_user_id" field.
 	AnsweredByUserID *string `json:"answered_by_user_id,omitempty"`
 	// AnsweredByName holds the value of the "answered_by_name" field.
@@ -44,6 +48,8 @@ type DecisionAnswer struct {
 	Provenance decisionanswer.Provenance `json:"provenance,omitempty"`
 	// Outcome holds the value of the "outcome" field.
 	Outcome decisionanswer.Outcome `json:"outcome,omitempty"`
+	// DismissReason holds the value of the "dismiss_reason" field.
+	DismissReason *string `json:"dismiss_reason,omitempty"`
 	// InterpretedByAgentID holds the value of the "interpreted_by_agent_id" field.
 	InterpretedByAgentID *uuid.UUID `json:"interpreted_by_agent_id,omitempty"`
 	// SourceMessageID holds the value of the "source_message_id" field.
@@ -62,6 +68,8 @@ type DecisionAnswer struct {
 	BatchID *uuid.UUID `json:"batch_id,omitempty"`
 	// MatchedDefault holds the value of the "matched_default" field.
 	MatchedDefault bool `json:"matched_default,omitempty"`
+	// FacetIndexed holds the value of the "facet_indexed" field.
+	FacetIndexed bool `json:"facet_indexed,omitempty"`
 	// CreatedAt holds the value of the "created_at" field.
 	CreatedAt    time.Time `json:"created_at,omitempty"`
 	selectValues sql.SelectValues
@@ -74,11 +82,11 @@ func (*DecisionAnswer) scanValues(columns []string) ([]any, error) {
 		switch columns[i] {
 		case decisionanswer.FieldInterpretedByAgentID, decisionanswer.FieldSourceMessageID, decisionanswer.FieldBatchID:
 			values[i] = &sql.NullScanner{S: new(uuid.UUID)}
-		case decisionanswer.FieldMatchedDefault:
+		case decisionanswer.FieldMatchedDefault, decisionanswer.FieldFacetIndexed:
 			values[i] = new(sql.NullBool)
 		case decisionanswer.FieldVersion:
 			values[i] = new(sql.NullInt64)
-		case decisionanswer.FieldKey, decisionanswer.FieldQuestionText, decisionanswer.FieldChoiceID, decisionanswer.FieldChoiceLabel, decisionanswer.FieldAnsweredByUserID, decisionanswer.FieldAnsweredByName, decisionanswer.FieldAnsweredByEmail, decisionanswer.FieldProvenance, decisionanswer.FieldOutcome, decisionanswer.FieldSurface, decisionanswer.FieldAuthorizingUserID, decisionanswer.FieldDelegationGrantID, decisionanswer.FieldIdempotencyKey:
+		case decisionanswer.FieldKey, decisionanswer.FieldQuestionText, decisionanswer.FieldChoiceID, decisionanswer.FieldChoiceLabel, decisionanswer.FieldOtherText, decisionanswer.FieldComment, decisionanswer.FieldAnsweredByUserID, decisionanswer.FieldAnsweredByName, decisionanswer.FieldAnsweredByEmail, decisionanswer.FieldProvenance, decisionanswer.FieldOutcome, decisionanswer.FieldDismissReason, decisionanswer.FieldSurface, decisionanswer.FieldAuthorizingUserID, decisionanswer.FieldDelegationGrantID, decisionanswer.FieldIdempotencyKey:
 			values[i] = new(sql.NullString)
 		case decisionanswer.FieldCreatedAt:
 			values[i] = new(sql.NullTime)
@@ -153,6 +161,20 @@ func (_m *DecisionAnswer) assignValues(columns []string, values []any) error {
 			} else if value.Valid {
 				_m.ChoiceLabel = value.String
 			}
+		case decisionanswer.FieldOtherText:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field other_text", values[i])
+			} else if value.Valid {
+				_m.OtherText = new(string)
+				*_m.OtherText = value.String
+			}
+		case decisionanswer.FieldComment:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field comment", values[i])
+			} else if value.Valid {
+				_m.Comment = new(string)
+				*_m.Comment = value.String
+			}
 		case decisionanswer.FieldAnsweredByUserID:
 			if value, ok := values[i].(*sql.NullString); !ok {
 				return fmt.Errorf("unexpected type %T for field answered_by_user_id", values[i])
@@ -183,6 +205,13 @@ func (_m *DecisionAnswer) assignValues(columns []string, values []any) error {
 				return fmt.Errorf("unexpected type %T for field outcome", values[i])
 			} else if value.Valid {
 				_m.Outcome = decisionanswer.Outcome(value.String)
+			}
+		case decisionanswer.FieldDismissReason:
+			if value, ok := values[i].(*sql.NullString); !ok {
+				return fmt.Errorf("unexpected type %T for field dismiss_reason", values[i])
+			} else if value.Valid {
+				_m.DismissReason = new(string)
+				*_m.DismissReason = value.String
 			}
 		case decisionanswer.FieldInterpretedByAgentID:
 			if value, ok := values[i].(*sql.NullScanner); !ok {
@@ -243,6 +272,12 @@ func (_m *DecisionAnswer) assignValues(columns []string, values []any) error {
 				return fmt.Errorf("unexpected type %T for field matched_default", values[i])
 			} else if value.Valid {
 				_m.MatchedDefault = value.Bool
+			}
+		case decisionanswer.FieldFacetIndexed:
+			if value, ok := values[i].(*sql.NullBool); !ok {
+				return fmt.Errorf("unexpected type %T for field facet_indexed", values[i])
+			} else if value.Valid {
+				_m.FacetIndexed = value.Bool
 			}
 		case decisionanswer.FieldCreatedAt:
 			if value, ok := values[i].(*sql.NullTime); !ok {
@@ -310,6 +345,16 @@ func (_m *DecisionAnswer) String() string {
 	builder.WriteString("choice_label=")
 	builder.WriteString(_m.ChoiceLabel)
 	builder.WriteString(", ")
+	if v := _m.OtherText; v != nil {
+		builder.WriteString("other_text=")
+		builder.WriteString(*v)
+	}
+	builder.WriteString(", ")
+	if v := _m.Comment; v != nil {
+		builder.WriteString("comment=")
+		builder.WriteString(*v)
+	}
+	builder.WriteString(", ")
 	if v := _m.AnsweredByUserID; v != nil {
 		builder.WriteString("answered_by_user_id=")
 		builder.WriteString(*v)
@@ -326,6 +371,11 @@ func (_m *DecisionAnswer) String() string {
 	builder.WriteString(", ")
 	builder.WriteString("outcome=")
 	builder.WriteString(fmt.Sprintf("%v", _m.Outcome))
+	builder.WriteString(", ")
+	if v := _m.DismissReason; v != nil {
+		builder.WriteString("dismiss_reason=")
+		builder.WriteString(*v)
+	}
 	builder.WriteString(", ")
 	if v := _m.InterpretedByAgentID; v != nil {
 		builder.WriteString("interpreted_by_agent_id=")
@@ -365,6 +415,9 @@ func (_m *DecisionAnswer) String() string {
 	builder.WriteString(", ")
 	builder.WriteString("matched_default=")
 	builder.WriteString(fmt.Sprintf("%v", _m.MatchedDefault))
+	builder.WriteString(", ")
+	builder.WriteString("facet_indexed=")
+	builder.WriteString(fmt.Sprintf("%v", _m.FacetIndexed))
 	builder.WriteString(", ")
 	builder.WriteString("created_at=")
 	builder.WriteString(_m.CreatedAt.Format(time.ANSIC))

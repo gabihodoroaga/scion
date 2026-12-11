@@ -37,6 +37,8 @@ type routedInboundRequest struct {
 	Surface      string                      `json:"surface,omitempty"`
 	ExternalRef  string                      `json:"external_ref,omitempty"`
 	ParentRef    string                      `json:"parent_ref,omitempty"`
+	DisplayName  string                      `json:"display_name,omitempty"`
+	LegacyRef    string                      `json:"legacy_ref,omitempty"`
 	Message      *messages.StructuredMessage `json:"message"`
 
 	// AttachmentIDs is not supported on this route yet; a request naming
@@ -61,15 +63,19 @@ type routedInboundResponse struct {
 // routedStatusHoldLookupFailed is the result status of a recipient whose
 // hold could not be read (ptone/scion#6859): the send is refused, and a
 // primary recipient answers 500 like the other send paths.
-const routedStatusHoldLookupFailed = "hold_lookup_failed"
+const (
+	routedStatusHoldLookupFailed = "hold_lookup_failed"
+	routedStatusNotMessageable   = "not_messageable"
+)
 
 type routedDeliveryResult struct {
-	AgentSlug          string `json:"agent_slug"`
-	Type               string `json:"type"`   // "message" or "mention"
-	Status             string `json:"status"` // delivered, unauthorized, not_running, hold_lookup_failed, conversation_not_resolved, error, not_attempted
-	MessageID          string `json:"message_id,omitempty"`
-	Error              string `json:"error,omitempty"`
-	PersistenceWarning string `json:"persistence_warning,omitempty"`
+	AgentSlug               string `json:"agent_slug"`
+	Type                    string `json:"type"`   // "message" or "mention"
+	Status                  string `json:"status"` // delivered, unauthorized, not_running, not_messageable, hold_lookup_failed, conversation_not_resolved, error, not_attempted
+	MessageID               string `json:"message_id,omitempty"`
+	Error                   string `json:"error,omitempty"`
+	PersistenceWarning      string `json:"persistence_warning,omitempty"`
+	persistedConversationID string
 }
 
 type routedMentionError struct {
@@ -113,8 +119,7 @@ func (s *Server) handleBrokerInboundRouted(w http.ResponseWriter, r *http.Reques
 
 	// Parse request body.
 	var req routedInboundRequest
-	if err := readJSON(r, &req); err != nil {
-		BadRequest(w, "invalid request body: "+err.Error())
+	if !decodeJSONWithLimit(w, r, maxBrokerSignedJSONBodySize, brokerSignedBodyTooLargeMsg, &req) {
 		return
 	}
 
@@ -132,36 +137,38 @@ func (s *Server) handleBrokerInboundRouted(w http.ResponseWriter, r *http.Reques
 		ValidationError(w, "message is required", map[string]interface{}{"field": "message"})
 		return
 	}
+	if isReservedSystemChannel(req.Message.Channel) {
+		ValidationError(w, fmt.Sprintf("channel %q is reserved for internal use", req.Message.Channel), nil)
+		return
+	}
+	derivedChannel, ok := s.validateAndBindBrokerInboundSurface(
+		r.Context(), w, broker,
+		req.Surface, req.ExternalRef, req.ParentRef, req.DisplayName, req.LegacyRef,
+		req.Message.Channel,
+	)
+	if !ok {
+		return
+	}
+	// Hub derives channel from the authenticated plugin identity (P5-D3).
+	req.Message.Channel = derivedChannel
+	clearInboundClientEvent(req.Message)
+	// Conversation is hub-populated for hub→plugin outbound delivery only;
+	// inbound broker plugins supply top-level Surface/ExternalRef/ParentRef/DisplayName.
+	req.Message.Conversation = nil
 	if !strings.HasPrefix(req.Message.Sender, "user:") {
 		writeError(w, http.StatusBadRequest, ErrCodeValidationError,
 			"sender must use user: prefix for mapped identity", nil)
 		return
 	}
-	// Reject broadcasts and dm:-prefixed thread IDs on this endpoint.
+	// Reject broadcasts on this endpoint.
 	if req.Message.Broadcasted {
 		writeError(w, http.StatusBadRequest, ErrCodeValidationError,
 			"broadcasted messages must use legacy inbound", nil)
 		return
 	}
-	if req.Message.ThreadID != "" && strings.HasPrefix(req.Message.ThreadID, "dm:") {
-		writeError(w, http.StatusBadRequest, ErrCodeValidationError,
-			"dm:-prefixed thread IDs must use legacy inbound", nil)
-		return
-	}
-	// external_ref requires surface; parent_ref requires external_ref.
-	if req.ExternalRef != "" && req.Surface == "" {
-		writeError(w, http.StatusBadRequest, ErrCodeValidationError,
-			"external_ref requires surface to be set", nil)
-		return
-	}
-	if req.ParentRef != "" && req.ExternalRef == "" {
-		writeError(w, http.StatusBadRequest, ErrCodeValidationError,
-			"parent_ref requires external_ref to be set", nil)
-		return
-	}
 
 	// --- Resolve sender identity ---
-	senderIdentity, refusal := s.resolveBrokerInboundSender(r.Context(), req.Message.Sender)
+	senderIdentity, senderRecord, refusal := s.resolveBrokerInboundSender(r.Context(), req.Message.Sender)
 	if refusal != nil {
 		log.Warn("routed inbound sender refused",
 			"sender", req.Message.Sender, "refusal", brokerRefusalLogText(refusal))
@@ -200,7 +207,7 @@ func (s *Server) handleBrokerInboundRouted(w http.ResponseWriter, r *http.Reques
 	}
 
 	// --- Resolve routing via shared planner ---
-	plan, planErr := resolveRoutingAgents(r.Context(), s.store, req.ProjectID, req.Message.Msg, defaultAgent)
+	plan, planErr := resolveRoutingAgentsWithOptions(r.Context(), s.store, req.ProjectID, req.Message.Msg, defaultAgent, s.mentionOptions())
 	if planErr != nil {
 		log.Error("agent routing resolution failed", "error", planErr)
 		writeError(w, http.StatusInternalServerError, ErrCodeInternalError,
@@ -262,6 +269,7 @@ func (s *Server) handleBrokerInboundRouted(w http.ResponseWriter, r *http.Reques
 		agent:        primaryAgent,
 		isPrimary:    true,
 		sender:       senderIdentity,
+		senderRecord: senderRecord,
 		req:          &req,
 		plan:         &plan,
 		coAddressees: coAddressees,
@@ -291,6 +299,11 @@ func (s *Server) handleBrokerInboundRouted(w http.ResponseWriter, r *http.Reques
 		case "not_running":
 			writeError(w, http.StatusConflict, ErrCodeAgentNotRunning,
 				fmt.Sprintf("primary agent %q is not running", primaryAgent.Slug),
+				map[string]interface{}{"results": results})
+			return
+		case routedStatusNotMessageable:
+			writeError(w, http.StatusUnprocessableEntity, ErrCodeAgentNotMessageable,
+				primaryResult.Error,
 				map[string]interface{}{"results": results})
 			return
 		case routedStatusHoldLookupFailed:
@@ -326,14 +339,17 @@ func (s *Server) handleBrokerInboundRouted(w http.ResponseWriter, r *http.Reques
 	// --- Secondary agents: authorize, resolve, dispatch, persist each ---
 	for _, agent := range plan.Agents[1:] {
 		result := s.dispatchRoutedRecipient(r.Context(), dispatchRoutedParams{
-			agent:            agent,
-			isPrimary:        false,
-			sender:           senderIdentity,
-			req:              &req,
-			plan:             &plan,
-			coAddressees:     coAddressees,
-			now:              now,
-			primaryRecipient: "agent:" + primaryAgent.Slug,
+			agent:                        agent,
+			isPrimary:                    false,
+			sender:                       senderIdentity,
+			senderRecord:                 senderRecord,
+			req:                          &req,
+			plan:                         &plan,
+			coAddressees:                 coAddressees,
+			now:                          now,
+			primaryRecipient:             "agent:" + primaryAgent.Slug,
+			primaryMessageID:             primaryResult.MessageID,
+			primaryPersistedConversation: primaryResult.persistedConversationID,
 		})
 		results = append(results, result)
 	}
@@ -353,14 +369,17 @@ const routedInboundRoute = "/api/v1/broker/inbound/routed"
 
 // dispatchRoutedParams holds parameters for a single recipient dispatch.
 type dispatchRoutedParams struct {
-	agent            *store.Agent
-	isPrimary        bool
-	sender           Identity
-	req              *routedInboundRequest
-	plan             *RoutingPlan
-	coAddressees     []messaging.Addressee
-	now              time.Time
-	primaryRecipient string // "agent:<slug>" of primary, for mention metadata
+	agent                        *store.Agent
+	isPrimary                    bool
+	sender                       Identity
+	senderRecord                 *store.User // loaded once per request; avoids per-recipient GetUser (#7034)
+	req                          *routedInboundRequest
+	plan                         *RoutingPlan
+	coAddressees                 []messaging.Addressee
+	now                          time.Time
+	primaryRecipient             string // "agent:<slug>" of primary, for mention metadata
+	primaryMessageID             string // persisted primary message ID (T) for recipient recording
+	primaryPersistedConversation string // primary's conversation ID only when primary persistence succeeded
 }
 
 // dispatchRoutedRecipient handles authorization, conversation resolution,
@@ -393,7 +412,19 @@ func (s *Server) dispatchRoutedRecipient(
 		return result
 	}
 
+	// --- Shell execution container check (S5) ---
+	if isShellAgent(agent) {
+		result.Status = routedStatusNotMessageable
+		result.Error = shellAgentNotMessageableError(agent).Message
+		return result
+	}
+
 	// --- Phase check ---
+	if agent.IdleSuspendClaimActive {
+		result.Status = "not_running"
+		result.Error = "agent is suspended"
+		return result
+	}
 	if phase := state.Phase(agent.Phase); phase != state.PhaseRunning {
 		result.Status = "not_running"
 		result.Error = fmt.Sprintf("agent is %s", agent.Phase)
@@ -437,7 +468,6 @@ func (s *Server) dispatchRoutedRecipient(
 			Type:        messages.TypeInstruction,
 			Urgent:      params.req.Message.Urgent,
 			Channel:     params.req.Message.Channel,
-			ThreadID:    params.req.Message.ThreadID,
 		}
 	} else {
 		msg = messages.NewMention(
@@ -453,7 +483,6 @@ func (s *Server) dispatchRoutedRecipient(
 		msg.RecipientID = agent.ID
 		msg.Urgent = params.req.Message.Urgent
 		msg.Channel = params.req.Message.Channel
-		msg.ThreadID = params.req.Message.ThreadID
 	}
 
 	// Copy visibility, transport flags, and supported attachments.
@@ -479,11 +508,16 @@ func (s *Server) dispatchRoutedRecipient(
 	// offload metadata keys — the switch above doesn't exclude them, so a
 	// plugin could otherwise spoof body_offloaded/body_chars/body_sha256.
 	msg.Metadata = messaging.StripReservedMetadata(msg.Metadata)
-	// A human sender's profile time zone travels with the message.
-	msg.Metadata = s.stampSenderTimezone(ctx, msg.Metadata, msg.Sender, msg.SenderID)
+	// A human sender's profile time zone travels with the message. Reuse the
+	// already-loaded user record when available (ptone/scion#7034).
+	if params.senderRecord != nil {
+		msg.Metadata = stampSenderTimezoneForUser(msg.Metadata, msg.Sender, params.senderRecord, "")
+	} else {
+		msg.Metadata = s.stampSenderTimezone(ctx, msg.Metadata, msg.Sender, msg.SenderID, "")
+	}
 
 	// --- Validate through envelope choke point ---
-	if err := messaging.ValidateLegacyMessage(msg); err != nil {
+	if err := messaging.ValidateStructured(msg); err != nil {
 		result.Status = "error"
 		result.Error = "validation failed: " + err.Error()
 		return result
@@ -498,21 +532,17 @@ func (s *Server) dispatchRoutedRecipient(
 	var effectiveConv *messaging.ConversationResult
 
 	if params.req.Surface != "" && params.req.ExternalRef != "" {
-		var keyOpts []messaging.ConversationByKeyOption
-		keyOpts = append(keyOpts, messaging.WithSurface(params.req.Surface))
-		if params.req.ParentRef != "" {
-			keyOpts = append(keyOpts, messaging.WithParentRef(params.req.ParentRef))
+		if _, keyErr := deriveBrokerInboundThreadKey(agent.ProjectID, params.req.ExternalRef); keyErr != nil {
+			messaging.WriteDenialMetrics.Inc("broker.routed.phase11")
+			result.Status = "conversation_not_resolved"
+			result.Error = "invalid external_ref for thread conversation"
+			return result
 		}
-		agentID := agent.ID
-		keyOpts = append(keyOpts, messaging.WithDefaultAgentID(&agentID))
-		s.mu.RLock()
-		wcs := s.webChatStore
-		s.mu.RUnlock()
-		if wcs != nil {
-			keyOpts = append(keyOpts, messaging.WithKeyTopicLookup(wcs))
-		}
-		convResult, convErr := messaging.ResolveOrCreateConversationByKey(
-			ctx, s.store, s.messageLog, params.req.ExternalRef, "group", &agent.ProjectID, keyOpts...)
+		convResult, convErr := s.resolveBrokerInboundConversation(
+			ctx, s.messageLog, agent.ProjectID,
+			params.req.Surface, params.req.ExternalRef, params.req.ParentRef, params.req.DisplayName, agent.ID,
+			params.req.Message.Channel, params.req.LegacyRef, "",
+		)
 		if convErr != nil {
 			if externalRefOfOtherProject(convErr) {
 				logReferenceRefused(ctx, routedInboundRoute, reasonExternalRefOfOtherProject, GetIdentityFromContext(ctx))
@@ -520,14 +550,10 @@ func (s *Server) dispatchRoutedRecipient(
 				result.Error = "conversation resolution failed"
 				return result
 			}
-			if s.writeDenyEnabled() {
-				messaging.WriteDenialMetrics.Inc("broker.routed.phase11")
-				result.Status = "conversation_not_resolved"
-				result.Error = "conversation resolution failed"
-				return result
-			}
-			s.messageLog.Warn("conversation resolution failed (write-deny OFF, continuing)",
-				"agent_slug", agent.Slug, "error", convErr)
+			messaging.WriteDenialMetrics.Inc("broker.routed.phase11")
+			result.Status = "conversation_not_resolved"
+			result.Error = "conversation resolution failed"
+			return result
 		} else {
 			effectiveConv = convResult
 		}
@@ -536,21 +562,12 @@ func (s *Server) dispatchRoutedRecipient(
 	// Phase 5: inferred DM/thread conversation.
 	senderUserID := params.req.Message.SenderID
 	if effectiveConv == nil {
-		convFromPhase5, convErr := s.resolvePhase5Conversation(
-			ctx, params.req.Message.ThreadID, params.req.ProjectID, senderUserID, agent.ID, params.req.Message.Channel)
+		convFromPhase5, convErr := s.resolvePhase5Conversation(ctx, senderUserID, agent.ID)
 		if convErr != nil {
-			metricKey := "broker.routed.dm"
-			if params.req.Message.ThreadID != "" {
-				metricKey = "broker.routed.thread"
-			}
-			if s.writeDenyEnabled() {
-				messaging.WriteDenialMetrics.Inc(metricKey)
-				result.Status = "conversation_not_resolved"
-				result.Error = "conversation resolution failed"
-				return result
-			}
-			s.messageLog.Warn("Phase 5 conversation resolution failed (write-deny OFF, continuing)",
-				"agent_slug", agent.Slug, "error", convErr)
+			messaging.WriteDenialMetrics.Inc("broker.routed.dm")
+			result.Status = "conversation_not_resolved"
+			result.Error = "conversation resolution failed"
+			return result
 		} else {
 			effectiveConv = convFromPhase5
 		}
@@ -559,56 +576,32 @@ func (s *Server) dispatchRoutedRecipient(
 	// Validate attributed conversation.
 	if effectiveConv != nil {
 		if err := messaging.ValidateAttributed(effectiveConv.ConversationID); err != nil {
-			if s.writeDenyEnabled() {
-				messaging.WriteDenialMetrics.Inc("broker.routed.validate")
-				result.Status = "conversation_not_resolved"
-				result.Error = err.Error()
-				return result
-			}
-			s.messageLog.Warn("ValidateAttributed failed (write-deny OFF, continuing)",
-				"agent_slug", agent.Slug, "error", err)
+			messaging.WriteDenialMetrics.Inc("broker.routed.validate")
+			result.Status = "conversation_not_resolved"
+			result.Error = err.Error()
+			return result
 		}
 	}
 
 	// --- Render delivery envelope ---
-	if s.writeDenyEnabled() {
-		renderInput := messaging.RenderDeliveryInput{
-			MessageID:  msgID,
-			ConvResult: effectiveConv,
-			Msg:        msg,
-			CreatedAt:  params.now,
-			IsMention:  !params.isPrimary,
-		}
-		if len(params.coAddressees) > 0 {
-			renderInput.CoAddressees = params.coAddressees
-		}
-		msg.DeliveryText = messaging.RenderDeliveryText(renderInput)
+	renderInput := messaging.RenderDeliveryInput{
+		MessageID:     msgID,
+		ConvResult:    effectiveConv,
+		Msg:           msg,
+		CreatedAt:     params.now,
+		IsMention:     !params.isPrimary,
+		FirstDelivery: isFirstDeliveryForAgent(ctx, s.store, agent, msgID),
 	}
-
-	// --- Dispatch ---
-	retryCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-
-	// The record is logged from a copy carrying the effective conversation,
-	// before dispatch, so the dispatched message is unchanged.
-	recordMsg := *msg
-	if effectiveConv != nil {
-		recordMsg.ConversationID = effectiveConv.ConversationID
+	if len(params.coAddressees) > 0 {
+		renderInput.CoAddressees = params.coAddressees
 	}
-	logMessageRecord(s.recordLog(), agent, &recordMsg)
-	if err := dispatchWithBrokerRetry(retryCtx, nil, dispatcher, agent, msg.Msg, msg.Urgent, msg); errors.Is(err, ErrBrokerTimeout) {
-		result.Status = "error"
-		result.Error = "broker unreachable after 30s deadline"
-		return result
-	} else if err != nil {
-		s.messageLog.Error("routed inbound dispatch failed",
-			"agent_slug", agent.Slug, "error", err)
-		result.Status = "error"
-		result.Error = "dispatch failed: " + err.Error()
-		return result
-	}
+	msg.DeliveryText = messaging.RenderDeliveryText(renderInput)
 
-	// --- Persist ---
+	// --- Persist before dispatch when hub.conduit_deliver is enabled (ptone/scion#7881, REQ-4) ---
+	// Persisting before dispatch allows Conduit row binding (withDispatchMessageID)
+	// and awaiting_session hold/re-drive, while preserving the non-fatal
+	// PersistenceWarning fallback when CreateMessage fails. When hub.conduit_deliver
+	// is off, preserve exact Phase A dispatch-first ordering.
 	storeMsg := &store.Message{
 		ID:            msgID,
 		ProjectID:     params.req.ProjectID,
@@ -621,21 +614,113 @@ func (s *Server) dispatchRoutedRecipient(
 		Urgent:        msg.Urgent,
 		AgentID:       agent.ID,
 		Channel:       msg.Channel,
-		ThreadID:      msg.ThreadID,
 		DispatchState: store.MessageDispatchDispatched,
 		CreatedAt:     params.now,
 	}
+	if storeMsg.Channel == "" && params.req.Surface != "" {
+		if ch, chErr := messaging.SurfaceToChannel(params.req.Surface); chErr == nil {
+			storeMsg.Channel = ch
+		}
+	}
 	if effectiveConv != nil {
 		storeMsg.ConversationID = effectiveConv.ConversationID
+		if !params.isPrimary && effectiveConv.ConversationID != "" && effectiveConv.ConversationID == params.primaryPersistedConversation {
+			storeMsg.FanoutCopy = true
+			storeMsg.FanoutPrimaryID = params.primaryMessageID
+		}
 	}
 	persisted := false
-	if err := s.store.CreateMessage(ctx, storeMsg); err != nil {
+	var persistErr error
+	persistRouted := func() error {
+		err := s.store.CreateMessage(ctx, storeMsg)
+		if err == nil {
+			persisted = true
+			result.persistedConversationID = storeMsg.ConversationID
+			if params.req.Surface == "native" || (effectiveConv != nil && effectiveConv.Surface == "native") {
+				targetMsgID := storeMsg.ID
+				via := "primary"
+				if params.isPrimary {
+					if params.plan != nil && params.plan.PrimaryIsDefault {
+						via = "default-agent"
+					}
+				} else {
+					via = "mention"
+					if params.primaryMessageID != "" {
+						targetMsgID = params.primaryMessageID
+					}
+				}
+				s.recordMessageRecipient(ctx, targetMsgID, agent.ID, via)
+			}
+		}
+		return err
+	}
+	if s.conduitDeliverEnabled() {
+		persistErr = persistRouted()
+	}
+
+	// --- Dispatch ---
+	dispatchParent := ctx
+	routedMsgID := ""
+	var routedStorePtr *store.Message
+	if persisted {
+		dispatchParent = withDispatchMessageID(ctx, msgID)
+		routedMsgID = msgID
+		routedStorePtr = storeMsg
+	}
+	retryCtx, cancel := context.WithTimeout(dispatchParent, 30*time.Second)
+	defer cancel()
+
+	// The record is logged from a copy carrying the effective conversation,
+	// before dispatch, so the dispatched message is unchanged.
+	recordMsg := *msg
+	if effectiveConv != nil {
+		recordMsg.ConversationID = effectiveConv.ConversationID
+	}
+	logMessageRecord(s.recordLog(), agent, &recordMsg)
+	if _, err := s.holdOrDispatch(retryCtx, agent, routedMsgID, routedStorePtr, func() error {
+		return dispatchWithBrokerRetry(retryCtx, s.deliveryMarker(), nil, dispatcher, agent, msg.Msg, msg.Urgent, msg)
+	}); errors.Is(err, ErrBrokerTimeout) {
+		if persisted {
+			_ = s.markFailed(ctx, msgID, err.Error())
+		}
+		result.Status = "error"
+		result.Error = "broker unreachable after 30s deadline"
+		return result
+	} else if err != nil {
+		var idleErr *errAgentIdleSuspending
+		if errors.As(err, &idleErr) {
+			susp := idleErr.asSuspendedAgent()
+			phase := "suspended"
+			if susp != nil && susp.Phase != "" {
+				phase = susp.Phase
+			}
+			refusal := fmt.Sprintf("agent is %s", phase)
+			if persisted {
+				_ = s.markFailed(ctx, msgID, refusal)
+			}
+			result.Status = "not_running"
+			result.Error = refusal
+			return result
+		}
+		if persisted {
+			_ = s.markFailed(ctx, msgID, err.Error())
+		}
+		s.messageLog.Error("routed inbound dispatch failed",
+			"agent_slug", agent.Slug, "error", err)
+		result.Status = "error"
+		result.Error = "dispatch failed: " + err.Error()
+		return result
+	}
+
+	if !persisted && persistErr == nil {
+		persistErr = persistRouted()
+	}
+	if persistErr != nil {
 		s.messageLog.Error("Failed to persist routed inbound message",
-			"error", err, "message_id", msgID, "agent_slug", agent.Slug)
-		// Persistence failure after dispatch is nonfatal — dispatch succeeded.
-		result.PersistenceWarning = "message dispatched but persistence failed: " + err.Error()
+			"error", persistErr, "message_id", msgID, "agent_slug", agent.Slug)
+		// Persistence failure is nonfatal once dispatch succeeded.
+		result.PersistenceWarning = "message dispatched but persistence failed: " + persistErr.Error()
 	} else {
-		persisted = true
 		s.events.PublishUserMessage(ctx, storeMsg, nil, nil)
 	}
 
@@ -684,6 +769,59 @@ func (s *Server) dispatchRoutedRecipient(
 		// Idempotent across the recipients of one post.
 		if persisted {
 			s.ensureGroupUserParticipant(ctx, effectiveConv.ConversationID, senderUserID)
+			if senderUser, ok := params.sender.(*AuthenticatedUser); ok && senderUser != nil &&
+				storeMsg.ConversationID != "" && params.req.ProjectID != "" {
+				isCopy := !params.isPrimary
+				delivSurface := "group_post"
+				delivVia := "explicit"
+				var mentionAgentIDs []string
+				var recipAgent *store.Agent
+				if isCopy {
+					delivSurface = "mention_delivery"
+					delivVia = "body-mention"
+					recipAgent = agent // single-recipient mention copy (arch-go-v1)
+				} else {
+					if params.plan != nil && params.plan.PrimaryIsDefault {
+						delivVia = "default-agent"
+					}
+					if params.plan != nil {
+						for _, ag := range params.plan.Agents {
+							if ag != nil && ag.ID != "" {
+								mentionAgentIDs = append(mentionAgentIDs, ag.ID)
+							}
+						}
+						if len(params.plan.Agents) == 1 {
+							recipAgent = agent // single-recipient routed delivery (arch-go-v1)
+						}
+					}
+				}
+				s.emitChatTriggerEvent(ctx, chatTriggerEmitInput{
+					ProjectID:       params.req.ProjectID,
+					ConversationID:  storeMsg.ConversationID,
+					MessageID:       storeMsg.ID,
+					CreatedAt:       storeMsg.CreatedAt,
+					MessageType:     storeMsg.Type,
+					Body:            storeMsg.Msg, // [D2]: persisted Msg
+					Urgent:          storeMsg.Urgent,
+					AttachmentCount: len(msg.Attachments),
+					SenderKind:      "user",
+					SenderID:        senderUser.ID(),
+					SenderSlug:      senderUser.Email(),
+					SenderName:      senderUser.DisplayName(),
+					SenderProjectID: params.req.ProjectID,
+					// Hub-verified broker HMAC identity only (v1 §3.3a, arch-go-v1 pin (c)).
+					IsBridgeSender:  GetBrokerIdentityFromContext(ctx) != nil,
+					RecipientKind:   "agent",
+					RecipientID:     agent.ID,
+					RecipientAgent:  recipAgent,
+					DeliverySurface: delivSurface,
+					DeliveryVia:     delivVia,
+					Copy:            isCopy,
+					FanoutCopy:      storeMsg.FanoutCopy,
+					DedupKey:        storeMsg.FanoutPrimaryID,
+					MentionAgentIDs: mentionAgentIDs,
+				})
+			}
 		}
 	}
 

@@ -96,7 +96,10 @@ func TestServerConfigUpdate_AuthorityKeysRefuseTokens(t *testing.T) {
 		{"profiles", `{"profiles":null}`, []string{"profiles"}},
 		{"harness configs", `{"harness_configs":{}}`, []string{"harness_configs"}},
 		{"agent secrets policy", `{"agent_secrets":{"user_scope_only":false}}`, []string{"agent_secrets.user_scope_only"}},
+		{"broker policy", `{"broker_policy":{"admin_managed_only":true}}`, []string{"broker_policy.admin_managed_only"}},
 		{"auto expose ports", `{"auto_expose_ports":{"enabled":true}}`, []string{"auto_expose_ports.enabled"}},
+		{"branding name", `{"server":{"hub":{"branding":{"name":"Acme"}}}}`, []string{"server.hub.branding.name"}},
+		{"branding logo", `{"server":{"hub":{"branding":{"logo":{"light":"https://cdn.example.com/a.svg"}}}}}`, []string{"server.hub.branding.logo.light"}},
 		{"bootstrap key", `{"server":{"auth":{"dev_mode":true}}}`, []string{"server.auth.dev_mode"}},
 		{"mixed with configuration", `{"server":{"hub":{"auto_suspend_stalled":true,"admin_emails":["x@example.com"]}}}`, []string{"server.hub.admin_emails"}},
 	}
@@ -223,6 +226,10 @@ func TestProjectDefaultsUpdate_EveryKeyClassifiedForTokens(t *testing.T) {
 	key := mintHubConfigToken(t, srv, admin, hubBoundary(), "hub_project_defaults:read", "hub_project_defaults:update")
 
 	rec := doRequestWithToken(t, srv, key, http.MethodPut, "/api/v1/admin/project-defaults", json.RawMessage(`{"default_scratchpad":false}`))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	// expected_revision carries CAS metadata, not a setting, so tokens may send it.
+	rec = doRequestWithToken(t, srv, key, http.MethodPut, "/api/v1/admin/project-defaults", json.RawMessage(`{"default_scratchpad":true,"expected_revision":1}`))
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 
 	rec = doRequestWithToken(t, srv, key, http.MethodPut, "/api/v1/admin/project-defaults", json.RawMessage(`{"default_scratchpad":true,"unclassified_key":1}`))

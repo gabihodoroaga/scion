@@ -87,7 +87,13 @@ var envContractStructuredKeys = map[string]bool{
 	"runtimes":                                    true, // map of objects
 	"server.broker.instances":                     true, // list of objects
 	"server.federation.trusted_issuers":           true, // list of objects (ptone/scion#3836)
+	"server.hub.branding.palette.danger":          true, // map
+	"server.hub.branding.palette.neutral":         true, // map
+	"server.hub.branding.palette.primary":         true, // map
+	"server.hub.branding.palette.success":         true, // map
+	"server.hub.branding.palette.warning":         true, // map
 	"server.hub.conduit.peers":                    true, // list of objects
+	"server.hub.system_one.secret_names":          true, // map of string lists (ptone/scion#8414)
 	"server.hub.test_identities.workload_issuers": true, // list of objects (ptone/scion#4240)
 	"server.notification_channels":                true, // list of objects
 	"server.plugins.broker":                       true, // map of objects
@@ -296,6 +302,7 @@ var schemaEnvVarDerivationExceptions = map[string]string{
 	"server.broker.broker_name":                      envNameRuntimeBroker,
 	"server.broker.broker_nickname":                  envNameRuntimeBroker,
 	"server.broker.broker_token":                     envNameRuntimeBroker,
+	"server.broker.conduit_deliver_runtimes":         envNameRuntimeBroker,
 	"server.broker.container_hub_endpoint":           envNameRuntimeBroker,
 	"server.broker.cors.allowed_headers":             envNameRuntimeBroker,
 	"server.broker.cors.allowed_methods":             envNameRuntimeBroker,
@@ -305,6 +312,8 @@ var schemaEnvVarDerivationExceptions = map[string]string{
 	"server.broker.enabled":                          envNameRuntimeBroker,
 	"server.broker.host":                             envNameRuntimeBroker,
 	"server.broker.hub_endpoint":                     envNameRuntimeBroker,
+	"server.broker.init_firewall.allow_domains":      envNameRuntimeBroker,
+	"server.broker.init_firewall.allow_ssh":          envNameRuntimeBroker,
 	"server.broker.port":                             envNameRuntimeBroker,
 	"server.broker.read_timeout":                     envNameRuntimeBroker,
 	"server.broker.state_dir":                        envNameRuntimeBroker,
@@ -456,6 +465,7 @@ func structTypeHas(t reflect.Type, path string) bool {
 // checks the tag, so an entry whose field gains a koanf tag fails.
 var globalConfigOutsideKoanf = map[string]string{
 	"agent_secrets.user_scope_only":           "AgentSecretsUserScopeOnly",
+	"broker_policy.admin_managed_only":        "BrokerPolicyAdminManagedOnly",
 	"default_gcp_identity_mode":               "DefaultGCPIdentityMode",
 	"default_gcp_identity_service_account_id": "DefaultGCPIdentityServiceAccountID",
 	"default_harness_config":                  "DefaultHarnessConfig",
@@ -548,17 +558,6 @@ const (
 // holds the key in a koanf:"-" field, list the field in
 // globalConfigOutsideKoanf (the pair is then checked through that field).
 var envContractNoField = map[string]string{
-	"globalconfig auto_expose_ports.enabled":                    noFieldGlobalConfigNotModeled,
-	"globalconfig default_agent_role":                           noFieldGlobalConfigNotModeled,
-	"globalconfig default_max_agent_role":                       noFieldGlobalConfigNotModeled,
-	"globalconfig default_max_duration":                         noFieldGlobalConfigNotModeled,
-	"globalconfig default_max_model_calls":                      noFieldGlobalConfigNotModeled,
-	"globalconfig default_max_turns":                            noFieldGlobalConfigNotModeled,
-	"globalconfig default_model":                                noFieldGlobalConfigNotModeled,
-	"globalconfig default_runtime_broker":                       noFieldGlobalConfigNotModeled,
-	"globalconfig default_template":                             noFieldGlobalConfigNotModeled,
-	"globalconfig default_thinking_level":                       noFieldGlobalConfigNotModeled,
-	"globalconfig image_registry":                               noFieldGlobalConfigNotModeled,
 	"globalconfig server.broker.auto_provide":                   noFieldGlobalConfigNotModeled,
 	"globalconfig server.broker.broker_nickname":                noFieldGlobalConfigNotModeled,
 	"globalconfig server.broker.broker_token":                   noFieldGlobalConfigNotModeled,
@@ -582,17 +581,17 @@ var envContractNoField = map[string]string{
 	"globalconfig server.shared_dir_storage.nfs.uid":            noFieldGlobalConfigNotModeled,
 }
 
-// consumerInScope reports whether consumer reads key at all. The versioned
-// consumer's SCION_SERVER_* branch maps only under server, and seed values
-// only seed Layer-1 keys.
+// consumerInScope reports whether consumer reads key at all. Under the strict
+// two-layer contract, SCION_SERVER_* consumers (opsettings, globalconfig,
+// versioned) read Layer-0 keys only, and SCION_SEED_* seeds Layer-1 keys only.
 func consumerInScope(consumer string, key envContractKey) bool {
 	switch consumer {
 	case consumerOpsettings, consumerGlobalConfig:
-		return true
+		return !key.Layer1
 	case consumerSeed:
 		return key.Layer1
 	case consumerVersioned:
-		return strings.HasPrefix(key.Path, "server.")
+		return !key.Layer1 && strings.HasPrefix(key.Path, "server.")
 	}
 	return false
 }
@@ -1120,7 +1119,7 @@ func TestServerEnvContract(t *testing.T) {
 		}
 	}
 	for _, k := range keys {
-		if envContractStructuredKeys[k.Path] {
+		if envContractStructuredKeys[k.Path] || config.ServerEnvFileOnlyKeys[k.Path] != "" {
 			continue
 		}
 		for _, consumer := range []string{consumerGlobalConfig, consumerVersioned} {
@@ -1155,6 +1154,37 @@ func TestServerEnvContract(t *testing.T) {
 	h := newEnvContractHarness(t)
 	for _, k := range keys {
 		if envContractStructuredKeys[k.Path] {
+			continue
+		}
+		if config.ServerEnvFileOnlyKeys[k.Path] != "" {
+			t.Run(k.Path+"/file-only", func(t *testing.T) {
+				for _, name := range []string{
+					derivedServerEnv(k.Path),
+					"SCION_SERVER_" + strings.ToUpper(strings.ReplaceAll(strings.TrimPrefix(k.Path, "server."), ".", "_")),
+				} {
+					t.Setenv(name, "https://env.example/templates")
+					if got := config.LoadEnvKoanf(); got.Exists(k.Path) {
+						t.Errorf("file-only key %s must not be set by %s in opsettings env koanf", k.Path, name)
+					}
+					t.Setenv("HOME", h.versionsHome)
+					vs, err := config.LoadVersionedSettings("")
+					if err != nil {
+						t.Fatalf("LoadVersionedSettings with %s: %v", name, err)
+					}
+					if got, ok := structLeaf(reflect.ValueOf(vs), k.Path); ok && got.Len() > 0 {
+						t.Errorf("file-only key %s must not be set by %s in VersionedSettings: %v", k.Path, name, got.Interface())
+					}
+					gc, err := config.LoadGlobalConfig(h.configDir)
+					if err != nil {
+						t.Fatalf("LoadGlobalConfig with %s: %v", name, err)
+					}
+					leafOf, _ := globalConfigLeaf(k)
+					if got, ok := leafOf(gc); ok && got.Len() > 0 {
+						t.Errorf("file-only key %s must not be set by %s in GlobalConfig: %v", k.Path, name, got.Interface())
+					}
+					_ = os.Unsetenv(name)
+				}
+			})
 			continue
 		}
 		t.Run(k.Path, func(t *testing.T) {

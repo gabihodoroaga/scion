@@ -11,7 +11,7 @@ While Scion manages the orchestration and execution of containers, the tools run
 Each agent has a dedicated "Home" directory that is mounted into the container. Harness-specific settings are typically found in a hidden subdirectory:
 - **Gemini**: `/home/gemini/.gemini/settings.json`
 - **Claude**: `/home/claude/.claude.json` (or similar)
-- **Opencode**: `/home/scion/.config/opencode/opencode.json` (opencode 1.x does not read the old `.opencode.json` name)
+- **OpenCode**: `/home/scion/.config/opencode/opencode.json` (and `/home/scion/.config/opencode/cli.json` for CLI/TUI settings)
 
 ## Seeding from Harness-Configs & Templates
 When an agent is created, Scion composes its home directory by layering files from multiple sources:
@@ -131,21 +131,45 @@ above.
 Share a locally-authored config with your Hub, or pull one down:
 
 ```bash
-scion harness-config sync <name>          # upload local dir to the Hub (alias: push)
+scion harness-config sync <name>                     # upload local dir to the Hub (alias: push)
+scion harness-config sync ./harness-configs/my-claude # sync a directory by path (or '.')
+scion harness-config sync <name> --scope global      # publish a local (or project-local) config globally
 scion harness-config sync <name> --name <hub-name>   # publish under a different Hub name
-scion harness-config pull <name>          # download from the Hub to the global dir
+scion harness-config pull <name>                     # download from the Hub to the global dir
 scion harness-config pull <name> --to <path>
 ```
+
+`sync` and `push` accept a harness-config name or a directory path. An argument that is `.` or `..`,
+is absolute, or contains a path separator (such as `./name`) is treated as a directory path: the
+directory is validated (`config.yaml` and existing harness-config rules) and synced as is, and the
+Hub name defaults to `config.yaml`'s `name` field or the directory's base name unless `--name` is
+given. A bare name is looked up in the project and global `harness-configs` directories as before.
 
 `sync`/`push` upload only changed files (compared by content hash) and mirror local deletions: a
 file removed from the local directory is removed from the Hub, and the removed paths are printed.
 Backup and temp files (`*.bak.<timestamp>`, `.*.tmp-*`) are never uploaded, so any left on the Hub
 are removed the same way. A directory with no files left to sync is refused. `pull` verifies each
 file's hash before writing. Like `install`, `sync`/`push` target the current project's Hub scope by
-default, or the global scope with `--global` (which needs hub admin rights). `--global` also reads
-the config from the global directory (`~/.scion/harness-configs`), so to publish a config globally
-it must live there. They create the config in that scope or update an existing one of the same name,
-and print the scope they used.
+default. Use `--scope global` to publish a local config (including a project-local one) to the
+global Hub scope (requires hub admin rights), or the root `--global` flag to both read from the
+global directory (`~/.scion/harness-configs`) and target the global Hub scope (`--global` conflicts
+with `--scope project`). They create the config in that scope or update an existing one of the same
+name, and print the scope they used.
+
+### Inactive Hub harness configs
+
+A Hub harness config has a status: `active`, `pending` or `archived` (`scion harness-config show`
+prints it). When an agent is created or reincarnated, the Hub looks up the harness config by name in
+scope order: on a hosted Hub the global scope first, then the project scope; on a workstation Hub
+the project scope first, then the global scope. If the first match is not `active`, the request
+fails with `400 validation_error`, for example `harness config "my-claude" is not active (status:
+archived)`. The Hub does not fall through to a harness config of the same name in the other scope,
+or to a harness config on the Runtime Broker; choose an active harness config instead. A
+name with no Hub harness config at all still resolves on the Runtime Broker.
+
+Existing agents that already use an archived harness config keep working: starting, stopping and
+reading them are unaffected. Only a create or a reincarnation, including
+`scion reincarnate --harness` and a move to another Runtime Broker, checks the status.
 
 ### Listing, inspecting, and resetting
 
@@ -189,7 +213,7 @@ not edit the bundled scripts in place.
 ### Changing a harness config affects new agents only
 
 By design, an agent keeps the harness setup it was created with. Its home directory is composed
-once, when the agent is created (see [Seeding from Harness-Configs &
+when the agent is provisioned, including reincarnation (see [Seeding from Harness-Configs &
 Templates](#seeding-from-harness-configs--templates)). That directory holds the harness-config's
 `home/` dotfiles, such as Claude's `.claude/settings.json` with its hook registrations, and the
 agent's skills. The skills come from the template chain (including skill references it declares)
@@ -198,9 +222,9 @@ copy them again. For a harness that uses container-script provisioning, each sta
 provisioner bundle (for example `config.yaml`, `provision.py`, `scion_harness.py`,
 `dialect.yaml` and the capture-auth assets) and the hook wrapper script, and then runs
 `provision.py`. Changes to `home/` dotfiles, including hook registrations kept there, therefore
-reach new agents only. Harnesses whose provisioner writes its hook configuration at start (for
-example Copilot, Antigravity and Grok Build) pick up changes to the provisioner on the agent's
-next start.
+reach new agents and agents that are reincarnated. Harnesses whose provisioner writes its hook
+configuration at start (for example Copilot, Antigravity and Grok Build) pick up changes to the
+provisioner on the agent's next start.
 
 To give an existing agent the new setup:
 
@@ -217,6 +241,7 @@ To give an existing agent the new setup:
      It keeps the agent's identity and workspace and copies the harness-config's home files, the
      skills from the template chain (including skill references it declares) and the platform
      skills in again. It overlays files: files that the new version no longer has stay in place.
+   - To select another harness-config, use [`scion reincarnate <agent> --harness <harness-config>`](/scion/local/agent-lifecycle/#switching-harness-config) with the `hub.reincarnate_harness_switch` experiment enabled. Unlike a plain reincarnation's overlay, this deletes and rebuilds the home, even when the named harness-config is unchanged. Run `--dry-run` first to review the HOME RESET warning; there is no rollback.
    - **In a worktree-per-agent project** (where reincarnate is not available):
      save the agent's work, then delete the agent with `scion delete` and start it again.
 
@@ -259,11 +284,12 @@ The URL fetches the repository's main branch. A config re-imported this way coun
 built-in again: at its next start the Hub brings it to the version bundled in the Hub binary,
 and later upgrades keep updating it.
 
-Use exactly that URL form. On a **hosted** Hub, a copy from any other URL for the same config,
-such as a `/tree/<ref>/` URL
-(`https://github.com/GoogleCloudPlatform/scion/tree/main/harnesses/claude`), or from a local path,
-is usable but **user-managed**, so it never receives the content bundled with later releases.
-This applies whether you import or install it.
+Use that canonical URL form. On a **hosted** Hub, the official `main`-branch form
+(`https://github.com/GoogleCloudPlatform/scion/tree/main/harnesses/<name>`) is also recognised as
+built-in-managed and updated on upgrade, whereas a copy from any pinned `/tree/<ref>/` URL (such as
+`https://github.com/GoogleCloudPlatform/scion/tree/v0.9.0/harnesses/claude`), a fork, another
+branch, or a local path is usable but **user-managed**, so it never receives the content bundled
+with later releases. This applies whether you import or install it.
 
 To turn such a copy back into an updating built-in, re-import the canonical URL over it, either
 through the web UI or API import above, with
@@ -281,11 +307,12 @@ The same applies to the built-in `default` template: you can re-import it as a g
 result is always user-managed and does not receive later bundled updates. Workstation Hubs keep
 it updated.
 
-The Hub must be able to reach GitHub to fetch the URL. An air-gapped Hub needs another source it
-can reach, for example a mirror given as an rclone URI in `sourceUrl` (`:gcs:bucket/path`), or a
-project workspace import (`POST /api/v1/projects/{id}/import-harness-configs` with
-`workspacePath`), which creates a project-scoped config. On a hosted Hub, both give a
-user-managed copy.
+The Hub must be able to reach GitHub to fetch the URL. Rclone URIs in `sourceUrl`
+(`:gcs:bucket/path`) and other non-https sources work on **workstation** Hubs only. A hosted Hub
+accepts only `https://` sources on public addresses, and does not follow redirects for archive
+URLs. On a hosted Hub without access to GitHub, use a project workspace import
+(`POST /api/v1/projects/{id}/import-harness-configs` with `workspacePath`), which creates a
+project-scoped, user-managed config.
 
 ## Configuration (`config.yaml`)
 
@@ -351,6 +378,35 @@ their tables. If you maintain a customized `config.yaml` for one of these harnes
 merges missing top-level keys such as `thinking:` without overwriting your values. Without the
 block, the provisioner writes no thinking setting, so the CLI's own default applies. codex logs
 a warning on every start; antigravity and claude log one when a thinking level was requested.
+
+### Per-Alias Thinking Levels (`model-alias-thinking-levels.yaml`)
+
+When a harness distinguishes size aliases by thinking level rather than model ID (for example,
+Antigravity maps both `large` and `extra-large` to `gemini-4-neon`), the bundle declares the
+canonical 0–100 level for each size alias in a sidecar file `model-alias-thinking-levels.yaml`
+next to `config.yaml`:
+
+```yaml
+schema_version: 1
+levels:
+  small: 25
+  medium: 50
+  large: 50
+  extra-large: 75
+```
+
+Like `usage.yaml` and `agent-plugins.yaml`, this lives in a separate bundle file rather than in
+`config.yaml` so older hubs, brokers, and CLIs ignore it instead of failing schema validation.
+Keys must be canonical size aliases (`small`, `medium`, `large`, `extra-large`) and values must be
+integers from 0 to 100. An invalid or unreadable sidecar logs a warning and is ignored without
+failing the harness-config load.
+
+At dispatch, an alias's declared thinking level outranks project, template, and Hub default
+thinking levels, while an explicit request `--thinking-level` still wins (see
+[Settings Precedence](/scion/reference/settings-precedence/#b1-harness-configuration-model-thinking-level-and-scalar-limits)).
+If you customize `model_aliases` in a harness-config bundle, edit or remove its
+`model-alias-thinking-levels.yaml` to match; `scion harness-config upgrade <name>` refreshes the
+bundled sidecar alongside other provisioner-owned files.
 
 ### Readiness (`ready`)
 
@@ -428,9 +484,67 @@ The `command` block defines how the agent's primary LLM tool is invoked.
     :::caution[Interactive Terminal Required]
     The tool specified in `command.base` **must** be an interactive application that keeps running and accepts input via the terminal. The Scion runtime manages terminal sessions via a PTY and requires the process to stay alive. Tools that execute a single prompt and exit immediately will cause the agent to terminate prematurely.
     :::
-*   `task_flag`: CLI flag used to pass the task (e.g., `--prompt`).
+*   `task_flag`: CLI flag used to pass the task (e.g., `--prompt`). On a manual resume without an explicit task, the Runtime Broker passes a standalone resume instruction via `task_flag`. On a message-triggered wake, the broker launches the harness promptless and appends a wake resume instruction after the waking message(s) in the first buffered delivery so both arrive as one input.
 *   `resume_flag`: CLI flag to resume a previous session (e.g., `--session`).
 *   `system_prompt_flag`: CLI flag for the system prompt.
+
+#### Generic and declarative-generic harnesses (exec form vs. shell form)
+
+By default, the built-in `generic` harness and declarative-generic harness-configs without `command.base` execute the agent's task string in **exec form** — as a single `argv[0]` program path, with no shell parsing. A task containing spaces or shell operators (such as `sleep infinity` or `npm test && echo ok`) is treated as a single executable name and fails with exit code `127`.
+
+To run shell-form tasks, opt in explicitly by configuring `sh -c` as the base command:
+
+- **Declarative harness-config (`config.yaml`):**
+  ```yaml
+  harness: generic
+  image: scion-base:latest
+  command:
+    base: ["sh", "-c"]
+  ```
+- **Settings override (`settings.yaml`) or template/agent config (`command_args`):**
+  ```yaml
+  harness_configs:
+    generic:
+      harness: generic
+      args: ["sh", "-c"]
+  ```
+  (Or set `command_args: ["sh", "-c"]` on the template or agent.)
+
+:::caution[Shell opt-in evaluates all task text]
+With `sh -c`, **any** task text passed to the agent — including trigger-rendered variables, webhook payloads, or system-generated notices — is interpreted by the shell. Only opt in to `sh -c` when all task sources for that harness-config or template are trusted. Keep exec form (or pass a script path with explicit arguments) whenever untrusted inputs can reach the task string.
+:::
+
+Unlike container-script harnesses (and non-generic declarative harnesses with a non-shell `command.base`), the built-in `generic` harness, any declarative harness with `harness: generic` (even with a non-shell `command.base`), and any declarative harness without `command.base` or with a shell `command.base` do not have `--model <name>` prepended to their command arguments; the resolved model is still available in the `SCION_MODEL` environment variable.
+
+Session resume (`scion resume`) is not supported for shell-form generic tasks: resuming without an explicit task is refused before the container starts. A shell-form generic harness started fresh with no task and no command string is likewise refused. Start the agent fresh or pass a task explicitly instead.
+
+#### Launcher harnesses and live-work detection
+
+The Hub's live-work detection treats the process `command.base` starts as the harness itself, never as work, because a TUI keeps redrawing while it waits (see [Agent Lifecycle](/scion/local/agent-lifecycle/#auto-suspend-of-stalled-agents)). Some tools start through a launcher that keeps running and spawns the real TUI as a child. Codex's npm launcher (`node bin/codex.js`) is one. For a harness like that, set `HARNESS_HINT_LIVENESS_ROOT_DEPTH` in the config's `env` map. The value is the number of process levels counted as the harness, so the launcher and its TUI make 2. The default is 1 and the maximum is 4. Without it, a hung agent's animated status can keep it from ever being marked stalled. (An operator- or Hub-supplied `SCION_LIVENESS_HARNESS_ROOT_DEPTH` takes precedence over the hint.)
+
+```yaml
+env:
+  HARNESS_HINT_LIVENESS_ROOT_DEPTH: "2"
+```
+
+### Environment Variables (`env`)
+
+The `env` block in a harness-config's `config.yaml` defines workload environment variables for agents using that harness-config.
+
+- **Literal values:** Values in a bundle's `env` map are used verbatim. The Runtime Broker does not expand `${VAR}` references and never copies variables from the broker host environment.
+  - A value containing `${` or `$VAR` is passed literally to the workload and emits a start warning.
+  - An empty value (`KEY: ""`) declares the key without supplying a value. A higher-precedence layer (Hub environment/secrets, inline agent config, or settings) can fill it; otherwise the key is omitted with a missing-key warning.
+- **Resolved per start:** Bundle `env` entries and settings `harness_configs.<name>.env` entries are resolved fresh from the current harness-config and settings on every start and are not persisted into `scion-agent.json`. Edits to a bundle's `env` take effect on the agent's next start. (An older Runtime Broker restarting an agent provisioned by a newer broker will not load bundle `env` entries until the agent is re-provisioned.)
+  - In settings `harness_configs.<name>.env`, auth-candidate keys that are not used by the selected auth method are filtered out and are not delivered to the workload.
+  - An empty value (`KEY: ""`) in settings `harness_configs.<name>.env` does not copy the broker host's environment variable of that name; if no higher-precedence layer supplies a value, the key is omitted with a missing-key warning.
+- **Reserved `SCION_*` namespace and `HARNESS_HINT_*` hints:** Harness-config layers (`env`, `env_template`, and settings `harness_configs.<name>.env` / profile `harness_overrides`) cannot set `SCION_*` keys; any such key is stripped with a start warning. Safe harness-publishable settings use the `HARNESS_HINT_` prefix:
+  - `HARNESS_HINT_LIVENESS_ROOT_DEPTH`
+  - `HARNESS_HINT_AUTO_EXPOSE_PORTS`
+  - `HARNESS_HINT_AUTO_EXPOSE_MODE`
+  - `HARNESS_HINT_AUTO_EXPOSE_PORTS_LIST`
+
+  An explicit `SCION_*` value from the Hub, inline config, or operator settings takes precedence over the corresponding hint. During the transition window, the four legacy `SCION_*` equivalents (`SCION_LIVENESS_HARNESS_ROOT_DEPTH`, `SCION_AUTO_EXPOSE_PORTS`, `SCION_AUTO_EXPOSE_MODE`, `SCION_AUTO_EXPOSE_PORTS_LIST`) are automatically rewritten to their `HARNESS_HINT_*` names with a deprecation warning.
+- **Workload-only scope:** Environment variables whose effective value comes from a harness-config layer reach the workload (the harness process, SSH sessions, scheduled exec, and `exec` shells), and are withheld from in-container lifecycle/pre-start hooks and startup `git` subprocesses. See [Pre-Start Hooks — Hook Environment](/scion/hosted/user/pre-start-hooks/#hook-environment).
 
 ### Environment Templates (`env_template`)
 

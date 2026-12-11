@@ -361,8 +361,8 @@ func TestFlatRuntimeBrokersExperimentRegistered(t *testing.T) {
 	if FlatRuntimeBrokers != "hub.flat_runtime_brokers" {
 		t.Fatalf("frozen name changed: %q", FlatRuntimeBrokers)
 	}
-	if e.Default {
-		t.Fatal("flat Runtime Brokers must default to off")
+	if !e.Default {
+		t.Fatal("flat Runtime Brokers must default to on")
 	}
 	// LayerServer gates every hub check. LayerWeb was added only so the
 	// browser can read the flag and switch to the Brokers area (delivery
@@ -403,6 +403,44 @@ func TestFlatCloudRunTargetExperimentRegistered(t *testing.T) {
 	}
 }
 
+// TestConduitExperimentRegistered pins the hub.conduit entry: a server-only
+// alpha experiment, compiled default on (hosted HA overrides it off at
+// startup via SetConduitDeploymentDefault), with an accurate description of
+// the paths it changes.
+func TestConduitExperimentRegistered(t *testing.T) {
+	e, ok := Default().Lookup("hub.conduit")
+	if !ok {
+		t.Fatal("hub.conduit is not registered")
+	}
+	if !e.Default {
+		t.Fatal("hub.conduit compiled default must be on")
+	}
+	if e.Stage != StageAlpha {
+		t.Fatalf("must remain alpha, got %q", e.Stage)
+	}
+	if len(e.Layers) != 1 || !e.HasLayer(LayerServer) {
+		t.Fatalf("must be a server-only experiment, got %v", e.Layers)
+	}
+	if strings.Contains(e.Description, "No existing connection path changes") {
+		t.Fatalf("description still carries stale text: %q", e.Description)
+	}
+	for _, want := range []string{
+		"port proxy",
+		"PTY",
+		"tunnel",
+		"SSH",
+		"broker dual-dial",
+		"hub.conduit_deliver",
+		"hub.exec_schedules",
+		"hub.command_requests",
+		"hosted HA",
+	} {
+		if !strings.Contains(e.Description, want) {
+			t.Fatalf("description must mention %q: %q", want, e.Description)
+		}
+	}
+}
+
 // TestConduitDeliverExperimentRegistered pins the hub.conduit_deliver entry:
 // a server-only alpha experiment, off by default, that names its dependency
 // on hub.conduit.
@@ -426,6 +464,15 @@ func TestConduitDeliverExperimentRegistered(t *testing.T) {
 	if !strings.Contains(e.Description, "Requires hub.conduit") {
 		t.Fatalf("description must name the hub.conduit dependency: %q", e.Description)
 	}
+	if !strings.Contains(e.Description, "server.broker.conduit_deliver_runtimes") {
+		t.Fatalf("description must name server.broker.conduit_deliver_runtimes: %q", e.Description)
+	}
+	if !strings.Contains(e.Description, "several hubs") {
+		t.Fatalf("description must note that brokers connected to several hubs use exec: %q", e.Description)
+	}
+	if strings.Contains(e.Description, "Docker and Kubernetes agents keep using exec") {
+		t.Fatalf("description still carries stale Phase A text: %q", e.Description)
+	}
 	if _, ok := Default().Lookup("hub.conduit"); !ok {
 		t.Fatal("hub.conduit, its dependency, is not registered")
 	}
@@ -436,7 +483,7 @@ func TestConduitDeliverExperimentRegistered(t *testing.T) {
 
 // TestArtifactsExperiment_Registered pins the hub.artifacts entry: it gates
 // both the web surfaces and the hub routes, so it needs both layers, and it
-// ships off.
+// ships on.
 func TestArtifactsExperiment_Registered(t *testing.T) {
 	exp, ok := Default().Lookup(Artifacts)
 	if !ok {
@@ -445,8 +492,8 @@ func TestArtifactsExperiment_Registered(t *testing.T) {
 	if exp.Name != "hub.artifacts" {
 		t.Errorf("Name = %q, want hub.artifacts", exp.Name)
 	}
-	if exp.Default {
-		t.Error("Default = true, want false")
+	if !exp.Default {
+		t.Error("Default = false, want true")
 	}
 	if !exp.HasLayer(LayerWeb) || !exp.HasLayer(LayerServer) {
 		t.Errorf("Layers = %v, want LayerWeb and LayerServer", exp.Layers)
@@ -456,40 +503,28 @@ func TestArtifactsExperiment_Registered(t *testing.T) {
 	}
 }
 
-func TestAuthorizationDecisionAuditV2_RegisteredDefaultOff(t *testing.T) {
-	entry, ok := Default().Lookup(AuthorizationDecisionAuditV2)
-	if !ok {
-		t.Errorf("compiled registry entry %q absent", AuthorizationDecisionAuditV2)
-		return
-	}
-	if entry.Default || len(entry.Layers) != 1 || entry.Layers[0] != LayerServer || entry.Stage != StageAlpha || entry.Issue != "ptone/scion#2379" || entry.Owner != "audit-update" || entry.ReviewBy != "2026-11-30" || entry.Title != "Authorization decision audit v2" || entry.Description != "Records authorization decisions in the existing project/agent audit domain to the configured structured logger, asynchronously; losses are counted, not retried." {
-		t.Errorf("default-off decision-audit metadata mismatch: %+v", entry)
-	}
-}
-
-// TestAgentDelegation_RegisteredDefaultOff pins hub.agent_delegation as a
-// server-layer experiment that is off unless an operator turns it on.
-func TestAgentDelegation_RegisteredDefaultOff(t *testing.T) {
+// TestAgentDelegation_RegisteredDefaultOn pins hub.agent_delegation as a
+// server-layer experiment that ships on by default.
+func TestAgentDelegation_RegisteredDefaultOn(t *testing.T) {
 	entry, ok := Default().Lookup(AgentDelegation)
 	if !ok {
 		t.Fatalf("compiled registry entry %q absent", AgentDelegation)
 	}
-	if entry.Name != "hub.agent_delegation" || entry.Default || len(entry.Layers) != 1 || entry.Layers[0] != LayerServer || entry.Stage != StageAlpha {
+	if entry.Name != "hub.agent_delegation" || !entry.Default || len(entry.Layers) != 1 || entry.Layers[0] != LayerServer || entry.Stage != StageAlpha {
 		t.Errorf("agent delegation experiment metadata mismatch: %+v", entry)
 	}
 }
 
-// TestFederationProjectVisitors_RegisteredDefaultOff pins
-// federation.project_visitors as an experiment that is off unless an
-// operator turns it on. It gates the web Visitors tab and admin switch and
-// the hub routes, so it needs both layers: GET /api/v1/experiments carries
-// only web-layer experiments.
-func TestFederationProjectVisitors_RegisteredDefaultOff(t *testing.T) {
+// TestFederationProjectVisitors_RegisteredDefaultOn pins
+// federation.project_visitors as an experiment that ships on by default. It
+// gates the web Visitors tab and admin switch and the hub routes, so it needs
+// both layers: GET /api/v1/experiments carries only web-layer experiments.
+func TestFederationProjectVisitors_RegisteredDefaultOn(t *testing.T) {
 	entry, ok := Default().Lookup(FederationProjectVisitors)
 	if !ok {
 		t.Fatalf("compiled registry entry %q absent", FederationProjectVisitors)
 	}
-	if entry.Name != "federation.project_visitors" || entry.Default || entry.Stage != StageAlpha || entry.Issue != "ptone/scion#4603" {
+	if entry.Name != "federation.project_visitors" || !entry.Default || entry.Stage != StageAlpha || entry.Issue != "ptone/scion#4603" {
 		t.Errorf("project visitors experiment metadata mismatch: %+v", entry)
 	}
 	if len(entry.Layers) != 2 || !entry.HasLayer(LayerWeb) || !entry.HasLayer(LayerServer) {
@@ -519,10 +554,54 @@ func TestAgentBadges_RegisteredDefaultOff(t *testing.T) {
 	}
 }
 
-// TestAttachmentArtifacts_RegisteredDefaultOff pins hub.attachment_artifacts
+// TestTerminalKeyBar_RegisteredDefaultOn pins web.terminal_key_bar
+// (ptone/scion#9338): a presentation-only web gate, so it has only the web
+// layer, and it ships on.
+func TestTerminalKeyBar_RegisteredDefaultOn(t *testing.T) {
+	entry, ok := Default().Lookup(TerminalKeyBar)
+	if !ok {
+		t.Fatalf("compiled registry entry %q absent", TerminalKeyBar)
+	}
+	if entry.Name != "web.terminal_key_bar" {
+		t.Errorf("Name = %q, want web.terminal_key_bar", entry.Name)
+	}
+	if !entry.Default {
+		t.Error("Default = false, want true")
+	}
+	if len(entry.Layers) != 1 || entry.Layers[0] != LayerWeb {
+		t.Errorf("Layers = %v, want exactly LayerWeb", entry.Layers)
+	}
+	if entry.Stage != StageAlpha || entry.Issue != "ptone/scion#9338" || entry.Owner != "web" || entry.ReviewBy != "2027-02-26" {
+		t.Errorf("terminal key bar experiment metadata mismatch: %+v", entry)
+	}
+}
+
+// TestAgentsColumnPicker_RegisteredDefaultOff pins web.agents_column_picker
+// (ptone/scion#9577): a presentation-only web gate, so it has only the web
+// layer, and it ships off.
+func TestAgentsColumnPicker_RegisteredDefaultOff(t *testing.T) {
+	entry, ok := Default().Lookup(AgentsColumnPicker)
+	if !ok {
+		t.Fatalf("compiled registry entry %q absent", AgentsColumnPicker)
+	}
+	if entry.Name != "web.agents_column_picker" {
+		t.Errorf("Name = %q, want web.agents_column_picker", entry.Name)
+	}
+	if entry.Default {
+		t.Error("Default = true, want false")
+	}
+	if len(entry.Layers) != 1 || entry.Layers[0] != LayerWeb {
+		t.Errorf("Layers = %v, want exactly LayerWeb", entry.Layers)
+	}
+	if entry.Stage != StageAlpha || entry.Issue != "ptone/scion#9577" || entry.Owner != "web" || entry.ReviewBy != "2027-02-27" {
+		t.Errorf("agents column picker experiment metadata mismatch: %+v", entry)
+	}
+}
+
+// TestAttachmentArtifacts_RegisteredDefaultOn pins hub.attachment_artifacts
 // (ptone/scion#4595): it gates the hub's attachment upload path and the web
-// surfaces of later phases, so it has both layers, and it ships off.
-func TestAttachmentArtifacts_RegisteredDefaultOff(t *testing.T) {
+// surfaces of later phases, so it has both layers, and it ships on.
+func TestAttachmentArtifacts_RegisteredDefaultOn(t *testing.T) {
 	entry, ok := Default().Lookup(AttachmentArtifacts)
 	if !ok {
 		t.Fatalf("compiled registry entry %q absent", AttachmentArtifacts)
@@ -530,8 +609,8 @@ func TestAttachmentArtifacts_RegisteredDefaultOff(t *testing.T) {
 	if entry.Name != "hub.attachment_artifacts" {
 		t.Errorf("Name = %q, want hub.attachment_artifacts", entry.Name)
 	}
-	if entry.Default {
-		t.Error("Default = true, want false")
+	if !entry.Default {
+		t.Error("Default = false, want true")
 	}
 	if len(entry.Layers) != 2 || !entry.HasLayer(LayerWeb) || !entry.HasLayer(LayerServer) {
 		t.Errorf("Layers = %v, want exactly LayerWeb and LayerServer", entry.Layers)
@@ -541,26 +620,35 @@ func TestAttachmentArtifacts_RegisteredDefaultOff(t *testing.T) {
 	}
 }
 
-// TestChatChoices_RegisteredDefaultOff pins web.chat_choices (design
-// native-chat choices v4, 4.12): the hub enforces it on sends, routes and
-// history and the web only toggles the cards, so it has both layers, and it
-// ships off.
-func TestChatChoices_RegisteredDefaultOff(t *testing.T) {
-	entry, ok := Default().Lookup(ChatChoices)
+// TestDecisions_RegisteredDefaultOn pins web.decisions (ptone/scion#7514,
+// ptone/scion#8223): the hub enforces it on sends, routes, history and the
+// bell, the web toggles cards, pages and settings, it ships on, and the two
+// retired names are in Retired().
+func TestDecisions_RegisteredDefaultOn(t *testing.T) {
+	reg := Default()
+	entry, ok := reg.Lookup(Decisions)
 	if !ok {
-		t.Fatalf("compiled registry entry %q absent", ChatChoices)
+		t.Fatalf("compiled registry entry %q absent", Decisions)
 	}
-	if entry.Name != "web.chat_choices" {
-		t.Errorf("Name = %q, want web.chat_choices", entry.Name)
+	if entry.Name != "web.decisions" {
+		t.Errorf("Name = %q, want web.decisions", entry.Name)
 	}
-	if entry.Default {
-		t.Error("Default = true, want false")
+	if !entry.Default {
+		t.Error("Default = false, want true")
 	}
 	if len(entry.Layers) != 2 || !entry.HasLayer(LayerWeb) || !entry.HasLayer(LayerServer) {
 		t.Errorf("Layers = %v, want exactly LayerWeb and LayerServer", entry.Layers)
 	}
-	if entry.Stage != StageAlpha || entry.Owner != "native-chat" || entry.Issue != "ptone/scion#7514" || entry.ReviewBy != "2027-02-05" {
-		t.Errorf("chat choices experiment metadata mismatch: %+v", entry)
+	if entry.Stage != StageAlpha || entry.Owner != "native-chat" || entry.Issue != "ptone/scion#7514" || entry.ReviewBy != "2027-02-13" {
+		t.Errorf("decisions experiment metadata mismatch: %+v", entry)
+	}
+	for _, retired := range []string{"web.chat_choices", "web.project_decisions"} {
+		if _, found := reg.Lookup(retired); found {
+			t.Errorf("retired experiment %q still active in Default()", retired)
+		}
+		if !reg.IsRetired(retired) {
+			t.Errorf("retired experiment %q missing from Default().IsRetired", retired)
+		}
 	}
 }
 
@@ -608,11 +696,11 @@ func TestAsyncAgentStartExperimentRegistered(t *testing.T) {
 	}
 }
 
-// TestAgentEditHeld_RegisteredDefaultOff pins hub.agent_edit_held
+// TestAgentEditHeld_RegisteredDefaultOn pins hub.agent_edit_held
 // (ptone/scion#3976): it changes what the hub does with config edits of a
 // running agent, so it has LayerServer, and the web UI mirrors it, so it has
-// LayerWeb; it ships off, separately from the Edit page experiment.
-func TestAgentEditHeld_RegisteredDefaultOff(t *testing.T) {
+// LayerWeb; it ships on.
+func TestAgentEditHeld_RegisteredDefaultOn(t *testing.T) {
 	entry, ok := Default().Lookup(AgentEditHeld)
 	if !ok {
 		t.Fatalf("compiled registry entry %q absent", AgentEditHeld)
@@ -620,8 +708,8 @@ func TestAgentEditHeld_RegisteredDefaultOff(t *testing.T) {
 	if entry.Name != "hub.agent_edit_held" {
 		t.Errorf("Name = %q, want hub.agent_edit_held", entry.Name)
 	}
-	if entry.Default {
-		t.Error("Default = true, want false")
+	if !entry.Default {
+		t.Error("Default = false, want true")
 	}
 	if len(entry.Layers) != 2 || !entry.HasLayer(LayerWeb) || !entry.HasLayer(LayerServer) {
 		t.Errorf("Layers = %v, want exactly LayerWeb and LayerServer", entry.Layers)
@@ -629,11 +717,14 @@ func TestAgentEditHeld_RegisteredDefaultOff(t *testing.T) {
 	if entry.Stage != StageAlpha || entry.Issue != "ptone/scion#3952" {
 		t.Errorf("held edits experiment metadata mismatch: %+v", entry)
 	}
+	if !strings.Contains(entry.Description, "secrets") || !strings.Contains(entry.Description, "all but secrets") {
+		t.Errorf("description must state that secrets edits stay pending even when the Runtime Broker re-renders at start (changedFields): %q", entry.Description)
+	}
 }
 
 // TestSecretRotationExperimentRegistered pins server.secret_rotation
 // (ptone/scion#1530): it gates hub startup with a keyring file only, so it
-// is server-layer only, and it ships off.
+// is server-layer only, and it ships on.
 func TestSecretRotationExperimentRegistered(t *testing.T) {
 	e, ok := Default().Lookup(SecretRotation)
 	if !ok {
@@ -642,8 +733,8 @@ func TestSecretRotationExperimentRegistered(t *testing.T) {
 	if SecretRotation != "server.secret_rotation" {
 		t.Fatalf("frozen name changed: %q", SecretRotation)
 	}
-	if e.Default {
-		t.Fatal("secret rotation must default to off")
+	if !e.Default {
+		t.Fatal("secret rotation must default to on")
 	}
 	if !e.HasLayer(LayerServer) || e.HasLayer(LayerWeb) {
 		t.Fatalf("must be a server-layer (only) experiment, got %v", e.Layers)
@@ -699,7 +790,7 @@ func TestImageTagVersionDefaultExperimentRegistered(t *testing.T) {
 
 // TestImageTagSettingExperimentRegistered pins hub.image_tag_setting
 // (ptone/scion#6625): the hub decides whether image_tag applies, so it is
-// server-layer only, and it ships off.
+// server-layer only, and it ships on.
 func TestImageTagSettingExperimentRegistered(t *testing.T) {
 	e, ok := Default().Lookup(ImageTagSetting)
 	if !ok {
@@ -708,13 +799,483 @@ func TestImageTagSettingExperimentRegistered(t *testing.T) {
 	if ImageTagSetting != "hub.image_tag_setting" {
 		t.Fatalf("frozen name changed: %q", ImageTagSetting)
 	}
-	if e.Default {
-		t.Fatal("the image tag setting must default to off")
+	if !e.Default {
+		t.Fatal("the image tag setting must default to on")
 	}
 	if !e.HasLayer(LayerServer) || e.HasLayer(LayerWeb) {
 		t.Fatalf("must be a server-layer (only) experiment, got %v", e.Layers)
 	}
 	if e.Issue != "ptone/scion#6625" || e.Stage != StageAlpha || e.Owner != "hub" {
 		t.Fatalf("unexpected registration: %+v", e)
+	}
+}
+
+// TestReincarnateHarnessSwitchExperimentRegistered pins
+// hub.reincarnate_harness_switch (ptone/scion#7757): the hub handler is the
+// only gate, so it is server-layer only, and it ships on.
+func TestReincarnateHarnessSwitchExperimentRegistered(t *testing.T) {
+	e, ok := Default().Lookup(ReincarnateHarnessSwitch)
+	if !ok {
+		t.Fatalf("%s is not registered", ReincarnateHarnessSwitch)
+	}
+	if ReincarnateHarnessSwitch != "hub.reincarnate_harness_switch" {
+		t.Fatalf("frozen name changed: %q", ReincarnateHarnessSwitch)
+	}
+	if !e.Default {
+		t.Fatal("the reincarnate harness switch must default to on")
+	}
+	if !e.HasLayer(LayerServer) || e.HasLayer(LayerWeb) {
+		t.Fatalf("must be a server-layer (only) experiment, got %v", e.Layers)
+	}
+	if e.Issue != "ptone/scion#7757" || e.Stage != StageAlpha {
+		t.Fatalf("unexpected registration: %+v", e)
+	}
+	if strings.Contains(e.Description, "docker, podman") {
+		t.Fatalf("Description still hard-codes the Phase 1 local runtime list: %q", e.Description)
+	}
+	if !strings.Contains(e.Description, "Runtime Broker advertises") {
+		t.Fatalf("Description should refer to the runtimes the Runtime Broker advertises: %q", e.Description)
+	}
+}
+
+// TestExecSchedulesExperimentRegistered pins the hub.exec_schedules entry
+// (design D8): an alpha experiment, off by default, with both server and web
+// layers (so GET /api/v1/experiments carries it to the web authoring gate),
+// that names its dependency on hub.conduit and covers one-shot and recurring
+// exec schedules.
+func TestExecSchedulesExperimentRegistered(t *testing.T) {
+	e, ok := Default().Lookup(ExecSchedules)
+	if !ok {
+		t.Fatalf("%s is not registered", ExecSchedules)
+	}
+	if ExecSchedules != "hub.exec_schedules" {
+		t.Fatalf("frozen name changed: %q", ExecSchedules)
+	}
+	if e.Default {
+		t.Fatal("hub.exec_schedules must default to off")
+	}
+	if e.Stage != StageAlpha {
+		t.Fatalf("must be alpha, got %q", e.Stage)
+	}
+	if len(e.Layers) != 2 || !e.HasLayer(LayerServer) || !e.HasLayer(LayerWeb) {
+		t.Fatalf("must gate both server and web layers, got %v", e.Layers)
+	}
+	if !strings.Contains(e.Description, "Requires hub.conduit") {
+		t.Fatalf("description must name the hub.conduit dependency: %q", e.Description)
+	}
+	if strings.Contains(e.Description, "One-shot exec events only") {
+		t.Fatalf("description must cover one-shot and recurring exec, got: %q", e.Description)
+	}
+}
+
+// TestCommandRequestsExperimentRegistered pins the hub.command_requests entry
+// (ptone/scion#9278, design §7): alpha, off by default, server and web layers,
+// owned by @ptone, review by 2027-03-31, documenting its dependencies on
+// hub.exec_containers and hub.conduit.
+func TestCommandRequestsExperimentRegistered(t *testing.T) {
+	e, ok := Default().Lookup(CommandRequests)
+	if !ok {
+		t.Fatalf("%s is not registered", CommandRequests)
+	}
+	if CommandRequests != "hub.command_requests" {
+		t.Fatalf("frozen name changed: %q", CommandRequests)
+	}
+	if e.Default {
+		t.Fatal("hub.command_requests must default to off")
+	}
+	if e.Stage != StageAlpha {
+		t.Fatalf("must be alpha, got %q", e.Stage)
+	}
+	if len(e.Layers) != 2 || !e.HasLayer(LayerServer) || !e.HasLayer(LayerWeb) {
+		t.Fatalf("must gate both server and web layers, got %v", e.Layers)
+	}
+	if e.Issue != "ptone/scion#9278" {
+		t.Fatalf("issue = %q, want ptone/scion#9278", e.Issue)
+	}
+	if e.Owner != "@ptone" {
+		t.Fatalf("owner = %q, want @ptone", e.Owner)
+	}
+	if e.ReviewBy != "2027-03-31" {
+		t.Fatalf("review_by = %q, want 2027-03-31", e.ReviewBy)
+	}
+	if !strings.Contains(e.Description, "hub.exec_containers") || !strings.Contains(e.Description, "hub.conduit") {
+		t.Fatalf("description must name hub.exec_containers and hub.conduit dependencies: %q", e.Description)
+	}
+}
+
+// TestSystemOneExperimentRegistered pins hub.system_one (ptone/scion#8044):
+// server+web layers and ships off by default.
+func TestSystemOneExperimentRegistered(t *testing.T) {
+	e, ok := Default().Lookup(SystemOne)
+	if !ok {
+		t.Fatalf("%s is not registered", SystemOne)
+	}
+	if SystemOne != "hub.system_one" {
+		t.Fatalf("frozen name changed: %q", SystemOne)
+	}
+	if e.Default {
+		t.Fatal("hub.system_one must default to off")
+	}
+	if !e.HasLayer(LayerServer) || !e.HasLayer(LayerWeb) {
+		t.Fatalf("must have both LayerServer and LayerWeb, got %v", e.Layers)
+	}
+	if e.Issue != "ptone/scion#8044" || e.Stage != StageAlpha || e.Owner != "system-one" {
+		t.Fatalf("unexpected registration: %+v", e)
+	}
+}
+
+// TestSystemOneEvaluateExperimentRegistered pins hub.system_one_evaluate
+// (ptone/scion#10138): server-only layer, alpha, default off, requiring
+// hub.system_one.
+func TestSystemOneEvaluateExperimentRegistered(t *testing.T) {
+	e, ok := Default().Lookup(SystemOneEvaluate)
+	if !ok {
+		t.Fatalf("%s is not registered", SystemOneEvaluate)
+	}
+	if SystemOneEvaluate != "hub.system_one_evaluate" {
+		t.Fatalf("frozen name changed: %q", SystemOneEvaluate)
+	}
+	if e.Default {
+		t.Fatal("hub.system_one_evaluate must default to off")
+	}
+	if !e.HasLayer(LayerServer) || e.HasLayer(LayerWeb) {
+		t.Fatalf("must have only LayerServer, got %v", e.Layers)
+	}
+	if e.Issue != "ptone/scion#10138" || e.Stage != StageAlpha || e.Owner != "system-one" {
+		t.Fatalf("unexpected registration: %+v", e)
+	}
+}
+
+// TestGitHubTriggersExperimentRegistered pins hub.github_triggers
+// (ptone/scion#836, Stage 3 §8.2): server+web layers, alpha, default off,
+// naming its requirement on hub.triggers.
+func TestGitHubTriggersExperimentRegistered(t *testing.T) {
+	e, ok := Default().Lookup(GitHubTriggers)
+	if !ok {
+		t.Fatalf("%s is not registered", GitHubTriggers)
+	}
+	if GitHubTriggers != "hub.github_triggers" {
+		t.Fatalf("frozen name changed: %q", GitHubTriggers)
+	}
+	if e.Default {
+		t.Fatal("hub.github_triggers must default to off")
+	}
+	if !e.HasLayer(LayerServer) || !e.HasLayer(LayerWeb) {
+		t.Fatalf("must have both LayerServer and LayerWeb, got %v", e.Layers)
+	}
+	if e.Title != "GitHub App events as triggers" || e.Issue != "ptone/scion#836" || e.Stage != StageAlpha || e.Owner != "triggers" || e.ReviewBy != "2027-05-31" {
+		t.Fatalf("unexpected registration: %+v", e)
+	}
+	if !strings.Contains(e.Description, "hub.triggers") {
+		t.Fatalf("description must name the requirement on hub.triggers: %q", e.Description)
+	}
+}
+
+// TestJiraIntegrationExperimentRegistered pins hub.jira_integration
+// (ptone/scion#10054): server+web layers, alpha, default off.
+func TestJiraIntegrationExperimentRegistered(t *testing.T) {
+	e, ok := Default().Lookup(JiraIntegration)
+	if !ok {
+		t.Fatalf("%s is not registered", JiraIntegration)
+	}
+	if JiraIntegration != "hub.jira_integration" {
+		t.Fatalf("frozen name changed: %q", JiraIntegration)
+	}
+	if e.Default {
+		t.Fatal("hub.jira_integration must default to off")
+	}
+	if !e.HasLayer(LayerServer) || !e.HasLayer(LayerWeb) {
+		t.Fatalf("must have both LayerServer and LayerWeb, got %v", e.Layers)
+	}
+	if e.Title != "Jira Cloud integration" || e.Issue != "ptone/scion#10054" || e.Stage != StageAlpha || e.Owner != "integrations" || e.ReviewBy != "2027-05-31" {
+		t.Fatalf("unexpected registration: %+v", e)
+	}
+}
+
+// TestJiraTriggersExperimentRegistered pins hub.jira_triggers
+// (ptone/scion#10055): server+web layers, alpha, default off, names hub.triggers
+// and hub.jira_integration requirements.
+func TestJiraTriggersExperimentRegistered(t *testing.T) {
+	e, ok := Default().Lookup(JiraTriggers)
+	if !ok {
+		t.Fatalf("%s is not registered", JiraTriggers)
+	}
+	if JiraTriggers != "hub.jira_triggers" {
+		t.Fatalf("frozen name changed: %q", JiraTriggers)
+	}
+	if e.Default {
+		t.Fatal("hub.jira_triggers must default to off")
+	}
+	if !e.HasLayer(LayerServer) || !e.HasLayer(LayerWeb) {
+		t.Fatalf("must have both LayerServer and LayerWeb, got %v", e.Layers)
+	}
+	if e.Title != "Jira Cloud events as triggers" || e.Issue != "ptone/scion#10055" || e.Stage != StageAlpha || e.Owner != "integrations" || e.ReviewBy != "2027-05-31" {
+		t.Fatalf("unexpected registration: %+v", e)
+	}
+	if !strings.Contains(e.Description, "hub.triggers") || !strings.Contains(e.Description, "hub.jira_integration") {
+		t.Fatalf("description must name requirements on hub.triggers and hub.jira_integration: %q", e.Description)
+	}
+}
+
+// TestSCIMProvisioningExperimentRegistered pins hub.scim_provisioning
+// (GoogleCloudPlatform/scion#6159): server+web layers, alpha, default off.
+func TestSCIMProvisioningExperimentRegistered(t *testing.T) {
+	e, ok := Default().Lookup(SCIMProvisioning)
+	if !ok {
+		t.Fatalf("%s is not registered", SCIMProvisioning)
+	}
+	if SCIMProvisioning != "hub.scim_provisioning" {
+		t.Fatalf("frozen name changed: %q", SCIMProvisioning)
+	}
+	if e.Default {
+		t.Fatal("hub.scim_provisioning must default to off")
+	}
+	if !e.HasLayer(LayerServer) || !e.HasLayer(LayerWeb) {
+		t.Fatalf("must have both LayerServer and LayerWeb, got %v", e.Layers)
+	}
+	if e.Title != "SCIM 2.0 provisioning" || e.Issue != "GoogleCloudPlatform/scion#6159" || e.Stage != StageAlpha || e.Owner != "identity" || e.ReviewBy != "2027-06-01" {
+		t.Fatalf("unexpected registration: %+v", e)
+	}
+}
+
+// TestTriggersExperimentRegistered pins hub.triggers (ptone/scion#7961):
+// default-off alpha experiment gating both server routes/workers and web UI.
+func TestTriggersExperimentRegistered(t *testing.T) {
+	e, ok := Default().Lookup(Triggers)
+	if !ok {
+		t.Fatalf("%s is not registered", Triggers)
+	}
+	if Triggers != "hub.triggers" {
+		t.Fatalf("frozen name changed: %q", Triggers)
+	}
+	if e.Default {
+		t.Fatal("hub.triggers must default to off")
+	}
+	if !e.HasLayer(LayerServer) || !e.HasLayer(LayerWeb) {
+		t.Fatalf("must have both LayerServer and LayerWeb, got %v", e.Layers)
+	}
+	if e.Issue != "ptone/scion#7961" || e.Stage != StageAlpha || e.Owner != "triggers" || e.ReviewBy != "2027-05-31" {
+		t.Fatalf("unexpected registration: %+v", e)
+	}
+}
+
+// TestTriggerFireReclaimExperimentRegistered pins hub.trigger_fire_reclaim (ptone/scion#10607):
+// server-layer only, alpha, default off, and names its requirement on hub.triggers.
+func TestTriggerFireReclaimExperimentRegistered(t *testing.T) {
+	e, ok := Default().Lookup("hub.trigger_fire_reclaim")
+	if !ok {
+		t.Fatal("hub.trigger_fire_reclaim is not registered")
+	}
+	if e.Default {
+		t.Fatal("hub.trigger_fire_reclaim must default to off")
+	}
+	if len(e.Layers) != 1 || e.Layers[0] != LayerServer {
+		t.Fatalf("hub.trigger_fire_reclaim must be server-layer only, got %v", e.Layers)
+	}
+	if !strings.Contains(e.Description, "hub.triggers") {
+		t.Fatalf("description must name hub.triggers: %q", e.Description)
+	}
+}
+
+// TestMessagePoliciesExperimentRegistered pins hub.message_policies
+// (ptone/scion#8047): server+web layers and ships off by default.
+func TestMessagePoliciesExperimentRegistered(t *testing.T) {
+	e, ok := Default().Lookup(MessagePolicies)
+	if !ok {
+		t.Fatalf("%s is not registered", MessagePolicies)
+	}
+	if MessagePolicies != "hub.message_policies" {
+		t.Fatalf("frozen name changed: %q", MessagePolicies)
+	}
+	if e.Default {
+		t.Fatal("hub.message_policies must default to off")
+	}
+	if !e.HasLayer(LayerServer) || !e.HasLayer(LayerWeb) {
+		t.Fatalf("must have both LayerServer and LayerWeb, got %v", e.Layers)
+	}
+	if e.Issue != "ptone/scion#8047" || e.Stage != StageAlpha || e.Owner != "system-one" {
+		t.Fatalf("unexpected registration: %+v", e)
+	}
+}
+
+// TestEffectivePermissionsExperimentRegistered pins hub.effective_permissions
+// (ptone/scion#8439, D6): server+web layers, alpha, default on, owned by authz.
+func TestEffectivePermissionsExperimentRegistered(t *testing.T) {
+	e, ok := Default().Lookup(EffectivePermissions)
+	if !ok {
+		t.Fatalf("%s is not registered", EffectivePermissions)
+	}
+	if EffectivePermissions != "hub.effective_permissions" {
+		t.Fatalf("frozen name changed: %q", EffectivePermissions)
+	}
+	if !e.Default {
+		t.Fatal("hub.effective_permissions must default to on")
+	}
+	if !e.HasLayer(LayerServer) || !e.HasLayer(LayerWeb) {
+		t.Fatalf("must have both LayerServer and LayerWeb, got %v", e.Layers)
+	}
+	if e.Issue != "ptone/scion#8439" || e.Stage != StageAlpha || e.Owner != "authz" {
+		t.Fatalf("unexpected registration: %+v", e)
+	}
+}
+
+// TestCustomDefaultUserRoleExperimentRegistered pins hub.custom_default_user_role
+// (ptone/scion#8288): server+web layers, alpha, default off, owned by auth.
+func TestCustomDefaultUserRoleExperimentRegistered(t *testing.T) {
+	e, ok := Default().Lookup(CustomDefaultUserRole)
+	if !ok {
+		t.Fatalf("%s is not registered", CustomDefaultUserRole)
+	}
+	if CustomDefaultUserRole != "hub.custom_default_user_role" {
+		t.Fatalf("frozen name changed: %q", CustomDefaultUserRole)
+	}
+	if e.Default {
+		t.Fatal("hub.custom_default_user_role must default to off")
+	}
+	if !e.HasLayer(LayerServer) || !e.HasLayer(LayerWeb) {
+		t.Fatalf("must have both LayerServer and LayerWeb, got %v", e.Layers)
+	}
+	if e.Issue != "ptone/scion#8288" || e.Stage != StageAlpha || e.Owner != "auth" {
+		t.Fatalf("unexpected registration: %+v", e)
+	}
+}
+
+// TestAgentSecretsExperimentRegistered pins hub.agent_secrets
+// (ptone/scion#8742): server+web layers, alpha, default off, owned by auth.
+func TestAgentSecretsExperimentRegistered(t *testing.T) {
+	e, ok := Default().Lookup(AgentSecrets)
+	if !ok {
+		t.Fatalf("%s is not registered", AgentSecrets)
+	}
+	if AgentSecrets != "hub.agent_secrets" {
+		t.Fatalf("frozen name changed: %q", AgentSecrets)
+	}
+	if e.Default {
+		t.Fatal("hub.agent_secrets must default to off")
+	}
+	if !e.HasLayer(LayerServer) || !e.HasLayer(LayerWeb) {
+		t.Fatalf("must have both LayerServer and LayerWeb, got %v", e.Layers)
+	}
+	if e.Issue != "ptone/scion#8742" || e.Stage != StageAlpha || e.Owner != "auth" {
+		t.Fatalf("unexpected registration: %+v", e)
+	}
+}
+
+// TestTemplateDriftWarningExperimentRegistered pins hub.template_drift_warning
+// (ptone/scion#8495): server-only layer, alpha, default on, owned by templates.
+func TestTemplateDriftWarningExperimentRegistered(t *testing.T) {
+	e, ok := Default().Lookup(TemplateDriftWarning)
+	if !ok {
+		t.Fatalf("%s is not registered", TemplateDriftWarning)
+	}
+	if TemplateDriftWarning != "hub.template_drift_warning" {
+		t.Fatalf("frozen name changed: %q", TemplateDriftWarning)
+	}
+	if !e.Default {
+		t.Fatal("hub.template_drift_warning must default to on")
+	}
+	if len(e.Layers) != 1 || !e.HasLayer(LayerServer) {
+		t.Fatalf("must be a server-only experiment, got %v", e.Layers)
+	}
+	if e.Issue != "ptone/scion#8495" || e.Stage != StageAlpha || e.Owner != "templates" {
+		t.Fatalf("unexpected registration: %+v", e)
+	}
+}
+
+// TestTokenomicsExperimentsRegistered pins the three tokenomics experiments
+// (ptone/scion#9141, ptone/scion#9230): server+web layers, alpha, default off,
+// owned by tokenomics.
+func TestTokenomicsExperimentsRegistered(t *testing.T) {
+	tests := []struct {
+		constant string
+		wantName string
+	}{
+		{TokenomicsUsageLedger, "tokenomics.usage_ledger"},
+		{TokenomicsTokenBudgets, "tokenomics.token_budgets"},
+		{TokenomicsTrajectoryCapture, "tokenomics.trajectory_capture"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.wantName, func(t *testing.T) {
+			if tt.constant != tt.wantName {
+				t.Fatalf("frozen name changed: got %q, want %q", tt.constant, tt.wantName)
+			}
+			e, ok := Default().Lookup(tt.constant)
+			if !ok {
+				t.Fatalf("%s is not registered", tt.constant)
+			}
+			if e.Default {
+				t.Fatalf("%s must default to off", tt.constant)
+			}
+			if len(e.Layers) != 2 || !e.HasLayer(LayerServer) || !e.HasLayer(LayerWeb) {
+				t.Fatalf("%s must have both LayerServer and LayerWeb, got %v", tt.constant, e.Layers)
+			}
+			if e.Stage != StageAlpha || e.Issue != "ptone/scion#9141" || e.Owner != "tokenomics" {
+				t.Fatalf("unexpected registration for %s: %+v", tt.constant, e)
+			}
+		})
+	}
+}
+
+// TestTokenomicsAnalyticsExportExperimentRegistered pins tokenomics.analytics_export
+// (ptone/scion#9262): server-only, alpha, default off, owned by tokenomics.
+func TestTokenomicsAnalyticsExportExperimentRegistered(t *testing.T) {
+	if TokenomicsAnalyticsExport != "tokenomics.analytics_export" {
+		t.Fatalf("frozen name changed: got %q, want %q", TokenomicsAnalyticsExport, "tokenomics.analytics_export")
+	}
+	e, ok := Default().Lookup(TokenomicsAnalyticsExport)
+	if !ok {
+		t.Fatalf("%s is not registered", TokenomicsAnalyticsExport)
+	}
+	if e.Default {
+		t.Fatalf("%s must default to off", TokenomicsAnalyticsExport)
+	}
+	if len(e.Layers) != 1 || !e.HasLayer(LayerServer) {
+		t.Fatalf("%s must be server-only, got %v", TokenomicsAnalyticsExport, e.Layers)
+	}
+	if e.Stage != StageAlpha || e.Issue != "ptone/scion#9262" || e.Owner != "tokenomics" {
+		t.Fatalf("unexpected registration for %s: %+v", TokenomicsAnalyticsExport, e)
+	}
+}
+
+// TestTokenomicsCloudLoggingUsageForwarderExperimentRegistered pins
+// tokenomics.cloud_logging_usage_forwarder (ptone/scion#9262): server-only,
+// alpha, default off, owned by tokenomics.
+func TestTokenomicsCloudLoggingUsageForwarderExperimentRegistered(t *testing.T) {
+	if TokenomicsCloudLoggingUsageForwarder != "tokenomics.cloud_logging_usage_forwarder" {
+		t.Fatalf("frozen name changed: got %q, want %q", TokenomicsCloudLoggingUsageForwarder, "tokenomics.cloud_logging_usage_forwarder")
+	}
+	e, ok := Default().Lookup(TokenomicsCloudLoggingUsageForwarder)
+	if !ok {
+		t.Fatalf("%s is not registered", TokenomicsCloudLoggingUsageForwarder)
+	}
+	if e.Default {
+		t.Fatalf("%s must default to off", TokenomicsCloudLoggingUsageForwarder)
+	}
+	if len(e.Layers) != 1 || !e.HasLayer(LayerServer) {
+		t.Fatalf("%s must be server-only, got %v", TokenomicsCloudLoggingUsageForwarder, e.Layers)
+	}
+	if e.Stage != StageAlpha || e.Issue != "ptone/scion#9262" || e.Owner != "tokenomics" {
+		t.Fatalf("unexpected registration for %s: %+v", TokenomicsCloudLoggingUsageForwarder, e)
+	}
+}
+
+// TestTokenomicsPricingExperimentRegistered pins tokenomics.pricing
+// (ptone/scion#9266): server+web layers, alpha, default off, owned by tokenomics.
+func TestTokenomicsPricingExperimentRegistered(t *testing.T) {
+	if TokenomicsPricing != "tokenomics.pricing" {
+		t.Fatalf("frozen name changed: got %q, want %q", TokenomicsPricing, "tokenomics.pricing")
+	}
+	e, ok := Default().Lookup(TokenomicsPricing)
+	if !ok {
+		t.Fatalf("%s is not registered", TokenomicsPricing)
+	}
+	if e.Default {
+		t.Fatalf("%s must default to off", TokenomicsPricing)
+	}
+	if len(e.Layers) != 2 || !e.HasLayer(LayerServer) || !e.HasLayer(LayerWeb) {
+		t.Fatalf("%s must have both LayerServer and LayerWeb, got %v", TokenomicsPricing, e.Layers)
+	}
+	if e.Stage != StageAlpha || e.Issue != "ptone/scion#9266" || e.Owner != "tokenomics" {
+		t.Fatalf("unexpected registration for %s: %+v", TokenomicsPricing, e)
 	}
 }

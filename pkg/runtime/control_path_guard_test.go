@@ -69,16 +69,31 @@ func TestBuildCommonRunArgs_RefusesVolumesReachingControlPaths(t *testing.T) {
 	if err := os.Symlink(global, link); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
+	dockerDir := filepath.Join(home, ".docker")
+	dockerSock := filepath.Join(dockerDir, "run", "docker.sock")
+	if err := os.MkdirAll(filepath.Dir(dockerSock), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dockerSock, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dockerConfig := filepath.Join(dockerDir, "config.json")
+	if err := os.WriteFile(dockerConfig, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for name, src := range map[string]string{
-		"global dir":        global,
-		"home":              home,
-		"home via tilde":    "~",
-		"credentials file":  filepath.Join(global, "broker-credentials.json"),
-		"settings file":     filepath.Join(global, "settings.yaml"),
-		"templates (floor)": filepath.Join(global, "templates"),
-		"bare project dir":  filepath.Join(global, "projects", "p"),
-		"symlink to global": link,
-		"relative path":     "./data",
+		"global dir":            global,
+		"home":                  home,
+		"home via tilde":        "~",
+		"credentials file":      filepath.Join(global, "broker-credentials.json"),
+		"settings file":         filepath.Join(global, "settings.yaml"),
+		"templates (floor)":     filepath.Join(global, "templates"),
+		"bare project dir":      filepath.Join(global, "projects", "p"),
+		"symlink to global":     link,
+		"relative path":         "./data",
+		"home docker socket":    dockerSock,
+		"home docker dir":       dockerDir,
+		"home docker via tilde": "~/.docker",
 	} {
 		for _, ro := range []bool{false, true} {
 			t.Run(name, func(t *testing.T) {
@@ -88,6 +103,10 @@ func TestBuildCommonRunArgs_RefusesVolumesReachingControlPaths(t *testing.T) {
 				}
 			})
 		}
+	}
+	// Mounting ~/.docker/config.json directly as a file remains allowed.
+	if _, err := buildCommonRunArgs(controlPathRunConfig(api.VolumeMount{Source: dockerConfig, Target: "/home/scion/.docker/config.json", ReadOnly: true})); err != nil {
+		t.Fatalf("mounting ~/.docker/config.json should be allowed, got: %v", err)
 	}
 }
 
@@ -434,12 +453,19 @@ func TestCheckVolumeSources(t *testing.T) {
 		{Source: outside, Target: "/a"},
 		{Source: "cachevol", Target: "/b"},
 		{Type: "gcs", Bucket: "b", Target: "/c"},
-		{Type: "gke-shared-volume", VolumeName: "v", Target: "/d"},
 		// The workspace is judged where it is decided, not here.
 		{Source: filepath.Join(global, "projects", "p"), Target: "/workspace"},
 	}
 	if err := CheckVolumeSources(ok); err != nil {
 		t.Fatalf("clean volumes: %v", err)
+	}
+	// gke-shared-volume is refused on bind runtimes (default), allowed on kubernetes.
+	gkeVol := []api.VolumeMount{{Type: "gke-shared-volume", VolumeName: "v", Target: "/d"}}
+	if err := CheckVolumeSources(gkeVol); !errors.Is(err, ErrUnsupportedVolumeType) {
+		t.Fatalf("gke-shared-volume on default bind runtime: err = %v, want ErrUnsupportedVolumeType", err)
+	}
+	if err := CheckVolumeSourcesForRuntime(gkeVol, "kubernetes"); err != nil {
+		t.Fatalf("gke-shared-volume on kubernetes: %v", err)
 	}
 	for _, v := range []api.VolumeMount{
 		{Source: filepath.Join(global, "projects", "p"), Target: "/mnt/p"},
@@ -553,5 +579,58 @@ func TestVerifyRunningContainerBinds_ControlPathRefusedBeforeExistence(t *testin
 		Reported: []BindMount{{Source: filepath.Join(global, "hub-credentials", "absent"), Destination: "/x"}}}
 	if err := VerifyRunningContainerBinds(ib); !errors.Is(err, brokercontrol.ErrControlPathMount) {
 		t.Fatalf("err = %v, want ErrControlPathMount", err)
+	}
+}
+
+// TestExpandVolumeEnv_GitHubTokenInstallationOnly verifies R1: when
+// RunConfig.GitHubTokenInstallationOnly is set, ${VAR} expansion in both
+// volume sources and volume targets refuses blocked GitHub token env keys so
+// broker host tokens never leak into agent-visible mount paths.
+func TestExpandVolumeEnv_GitHubTokenInstallationOnly(t *testing.T) {
+	_, _, outside := controlPathFixture(t)
+	t.Setenv("GITHUB_TOKEN", "ghp_vol_secret_1")
+	t.Setenv("GH_TOKEN", "ghp_vol_secret_2")
+	t.Setenv("SAFE_VOL_SEG", "safe-seg")
+
+	vol := api.VolumeMount{
+		Source: filepath.Join(outside, "${GITHUB_TOKEN}", "${SAFE_VOL_SEG}"),
+		Target: "/mnt/${GH_TOKEN}/${SAFE_VOL_SEG}",
+	}
+
+	argsInst, err := buildCommonRunArgs(RunConfig{
+		Name:                        "inst-vol",
+		Image:                       "test-image",
+		UnixUsername:                "scion",
+		Harness:                     &harness.Generic{},
+		GitHubTokenInstallationOnly: true,
+		Volumes:                     []api.VolumeMount{vol},
+	})
+	if err != nil {
+		t.Fatalf("buildCommonRunArgs(installation-only) failed: %v", err)
+	}
+	joinedInst := strings.Join(argsInst, " ")
+	for _, secretVal := range []string{"ghp_vol_secret_1", "ghp_vol_secret_2"} {
+		if strings.Contains(joinedInst, secretVal) {
+			t.Errorf("installation-only run args leaked host GitHub token %q in volume mount: %s", secretVal, joinedInst)
+		}
+	}
+	if !strings.Contains(joinedInst, "safe-seg") {
+		t.Errorf("expected non-blocked SAFE_VOL_SEG to expand in volume path: %s", joinedInst)
+	}
+
+	// Non-installation control: ordinary expansion still works.
+	argsNormal, err := buildCommonRunArgs(RunConfig{
+		Name:         "norm-vol",
+		Image:        "test-image",
+		UnixUsername: "scion",
+		Harness:      &harness.Generic{},
+		Volumes:      []api.VolumeMount{vol},
+	})
+	if err != nil {
+		t.Fatalf("buildCommonRunArgs(normal) failed: %v", err)
+	}
+	joinedNormal := strings.Join(argsNormal, " ")
+	if !strings.Contains(joinedNormal, "ghp_vol_secret_2") {
+		t.Errorf("expected non-installation volume target to expand GH_TOKEN: %s", joinedNormal)
 	}
 }

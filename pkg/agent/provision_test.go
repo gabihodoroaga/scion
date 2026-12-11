@@ -19,10 +19,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -147,7 +149,9 @@ harness_configs:
 		}
 	}
 
-	// Verify it was persisted to scion-agent.json
+	// Verify settings harness-config env and template env are NOT persisted to
+	// scion-agent.json (they are resolved per-start from live settings and
+	// templates instead of being frozen at provision time).
 	agentScionJSON := filepath.Join(projectScionDir, "agents", agentName, "scion-agent.json")
 	data, err := os.ReadFile(agentScionJSON)
 	if err != nil {
@@ -160,9 +164,9 @@ harness_configs:
 		t.Fatal(err)
 	}
 
-	for k, v := range expectedEnv {
-		if persistedCfg.Env[k] != v {
-			t.Errorf("persisted: expected env[%s] = %q, got %q", k, v, persistedCfg.Env[k])
+	for k := range expectedEnv {
+		if v, ok := persistedCfg.Env[k]; ok {
+			t.Errorf("persisted: settings harness-config env %s=%q must not be persisted in scion-agent.json", k, v)
 		}
 	}
 	if v, ok := persistedCfg.Env["TPL_VAR"]; ok {
@@ -1480,6 +1484,103 @@ func TestGetAgentGitClone_StartPreservesExistingWorkspace(t *testing.T) {
 	}
 }
 
+func TestGetAgentGitClone_WorkspaceReadErrorFailsClosed(t *testing.T) {
+	setup := func(t *testing.T) (string, string, context.Context) {
+		t.Helper()
+		tmpDir := t.TempDir()
+
+		oldWd, _ := os.Getwd()
+		_ = os.Chdir(tmpDir)
+		t.Cleanup(func() { _ = os.Chdir(oldWd) })
+
+		t.Setenv("HOME", tmpDir)
+
+		globalScionDir := filepath.Join(tmpDir, ".scion")
+		_ = os.MkdirAll(filepath.Join(globalScionDir, "templates"), 0755)
+		seedTestHarnessConfig(t, globalScionDir, "claude", "claude")
+		tplDir := filepath.Join(globalScionDir, "templates", "claude")
+		_ = os.MkdirAll(tplDir, 0755)
+		_ = os.WriteFile(filepath.Join(tplDir, "scion-agent.json"), []byte(`{"default_harness_config":"claude"}`), 0644)
+
+		projectDir := filepath.Join(tmpDir, "project")
+		projectScionDir := filepath.Join(projectDir, ".scion")
+		_ = os.MkdirAll(projectScionDir, 0755)
+
+		agentDir := filepath.Join(projectScionDir, "agents", "reused-agent")
+		agentHome := filepath.Join(agentDir, "home")
+		_ = os.MkdirAll(agentHome, 0755)
+		_ = os.WriteFile(filepath.Join(agentDir, "scion-agent.json"),
+			[]byte(`{"harness":"claude","default_harness_config":"claude"}`), 0644)
+
+		gitClone := &api.GitCloneConfig{
+			URL:    "https://github.com/example/repo.git",
+			Branch: "main",
+			Depth:  intPtr(1),
+		}
+		ctx := api.ContextWithFreshProvision(api.ContextWithGitClone(context.Background(), gitClone))
+		return projectScionDir, filepath.Join(agentDir, "workspace"), ctx
+	}
+
+	t.Run("unreadable workspace directory", func(t *testing.T) {
+		if goruntime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("needs a non-root unix user")
+		}
+		projectScionDir, agentWorkspace, ctx := setup(t)
+		if err := os.MkdirAll(agentWorkspace, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(agentWorkspace, "stale.txt"), []byte("stale"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(agentWorkspace, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(agentWorkspace, 0o755) })
+
+		_, _, _, _, err := GetAgent(ctx, "reused-agent", "claude", "", "", projectScionDir, "", "", "", "")
+		if err == nil {
+			t.Fatal("expected GetAgent to fail when workspace directory is unreadable")
+		}
+		if !errors.Is(err, fs.ErrPermission) {
+			t.Errorf("expected fs.ErrPermission, got: %v", err)
+		}
+	})
+
+	t.Run("workspace path is a regular file", func(t *testing.T) {
+		projectScionDir, agentWorkspace, ctx := setup(t)
+		const origContent = "not a directory"
+		if err := os.WriteFile(agentWorkspace, []byte(origContent), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		_, _, _, _, err := GetAgent(ctx, "reused-agent", "claude", "", "", projectScionDir, "", "", "", "")
+		if err == nil {
+			t.Fatal("expected GetAgent to fail when workspace path is a regular file")
+		}
+		if errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("expected non-ErrNotExist error, got: %v", err)
+		}
+		got, readErr := os.ReadFile(agentWorkspace)
+		if readErr != nil || string(got) != origContent {
+			t.Errorf("file at workspace path was modified: content=%q err=%v", got, readErr)
+		}
+	})
+
+	t.Run("missing workspace directory leaves agentWorkspace empty and skips check", func(t *testing.T) {
+		projectScionDir, _, ctx := setup(t)
+		// Do not create agentWorkspace: in a non-git project, GetAgent clears
+		// agentWorkspace to "" before reaching the fresh-provision git-clone
+		// emptiness check, which must skip cleanly without error.
+		_, _, wsPath, _, err := GetAgent(ctx, "reused-agent", "claude", "", "", projectScionDir, "", "", "", "")
+		if err != nil {
+			t.Fatalf("GetAgent failed for empty workspace path: %v", err)
+		}
+		if wsPath != "" {
+			t.Errorf("wsPath = %q, want empty string", wsPath)
+		}
+	})
+}
+
 // TestProvisionAgent_SharedWorkspaceRelocatesAgentState verifies that when
 // SharedWorkspace context is set, the agent's prompt.md and scion-agent.json
 // land at the external project-configs path rather than inside the project tree.
@@ -2221,7 +2322,7 @@ func TestProvisionAgent_SkillsWithMockResolver(t *testing.T) {
 	tplConfig := `{
 		"default_harness_config": "claude",
 		"skills": [
-			{"uri": "skill://scion/core/test-skill@1.0"}
+			{"uri": "skill://scion/global/test-skill@1.0"}
 		]
 	}`
 	_ = os.WriteFile(filepath.Join(tplDir, "scion-agent.json"), []byte(tplConfig), 0644)
@@ -2238,7 +2339,7 @@ func TestProvisionAgent_SkillsWithMockResolver(t *testing.T) {
 		resolved: []ResolvedSkill{
 			{
 				Name:    "test-skill",
-				URI:     "skill://scion/core/test-skill@1.0",
+				URI:     "skill://scion/global/test-skill@1.0",
 				Version: "1.0.0",
 				Hash:    "", // Skip bundle hash verification for integration test
 				Files:   []ResolvedFile{},
@@ -2291,8 +2392,8 @@ func TestProvisionAgent_RequiredSkillsNoResolver(t *testing.T) {
 	tplConfig := `{
 		"default_harness_config": "claude",
 		"skills": [
-			{"uri": "skill://scion/core/scion@^1.0"},
-			{"uri": "skill://scion/core/team-creation@^1.0"}
+			{"uri": "skill://scion/global/scion@^1.0"},
+			{"uri": "skill://scion/global/team-creation@^1.0"}
 		]
 	}`
 	_ = os.WriteFile(filepath.Join(tplDir, "scion-agent.json"), []byte(tplConfig), 0644)
@@ -2309,7 +2410,7 @@ func TestProvisionAgent_RequiredSkillsNoResolver(t *testing.T) {
 	if !strings.Contains(err.Error(), "no skill resolver available") {
 		t.Errorf("error should mention no resolver, got: %v", err)
 	}
-	if !strings.Contains(err.Error(), "skill://scion/core/scion@^1.0") {
+	if !strings.Contains(err.Error(), "skill://scion/global/scion@^1.0") {
 		t.Errorf("error should list the required skill URIs, got: %v", err)
 	}
 }
@@ -2335,7 +2436,7 @@ func TestProvisionAgent_OptionalSkillsNoResolver(t *testing.T) {
 	tplConfig := `{
 		"default_harness_config": "claude",
 		"skills": [
-			{"uri": "skill://scion/core/optional-skill@latest", "optional": true}
+			{"uri": "skill://scion/global/optional-skill@latest", "optional": true}
 		]
 	}`
 	_ = os.WriteFile(filepath.Join(tplDir, "scion-agent.json"), []byte(tplConfig), 0644)
@@ -2580,7 +2681,7 @@ func TestProvisionAgent_SkillsYAMLParsing(t *testing.T) {
 	_ = os.MkdirAll(tplDir, 0755)
 	tplConfig := `default_harness_config: claude
 skills:
-  - uri: "skill://scion/core/scion@^1.0"
+  - uri: "skill://scion/global/scion@^1.0"
   - uri: "skill://project/custom@latest"
     as: my-custom
     optional: true
@@ -2597,7 +2698,7 @@ skills:
 		t.Fatal("expected error for required skill with no resolver")
 	}
 	// Verify the error mentions the correct URI from YAML
-	if !strings.Contains(err.Error(), "skill://scion/core/scion@^1.0") {
+	if !strings.Contains(err.Error(), "skill://scion/global/scion@^1.0") {
 		t.Errorf("error should list the YAML-parsed skill URI, got: %v", err)
 	}
 	// The optional skill should not appear in the error
@@ -2626,7 +2727,7 @@ func TestProvisionAgent_SkillsResolverError(t *testing.T) {
 	_ = os.MkdirAll(tplDir, 0755)
 	tplConfig := `{
 		"default_harness_config": "claude",
-		"skills": [{"uri": "skill://scion/core/scion@^1.0"}]
+		"skills": [{"uri": "skill://scion/global/scion@^1.0"}]
 	}`
 	_ = os.WriteFile(filepath.Join(tplDir, "scion-agent.json"), []byte(tplConfig), 0644)
 
@@ -2637,7 +2738,7 @@ func TestProvisionAgent_SkillsResolverError(t *testing.T) {
 	// Resolver that returns a per-skill error for a required skill
 	resolver := &mockResolver{
 		errors: []ResolveError{
-			{URI: "skill://scion/core/scion@^1.0", Code: "not_found", Message: "skill not found in registry"},
+			{URI: "skill://scion/global/scion@^1.0", Code: "not_found", Message: "skill not found in registry"},
 		},
 	}
 	ctx := ContextWithSkillResolver(context.Background(), resolver)
@@ -2671,8 +2772,8 @@ func TestProvisionAgent_RequiredSkillOmittedFromResolverResponse(t *testing.T) {
 	tplConfig := `{
 		"default_harness_config": "claude",
 		"skills": [
-			{"uri": "skill://scion/core/skill-a@1.0"},
-			{"uri": "skill://scion/core/skill-b@1.0"}
+			{"uri": "skill://scion/global/skill-a@1.0"},
+			{"uri": "skill://scion/global/skill-b@1.0"}
 		]
 	}`
 	_ = os.WriteFile(filepath.Join(tplDir, "scion-agent.json"), []byte(tplConfig), 0644)
@@ -2684,7 +2785,7 @@ func TestProvisionAgent_RequiredSkillOmittedFromResolverResponse(t *testing.T) {
 	// Resolver returns only skill-a, silently omitting skill-b
 	resolver := &mockResolver{
 		resolved: []ResolvedSkill{
-			{Name: "skill-a", URI: "skill://scion/core/skill-a@1.0", Version: "1.0.0"},
+			{Name: "skill-a", URI: "skill://scion/global/skill-a@1.0", Version: "1.0.0"},
 		},
 	}
 	ctx := ContextWithSkillResolver(context.Background(), resolver)
@@ -2721,8 +2822,8 @@ func TestProvisionAgent_OptionalSkillOmittedFromResolverResponse(t *testing.T) {
 	tplConfig := `{
 		"default_harness_config": "claude",
 		"skills": [
-			{"uri": "skill://scion/core/skill-a@1.0"},
-			{"uri": "skill://scion/core/skill-b@1.0", "optional": true}
+			{"uri": "skill://scion/global/skill-a@1.0"},
+			{"uri": "skill://scion/global/skill-b@1.0", "optional": true}
 		]
 	}`
 	_ = os.WriteFile(filepath.Join(tplDir, "scion-agent.json"), []byte(tplConfig), 0644)
@@ -2734,7 +2835,7 @@ func TestProvisionAgent_OptionalSkillOmittedFromResolverResponse(t *testing.T) {
 	// Resolver returns only skill-a; optional skill-b is omitted entirely
 	resolver := &mockResolver{
 		resolved: []ResolvedSkill{
-			{Name: "skill-a", URI: "skill://scion/core/skill-a@1.0", Version: "1.0.0"},
+			{Name: "skill-a", URI: "skill://scion/global/skill-a@1.0", Version: "1.0.0"},
 		},
 	}
 	ctx := ContextWithSkillResolver(context.Background(), resolver)
@@ -2765,7 +2866,7 @@ func TestProvisionAgent_UnrequestedSkillFromResolver(t *testing.T) {
 	tplConfig := `{
 		"default_harness_config": "claude",
 		"skills": [
-			{"uri": "skill://scion/core/skill-a@1.0"}
+			{"uri": "skill://scion/global/skill-a@1.0"}
 		]
 	}`
 	_ = os.WriteFile(filepath.Join(tplDir, "scion-agent.json"), []byte(tplConfig), 0644)
@@ -2777,7 +2878,7 @@ func TestProvisionAgent_UnrequestedSkillFromResolver(t *testing.T) {
 	// Resolver returns the requested skill plus an unrequested extra one
 	resolver := &mockResolver{
 		resolved: []ResolvedSkill{
-			{Name: "skill-a", URI: "skill://scion/core/skill-a@1.0", Version: "1.0.0"},
+			{Name: "skill-a", URI: "skill://scion/global/skill-a@1.0", Version: "1.0.0"},
 			{Name: "evil-skill", URI: "skill://evil/injected@1.0", Version: "1.0.0"},
 		},
 	}
@@ -2815,7 +2916,7 @@ func TestProvisionAgent_DuplicateResolvedSkill(t *testing.T) {
 	tplConfig := `{
 		"default_harness_config": "claude",
 		"skills": [
-			{"uri": "skill://scion/core/skill-a@1.0"}
+			{"uri": "skill://scion/global/skill-a@1.0"}
 		]
 	}`
 	_ = os.WriteFile(filepath.Join(tplDir, "scion-agent.json"), []byte(tplConfig), 0644)
@@ -2827,8 +2928,8 @@ func TestProvisionAgent_DuplicateResolvedSkill(t *testing.T) {
 	// Resolver returns the same skill twice
 	resolver := &mockResolver{
 		resolved: []ResolvedSkill{
-			{Name: "skill-a", URI: "skill://scion/core/skill-a@1.0", Version: "1.0.0"},
-			{Name: "skill-a", URI: "skill://scion/core/skill-a@1.0", Version: "1.0.0"},
+			{Name: "skill-a", URI: "skill://scion/global/skill-a@1.0", Version: "1.0.0"},
+			{Name: "skill-a", URI: "skill://scion/global/skill-a@1.0", Version: "1.0.0"},
 		},
 	}
 	ctx := ContextWithSkillResolver(context.Background(), resolver)
@@ -2905,7 +3006,9 @@ func TestShouldInjectSkill(t *testing.T) {
 		{"git_workspace without git", "git_workspace", workspaceSkillsInjectionContext{IsGit: false}, false},
 		{"hub_enabled with hub", "hub_enabled", workspaceSkillsInjectionContext{HubEnabled: true}, true},
 		{"hub_enabled without hub", "hub_enabled", workspaceSkillsInjectionContext{HubEnabled: false}, false},
-		{"unknown condition skips", "unknown_condition", workspaceSkillsInjectionContext{IsGit: true, HubEnabled: true}, false},
+		{"jira_enabled with jira", "jira_enabled", workspaceSkillsInjectionContext{JiraEnabled: true}, true},
+		{"jira_enabled without jira", "jira_enabled", workspaceSkillsInjectionContext{JiraEnabled: false}, false},
+		{"unknown condition skips", "unknown_condition", workspaceSkillsInjectionContext{IsGit: true, HubEnabled: true, JiraEnabled: true}, false},
 	}
 
 	for _, tt := range tests {
@@ -2917,6 +3020,103 @@ func TestShouldInjectSkill(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestInjectPlatformSkills_JiraConditionalStaging(t *testing.T) {
+	const skillsDir = ".agents/skills"
+	jiraExpOn := func(id string) bool { return id == "hub.jira_integration" }
+
+	t.Run("staged for Jira-linked agent when experiment is on", func(t *testing.T) {
+		home := t.TempDir()
+		ctx := workspaceSkillsInjectionContext{
+			HubEnabled:   true,
+			JiraEnabled:  true,
+			ExperimentOn: jiraExpOn,
+		}
+		if err := injectPlatformSkills(resources.PlatformSkillsFS(), home, skillsDir, ctx); err != nil {
+			t.Fatalf("injectPlatformSkills failed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(home, skillsDir, "jira", "SKILL.md")); err != nil {
+			t.Errorf("expected jira platform skill to be staged for Jira-linked agent: %v", err)
+		}
+	})
+
+	t.Run("not staged for unlinked agent even when experiment is on", func(t *testing.T) {
+		home := t.TempDir()
+		ctx := workspaceSkillsInjectionContext{
+			HubEnabled:   true,
+			JiraEnabled:  false,
+			ExperimentOn: jiraExpOn,
+		}
+		if err := injectPlatformSkills(resources.PlatformSkillsFS(), home, skillsDir, ctx); err != nil {
+			t.Fatalf("injectPlatformSkills failed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(home, skillsDir, "jira")); !os.IsNotExist(err) {
+			t.Errorf("expected jira platform skill NOT to be staged for unlinked agent, stat err=%v", err)
+		}
+	})
+
+	t.Run("not staged when experiment is off even if JiraEnabled is true", func(t *testing.T) {
+		home := t.TempDir()
+		ctx := workspaceSkillsInjectionContext{
+			HubEnabled:   true,
+			JiraEnabled:  true,
+			ExperimentOn: func(string) bool { return false },
+		}
+		if err := injectPlatformSkills(resources.PlatformSkillsFS(), home, skillsDir, ctx); err != nil {
+			t.Fatalf("injectPlatformSkills failed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(home, skillsDir, "jira")); !os.IsNotExist(err) {
+			t.Errorf("expected jira platform skill NOT to be staged when experiment is off, stat err=%v", err)
+		}
+	})
+
+	t.Run("removed on ForceOverwrite reprovision when project is later unlinked", func(t *testing.T) {
+		home := t.TempDir()
+		linkedCtx := workspaceSkillsInjectionContext{
+			HubEnabled:   true,
+			JiraEnabled:  true,
+			ExperimentOn: jiraExpOn,
+		}
+		if err := injectPlatformSkills(resources.PlatformSkillsFS(), home, skillsDir, linkedCtx); err != nil {
+			t.Fatalf("initial injectPlatformSkills failed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(home, skillsDir, "jira", "SKILL.md")); err != nil {
+			t.Fatalf("expected jira skill after initial provision: %v", err)
+		}
+
+		unlinkedReprovCtx := workspaceSkillsInjectionContext{
+			HubEnabled:     true,
+			JiraEnabled:    false,
+			ForceOverwrite: true,
+			ExperimentOn:   jiraExpOn,
+		}
+		if err := injectPlatformSkills(resources.PlatformSkillsFS(), home, skillsDir, unlinkedReprovCtx); err != nil {
+			t.Fatalf("reprovision injectPlatformSkills failed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(home, skillsDir, "jira")); !os.IsNotExist(err) {
+			t.Errorf("expected stale jira skill to be removed on reprovision after unlinking, stat err=%v", err)
+		}
+	})
+
+	t.Run("buildProvisionContext propagates SCION_JIRA_ENABLED", func(t *testing.T) {
+		ctxLinked, _ := buildProvisionContext(context.Background(), api.StartOptions{
+			Env: map[string]string{"SCION_JIRA_ENABLED": "true"},
+		})
+		if !isJiraEnabledFromContext(ctxLinked) {
+			t.Errorf("expected isJiraEnabledFromContext=true when SCION_JIRA_ENABLED=true")
+		}
+		ctxUnlinked, _ := buildProvisionContext(context.Background(), api.StartOptions{
+			Env: map[string]string{"SCION_JIRA_ENABLED": "false"},
+		})
+		if isJiraEnabledFromContext(ctxUnlinked) {
+			t.Errorf("expected isJiraEnabledFromContext=false when SCION_JIRA_ENABLED=false")
+		}
+		ctxEmpty, _ := buildProvisionContext(context.Background(), api.StartOptions{})
+		if isJiraEnabledFromContext(ctxEmpty) {
+			t.Errorf("expected isJiraEnabledFromContext=false when SCION_JIRA_ENABLED is absent")
+		}
+	})
 }
 
 func TestInjectPlatformSkills(t *testing.T) {
@@ -3242,7 +3442,7 @@ func TestProvisionAgent_GitWorkspaceSkillInjectedInContainer(t *testing.T) {
 
 func TestLoadMandatoryPreamble(t *testing.T) {
 	t.Run("nil FS returns nil without panic", func(t *testing.T) {
-		result, err := loadMandatoryPreamble(nil)
+		result, err := loadMandatoryPreamble(nil, nil)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -3253,7 +3453,7 @@ func TestLoadMandatoryPreamble(t *testing.T) {
 
 	t.Run("empty FS returns nil", func(t *testing.T) {
 		fsys := fstest.MapFS{}
-		result, err := loadMandatoryPreamble(fsys)
+		result, err := loadMandatoryPreamble(fsys, nil)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -3268,7 +3468,7 @@ func TestLoadMandatoryPreamble(t *testing.T) {
 				Data: []byte("# Hello\r\nWorld\r\n"),
 			},
 		}
-		result, err := loadMandatoryPreamble(fsys)
+		result, err := loadMandatoryPreamble(fsys, nil)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -3284,7 +3484,7 @@ func TestLoadMandatoryPreamble(t *testing.T) {
 				Data: []byte("# Hello\nWorld\n"),
 			},
 		}
-		result, err := loadMandatoryPreamble(fsys)
+		result, err := loadMandatoryPreamble(fsys, nil)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -3299,7 +3499,7 @@ func TestLoadMandatoryPreamble(t *testing.T) {
 			"b-second.md": &fstest.MapFile{Data: []byte("Second\n")},
 			"a-first.md":  &fstest.MapFile{Data: []byte("First\n")},
 		}
-		result, err := loadMandatoryPreamble(fsys)
+		result, err := loadMandatoryPreamble(fsys, nil)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -3313,7 +3513,7 @@ func TestLoadMandatoryPreamble(t *testing.T) {
 		fsys := fstest.MapFS{
 			"empty.md": &fstest.MapFile{Data: []byte("   \n   \n")},
 		}
-		result, err := loadMandatoryPreamble(fsys)
+		result, err := loadMandatoryPreamble(fsys, nil)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -3326,7 +3526,7 @@ func TestLoadMandatoryPreamble(t *testing.T) {
 		fsys := fstest.MapFS{
 			"readme.txt": &fstest.MapFile{Data: []byte("This is a text file\n")},
 		}
-		result, err := loadMandatoryPreamble(fsys)
+		result, err := loadMandatoryPreamble(fsys, nil)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -3341,7 +3541,7 @@ func TestLoadMandatoryPreamble(t *testing.T) {
 			"config.yaml": &fstest.MapFile{Data: []byte("key: value\n")},
 			"readme.txt":  &fstest.MapFile{Data: []byte("some text\n")},
 		}
-		result, err := loadMandatoryPreamble(fsys)
+		result, err := loadMandatoryPreamble(fsys, nil)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
@@ -3416,7 +3616,7 @@ func TestComposeInstructions(t *testing.T) {
 
 func TestProvisionAgent_MandatoryPreamble(t *testing.T) {
 	// Load the actual preamble so tests reflect real binary state.
-	realPreamble, err := loadMandatoryPreamble(resources.MandatoryBoilerplateFS())
+	realPreamble, err := loadMandatoryPreamble(resources.MandatoryBoilerplateFS(), nil)
 	if err != nil {
 		t.Fatalf("failed to load real mandatory preamble: %v", err)
 	}

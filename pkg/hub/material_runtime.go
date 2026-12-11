@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/hub/internal/authz"
 	"github.com/GoogleCloudPlatform/scion/pkg/hub/permissions"
 	"github.com/GoogleCloudPlatform/scion/pkg/secret"
 	"github.com/GoogleCloudPlatform/scion/pkg/store"
@@ -46,6 +47,24 @@ const actionProjectSecretRead Action = Action("secret_read")
 // production. It is accepted as a possibly-nil parameter only so this
 // function can be unit-tested directly.
 func (s *Server) materialRuntimePrecheck(ctx context.Context, ident AgentIdentity) (*TargetFacts, string, int) {
+	return s.materialRuntimePrecheckOpts(ctx, ident, true)
+}
+
+// materialRuntimePrecheckOpts is materialRuntimePrecheck with an option to
+// defer check 4 (ScopeProjectSecretRead) to project/user scope branches so
+// an agent can read its own agent-scoped secrets without holding
+// project:secret:read (ptone/scion#8742). Viewer-only roots remain refused.
+func (s *Server) materialRuntimePrecheckOpts(ctx context.Context, ident AgentIdentity, requireProjectReadScope bool) (*TargetFacts, string, int) {
+	return s.materialRuntimePrecheckAllowViewer(ctx, ident, requireProjectReadScope, false)
+}
+
+// materialRuntimePrecheckAllowViewer is materialRuntimePrecheckOpts with an
+// option to admit a root user whose only project membership is the built-in
+// project-viewer role, for user-scope allowProgeny secret reads and lists only
+// (ptone/scion#8875). When admission succeeds solely via project-viewer, the
+// returned TargetFacts has RootViewerOnly set so non-user scopes (project and
+// agent) still refuse.
+func (s *Server) materialRuntimePrecheckAllowViewer(ctx context.Context, ident AgentIdentity, requireProjectReadScope, allowViewerRoot bool) (*TargetFacts, string, int) {
 	if ident == nil {
 		return nil, ReasonTargetUnresolved, http.StatusForbidden
 	}
@@ -95,8 +114,10 @@ func (s *Server) materialRuntimePrecheck(ctx context.Context, ident AgentIdentit
 		return nil, ReasonTargetUnresolved, http.StatusForbidden
 	}
 
-	// Check 4: credential capability.
-	if !ident.HasScope(ScopeProjectSecretRead) {
+	// Check 4: credential capability. Agent-scope reads do not require
+	// ScopeProjectSecretRead; when requireProjectReadScope is false, project
+	// and user branches still enforce it per-scope.
+	if requireProjectReadScope && !ident.HasScope(ScopeProjectSecretRead) {
 		return nil, ReasonCapabilityRequired, http.StatusForbidden
 	}
 
@@ -121,15 +142,20 @@ func (s *Server) materialRuntimePrecheck(ctx context.Context, ident AgentIdentit
 		// an authorization path rather than a reachable production case.
 		return nil, ReasonBackendError, http.StatusInternalServerError
 	}
-	if u.Status != store.UserStatusActive {
+	if !userAccountActive(u) {
 		return nil, ReasonSourceInactive, http.StatusForbidden
 	}
 	m := s.CheckEffectiveMembership(ctx, root.ID, rec.ProjectID)
 	if m.Err != nil {
 		return nil, ReasonBackendError, http.StatusInternalServerError
 	}
-	// The project-viewer role alone does not admit (ptone/scion#5519).
+	// The project-viewer role alone does not admit project-scope material
+	// (ptone/scion#5519). For user-scope allowProgeny reads and lists, a
+	// viewer-only root is admitted when allowViewerRoot is true and
+	// TargetFacts.RootViewerOnly records that non-user scopes must still refuse
+	// (ptone/scion#8875).
 	admitted := m.AdmitsBeyondViewer()
+	viewerOnly := false
 	if !admitted {
 		if s.authzService == nil {
 			return nil, ReasonBackendError, http.StatusInternalServerError
@@ -147,6 +173,16 @@ func (s *Server) materialRuntimePrecheck(ctx context.Context, ident AgentIdentit
 			return nil, ReasonBackendError, http.StatusInternalServerError
 		}
 		admitted = ok
+	}
+	if !admitted && allowViewerRoot && m.IsMember && m.ViewerOnly {
+		caged, err := s.authzService.PrincipalIsCagedTestAdmin(ctx, root.ID)
+		if err != nil {
+			return nil, ReasonBackendError, http.StatusInternalServerError
+		}
+		if !caged {
+			admitted = true
+			viewerOnly = true
+		}
 	}
 	if !admitted {
 		return nil, ReasonMembershipRequired, http.StatusForbidden
@@ -166,7 +202,7 @@ func (s *Server) materialRuntimePrecheck(ctx context.Context, ident AgentIdentit
 			permissionID: "secret.use",
 			class:        ProjectTargetClass{ResourceType: permissions.ResourceSecret, ScopeKind: store.ScopeProject},
 		})
-		if err != nil && !errors.Is(err, errAgentNotInStanding) {
+		if err != nil && !errors.Is(err, authz.ErrAgentNotInStanding) {
 			return nil, ReasonBackendError, http.StatusInternalServerError
 		}
 		if err != nil && !standingRefusalLeftToItems(err) {
@@ -175,11 +211,12 @@ func (s *Server) materialRuntimePrecheck(ctx context.Context, ident AgentIdentit
 	}
 
 	return &TargetFacts{
-		Agent:     rec,
-		ProjectID: rec.ProjectID,
-		Ancestry:  rec.Ancestry,
-		Root:      root,
-		Project:   project,
+		Agent:          rec,
+		ProjectID:      rec.ProjectID,
+		Ancestry:       rec.Ancestry,
+		Root:           root,
+		Project:        project,
+		RootViewerOnly: viewerOnly,
 	}, ReasonAllowed, 0
 }
 
@@ -252,6 +289,36 @@ func (s *Server) authorizeRuntimeProjectItem(ctx context.Context, key string, fa
 	return ItemResult{Candidate: cand, Allowed: true, Reason: ReasonAllowed}, ""
 }
 
+// authorizeRuntimeAgentItem is the per-item check for an agent's own
+// agent-scoped secret. It requires only that the secret exists at scope=agent
+// with scope_id == facts.Agent.ID and is not internal; it does not require
+// project:secret:read or project.secret_read.
+func (s *Server) authorizeRuntimeAgentItem(ctx context.Context, key string, facts *TargetFacts) ItemResult {
+	cand := Candidate{
+		Kind:    MaterialKindSecret,
+		Key:     key,
+		Scope:   store.ScopeAgent,
+		ScopeID: facts.Agent.ID,
+		Grant:   GrantAgentSelfRead,
+	}
+
+	meta, err := s.secretBackend.GetMeta(ctx, key, store.ScopeAgent, facts.Agent.ID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return ItemResult{Candidate: cand, Reason: ReasonNotFound}
+		}
+		return ItemResult{Candidate: cand, Reason: ReasonBackendError}
+	}
+	if meta == nil {
+		return ItemResult{Candidate: cand, Reason: ReasonBackendError}
+	}
+	if meta.SecretType == store.SecretTypeInternal {
+		return ItemResult{Candidate: cand, Reason: ReasonNotFound}
+	}
+	cand.Meta = *meta
+	return ItemResult{Candidate: cand, Allowed: true, Reason: ReasonAllowed}
+}
+
 // authorizeRuntimeUserItem is check 8, the per-item user-scope check.
 // Progeny only; every user item carries Grant = GrantProgeny. No
 // Decide(project.secret_read) of any shape is made here, and there is no
@@ -317,28 +384,27 @@ func (s *Server) authorizeRuntimeUserItem(ctx context.Context, ident AgentIdenti
 		return ItemResult{Candidate: cand, Reason: ReasonBackendError}
 	}
 	resource := userSecretResource(meta.ID, meta.ScopeID)
-	chain := s.authzService.userSecretChainVerdict(ctx, ident, nil)
+	chain := s.authzService.UserSecretChainVerdict(ctx, ident, nil)
 	switch {
-	case chain.decision.DenyCause == DenyCauseCeilingError:
+	case chain.Decision().DenyCause == DenyCauseCeilingError:
 		return ItemResult{Candidate: cand, Reason: ReasonBackendError}
-	case !chain.decision.Allowed && chain.unrecorded:
+	case !chain.Decision().Allowed && chain.Unrecorded():
 		s.warnUnrecordedChainRefusal(ctx, "read", ident.ID(), chain)
 		return ItemResult{Candidate: cand, Reason: ReasonChainUnrecorded}
 	default:
 		decision := s.authzService.Decide(ctx, AuthzRequest{
-			Principal:       principalContextForIdentity(ident),
-			Credential:      credentialContextForIdentity(ident),
-			Resource:        resource,
-			Action:          ActionUse,
-			Permission:      secretUsePermission,
-			userSecretChain: newPrecomputedUserSecretChain(ident, chain),
-		})
+			Principal:  principalContextForIdentity(ident),
+			Credential: credentialContextForIdentity(ident),
+			Resource:   resource,
+			Action:     ActionUse,
+			Permission: secretUsePermission,
+		}.WithUserSecretChain(NewPrecomputedUserSecretChain(ident, chain)))
 		if !decision.Allowed {
 			// The read is refused and the agent sees denied_by_policy or
 			// unavailable; name the secret and the cause at Warn so a
 			// missing credential can be traced on the hub. Never the value.
 			// Rate limited per (agent, secret, cause).
-			if record, suppressed := s.userSecretWithheldWarnLimiter().admit(ident.ID()+"/"+meta.ID, string(decision.DenyCause)+"/"+decision.Reason); record {
+			if record, suppressed := s.userSecretWithheldWarnLimiter().Admit(ident.ID()+"/"+meta.ID, string(decision.DenyCause)+"/"+decision.Reason); record {
 				slog.WarnContext(ctx, "runtime user secret read withheld by authorization",
 					"agent_id", ident.ID(), "secret", key, "secret_id", meta.ID,
 					"user_id", meta.ScopeID, "deny_cause", string(decision.DenyCause), "reason", decision.Reason,
@@ -388,6 +454,7 @@ func (s *Server) fetchAuthorizedValue(ctx context.Context, item ItemResult) (*se
 	}
 	if sv.ID != item.Meta.ID ||
 		sv.Version != item.Meta.Version ||
+		sv.SecretType != item.Meta.SecretType ||
 		sv.SecretType == store.SecretTypeInternal ||
 		sv.AllowProgeny != item.Meta.AllowProgeny ||
 		sv.CreatedBy != item.Meta.CreatedBy ||
@@ -407,13 +474,13 @@ const userSecretWithheldWarnInterval = 10 * time.Minute
 // need re-delegation. It names the agent, the path and the chain's deny
 // cause and reason, never a key or a value.
 func (s *Server) warnUnrecordedChainRefusal(ctx context.Context, path, agentID string, chain userSecretChain) {
-	record, suppressed := s.userSecretWithheldWarnLimiter().admit(agentID+"/"+ReasonChainUnrecorded, ReasonChainUnrecorded)
+	record, suppressed := s.userSecretWithheldWarnLimiter().Admit(agentID+"/"+ReasonChainUnrecorded, ReasonChainUnrecorded)
 	if !record {
 		return
 	}
 	slog.WarnContext(ctx, "runtime user secret refused: the agent's delegation chain is not recorded; re-delegate the agent to record it",
 		"path", path, "agent_id", agentID, "reason", ReasonChainUnrecorded,
-		"deny_cause", string(chain.decision.DenyCause), "detail", chain.decision.Reason,
+		"deny_cause", string(chain.Decision().DenyCause), "detail", chain.Decision().Reason,
 		"suppressed_since_last", suppressed)
 }
 

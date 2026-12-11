@@ -17,9 +17,12 @@ package config
 import (
 	"archive/tar"
 	"archive/zip"
+	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -32,11 +35,27 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	gosync "sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/GoogleCloudPlatform/scion/pkg/adofetch"
+	"github.com/GoogleCloudPlatform/scion/pkg/artifacts/remotefetch"
+	"github.com/GoogleCloudPlatform/scion/pkg/bitbucketfetch"
+	"github.com/GoogleCloudPlatform/scion/pkg/githubfetch"
+	"github.com/GoogleCloudPlatform/scion/pkg/gitlabfetch"
+	"github.com/GoogleCloudPlatform/scion/pkg/scionfs"
+	"github.com/GoogleCloudPlatform/scion/pkg/scm"
+	"github.com/GoogleCloudPlatform/scion/pkg/scmauth"
+	"github.com/GoogleCloudPlatform/scion/pkg/scmfetch"
 	"github.com/GoogleCloudPlatform/scion/pkg/util"
+	"github.com/GoogleCloudPlatform/scion/pkg/util/urlredact"
 	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/accounting"
+	"github.com/rclone/rclone/fs/fserrors"
+	"github.com/rclone/rclone/fs/rc"
 	"github.com/rclone/rclone/fs/sync"
+	"github.com/rclone/rclone/fs/walk"
 	// Import rclone backends for remote template support
 	// GCS and local are already imported in gcp/storage.go
 	// Additional backends can be added as needed
@@ -49,7 +68,7 @@ type RemoteTemplateType int
 
 const (
 	RemoteTypeUnknown RemoteTemplateType = iota
-	RemoteTypeGitHub
+	RemoteTypeSCM
 	RemoteTypeArchive
 	RemoteTypeRclone
 )
@@ -58,6 +77,7 @@ const (
 type RemoteTemplate struct {
 	URI       string
 	Type      RemoteTemplateType
+	Provider  scm.Provider
 	CachePath string
 }
 
@@ -71,8 +91,21 @@ func remoteCacheDir() (string, error) {
 }
 
 // removeAllCache removes a cache directory before a fetch refills it
-// (os.RemoveAll; replaced in tests to force a failure).
-var removeAllCache = os.RemoveAll
+// (scionfs-backed safe RemoveAll; replaced in tests to force a failure).
+var removeAllCache = removeRemoteCacheDirSafe
+
+func removeRemoteCacheDirSafe(targetPath string) error {
+	clean := filepath.Clean(targetPath)
+	parent, err := scionfs.Open(filepath.Dir(clean), scionfs.Options{Policy: scionfs.PolicyBrokerDelete})
+	if err != nil {
+		if errors.Is(err, iofs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer func() { _ = parent.Close() }()
+	return parent.RemoveAll(filepath.Base(clean))
+}
 
 // NormalizeTemplateSourceURL normalizes a user-provided template source URL.
 // It handles two cases of user convenience:
@@ -89,8 +122,11 @@ func NormalizeTemplateSourceURL(raw string) string {
 		s = strings.TrimPrefix(s, "git+")
 	}
 
-	// Add https:// scheme if missing (not rclone and not already http/https)
-	if !strings.HasPrefix(s, ":") && !strings.HasPrefix(s, "http://") && !strings.HasPrefix(s, "https://") {
+	// Add https:// scheme if missing (not rclone, not already http/https,
+	// and not a gs:// Cloud Storage URL, which a hosted Hub accepts when its
+	// allowed_import_sources names the bucket)
+	isGS := len(s) >= len("gs://") && strings.EqualFold(s[:len("gs://")], "gs://")
+	if !strings.HasPrefix(s, ":") && !strings.HasPrefix(s, "http://") && !strings.HasPrefix(s, "https://") && !isGS {
 		s = "https://" + s
 	}
 
@@ -108,9 +144,9 @@ func NormalizeTemplateSourceURL(raw string) string {
 			}
 		}
 		if len(parts) == 2 {
-			// Just owner/repo — point to the standard templates directory
+			// Just owner/repo — point to the standard templates directory.
 			// Include /tree/main so the URL is a valid GitHub browsable path
-			// and parseGitHubURL can correctly extract the branch and sub-path.
+			// and githubfetch.ParseURL can correctly extract the ref and sub-path.
 			u.Path = "/" + parts[0] + "/" + parts[1] + "/tree/main/.scion/templates"
 			return u.String()
 		}
@@ -139,28 +175,43 @@ func IsRemoteURI(s string) bool {
 
 // DetectRemoteType determines the type of remote template source.
 func DetectRemoteType(uri string) RemoteTemplateType {
+	typ, _ := DetectRemoteSource(uri)
+	return typ
+}
+
+// DetectRemoteSource determines the type of remote template source and, when
+// the type is RemoteTypeSCM, the SCM provider that can dispatch it.
+func DetectRemoteSource(uri string) (RemoteTemplateType, scm.Provider) {
+	return detectRemoteSourceWithRegistry(uri, activeDetectionRegistry())
+}
+
+func detectRemoteSourceWithRegistry(uri string, reg *scmfetch.Registry) (RemoteTemplateType, scm.Provider) {
 	// rclone connection string
 	if strings.HasPrefix(uri, ":") {
-		return RemoteTypeRclone
+		return RemoteTypeRclone, ""
 	}
 
 	// Parse URL
 	u, err := url.Parse(uri)
 	if err != nil {
-		return RemoteTypeUnknown
+		return RemoteTypeUnknown, ""
 	}
 
-	// GitHub folder URL
-	if u.Host == "github.com" && !isArchiveURL(uri) {
-		return RemoteTypeGitHub
-	}
-
-	// Archive URL
+	// Archive URL (takes precedence over SCM web hosts for all providers)
 	if isArchiveURL(uri) {
-		return RemoteTypeArchive
+		return RemoteTypeArchive, ""
 	}
 
-	return RemoteTypeUnknown
+	// SCM folder URL: dispatched by any provider registered in the registry
+	if reg != nil {
+		if entry, ok := reg.HostTable().LookupWebHost(u.Hostname()); ok {
+			if _, registered := reg.Fetcher(entry.Provider); registered {
+				return RemoteTypeSCM, entry.Provider
+			}
+		}
+	}
+
+	return RemoteTypeUnknown, ""
 }
 
 // isArchiveURL checks if the URL points to a compressed archive.
@@ -180,54 +231,547 @@ func FetchRemoteTemplate(ctx context.Context, uri string, authToken ...string) (
 	if len(authToken) > 0 {
 		token = authToken[0]
 	}
+	return FetchRemoteTemplateWithOptions(ctx, uri, FetchOptions{AuthToken: token})
+}
+
+// RemoteDownloadFunc downloads rawURL and returns its body. authorization,
+// when non-empty, is the Authorization header value for requests to
+// rawURL's own host only. It lets a caller that fetches on behalf of others
+// (a hosted Hub) constrain every HTTP download; the implementation bounds the
+// body size and the time itself.
+type RemoteDownloadFunc func(ctx context.Context, rawURL, authorization string) ([]byte, error)
+
+// FetchOptions configures FetchRemoteTemplateWithOptions. The zero value
+// fetches SCM folders via scmfetch.Registry (GitHub, GitLab, and any other
+// registered local providers) with NetworkSystem and ImportLocalLimits, and
+// non-SCM archive URLs via http.DefaultClient.
+type FetchOptions struct {
+	// AuthToken authenticates SCM folder fetches when SCMCredential and
+	// GitHubCredential are zero. "" fetches unauthenticated.
+	AuthToken string
+	// SCMCredential, when non-zero, supplies the full scmfetch.Credential
+	// (token, principal scope, kind, and diagnostic hint) for SCM folder
+	// fetches. Takes precedence over GitHubCredential.
+	SCMCredential scmfetch.Credential
+	// GitHubCredential, when non-zero (and SCMCredential is zero), supplies
+	// the credential for SCM folder fetches. Retained for compatibility with
+	// existing GitHub callers.
+	GitHubCredential githubfetch.Credential
+	// SCMRegistry, when non-nil, is used for SCM folder detection and fetch
+	// dispatch instead of the default local NetworkSystem registry.
+	SCMRegistry *scmfetch.Registry
+	// GitHubClient, when non-nil (and SCMRegistry is nil), overrides the
+	// GitHub fetcher in the local SCM registry.
+	GitHubClient *githubfetch.Client
+	// SCMLimits optionally overrides the limits for SCM folder fetches
+	// (defaults to GitHubLimits when set, else scmfetch.ImportLocalLimits()).
+	SCMLimits *scmfetch.Limits
+	// GitHubLimits optionally overrides the limits for SCM folder fetches when
+	// SCMLimits is nil.
+	GitHubLimits *githubfetch.Limits
+	// Download, when set, performs non-SCM HTTP archive downloads instead
+	// of http.DefaultClient.
+	Download RemoteDownloadFunc
+	// MaxBytes, when positive, caps the bytes of file content written while
+	// fetching non-SCM sources (archives, rclone).
+	MaxBytes int64
+	// MaxFiles, when positive, caps the files and directories written while
+	// fetching non-SCM sources.
+	MaxFiles int
+	// MaxUnpackedBytes, when positive, caps the decompressed bytes read from
+	// a non-SCM archive in each pass over it (a gzip bomb stops here even
+	// when most of its entries are skipped).
+	MaxUnpackedBytes int64
+	// PrivateCacheDir fetches into a new directory of this fetch's own
+	// under the cache, instead of the per-URI directory, so concurrent
+	// fetches of one URI do not share a tree. SCM folder fetches always
+	// use a private per-call staging directory. The caller removes it.
+	PrivateCacheDir bool
+}
+
+// ErrRemoteDownloadTimeout is returned (wrapped) by a download hook when a
+// download took too long; a GitHub fetch does not try other archives after
+// it.
+var ErrRemoteDownloadTimeout = errors.New("the source download timed out")
+
+// ErrRemoteFetchLimit is returned (wrapped) when a fetch exceeds a limit
+// set in FetchOptions.
+var ErrRemoteFetchLimit = errors.New("remote template source exceeds the size or file-count limit")
+
+// fetchBudget tracks the limits of one fetch. A nil *fetchBudget is
+// unlimited.
+type fetchBudget struct {
+	maxBytes    int64
+	maxFiles    int
+	maxUnpacked int64
+	bytes       int64
+	files       int
+	// seen holds the directories already counted, keyed by destination
+	// root and relative path, so the parents a file write creates
+	// implicitly count toward maxFiles once each.
+	seen map[string]struct{}
+}
+
+// maxFetchEntryName caps the length of one entry name in a limited fetch,
+// so deep or long names cannot be used to create many directories or hold
+// much memory.
+const maxFetchEntryName = 1024
+
+// newFetchBudget returns the budget for opts, or nil when it sets no limit.
+func newFetchBudget(opts FetchOptions) *fetchBudget {
+	if opts.MaxBytes <= 0 && opts.MaxFiles <= 0 && opts.MaxUnpackedBytes <= 0 {
+		return nil
+	}
+	return &fetchBudget{maxBytes: opts.MaxBytes, maxFiles: opts.MaxFiles, maxUnpacked: opts.MaxUnpackedBytes}
+}
+
+// addEntry counts one file or directory written.
+func (b *fetchBudget) addEntry() error {
+	if b == nil {
+		return nil
+	}
+	b.files++
+	if b.maxFiles > 0 && b.files > b.maxFiles {
+		return fmt.Errorf("%w (more than %d files and directories)", ErrRemoteFetchLimit, b.maxFiles)
+	}
+	return nil
+}
+
+// addPath counts the entry rel (slash or OS separated, relative to the
+// destination root) and every parent directory of it not counted before
+// under the same root. isDir marks rel itself as a directory.
+func (b *fetchBudget) addPath(root, rel string, isDir bool) error {
+	if b == nil {
+		return nil
+	}
+	if len(rel) > maxFetchEntryName {
+		return fmt.Errorf("%w (an entry name is longer than %d bytes)", ErrRemoteFetchLimit, maxFetchEntryName)
+	}
+	if b.seen == nil {
+		b.seen = make(map[string]struct{})
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	last := len(parts) - 1
+	for i := range parts {
+		if i == last && !isDir {
+			return b.addEntry()
+		}
+		key := root + "\x00" + strings.Join(parts[:i+1], "/")
+		if _, ok := b.seen[key]; ok {
+			continue
+		}
+		b.seen[key] = struct{}{}
+		if err := b.addEntry(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// content wraps r, the content of a file being written, so that reading
+// past the byte budget fails.
+func (b *fetchBudget) content(r io.Reader) io.Reader {
+	if b == nil || b.maxBytes <= 0 {
+		return r
+	}
+	return &budgetReader{r: r, b: b}
+}
+
+// unpacked wraps r, a decompressed archive stream, so that reading more
+// than the unpacked limit fails. Each pass over an archive gets its own cap.
+func (b *fetchBudget) unpacked(r io.Reader) io.Reader {
+	if b == nil || b.maxUnpacked <= 0 {
+		return r
+	}
+	return &limitedStream{r: r, remaining: b.maxUnpacked, limit: b.maxUnpacked}
+}
+
+// rcloneLimits returns the byte and file caps for an rclone copy (0 means
+// no cap).
+func (b *fetchBudget) rcloneLimits() (int64, int) {
+	if b == nil {
+		return 0, 0
+	}
+	return b.maxBytes, b.maxFiles
+}
+
+type budgetReader struct {
+	r io.Reader
+	b *fetchBudget
+}
+
+func (br *budgetReader) Read(p []byte) (int, error) {
+	if rem := br.b.maxBytes - br.b.bytes; int64(len(p)) > rem+1 {
+		if rem < 0 {
+			rem = 0
+		}
+		p = p[:rem+1]
+	}
+	n, err := br.r.Read(p)
+	br.b.bytes += int64(n)
+	if br.b.bytes > br.b.maxBytes {
+		return n, fmt.Errorf("%w (more than %d bytes)", ErrRemoteFetchLimit, br.b.maxBytes)
+	}
+	return n, err
+}
+
+type limitedStream struct {
+	r         io.Reader
+	remaining int64
+	limit     int64
+}
+
+func (l *limitedStream) Read(p []byte) (int, error) {
+	if int64(len(p)) > l.remaining+1 {
+		p = p[:l.remaining+1]
+	}
+	n, err := l.r.Read(p)
+	l.remaining -= int64(n)
+	if l.remaining < 0 {
+		return n, fmt.Errorf("%w (archive unpacks to more than %d bytes)", ErrRemoteFetchLimit, l.limit)
+	}
+	return n, err
+}
+
+// RemoteFetchResult holds the local cache directory and optional GitHub commit
+// SHA (40-char lowercase hex) captured during a remote template fetch.
+type RemoteFetchResult struct {
+	Path   string
+	Commit string
+	Ref    string
+}
+
+// FetchRemoteTemplateWithOptions is FetchRemoteTemplate with the download
+// hook, GitHub client/limits, and cache directory choice of opts. When a limit
+// is set (or PrivateCacheDir, or any GitHub folder fetch) and the fetch fails,
+// the partially filled cache directory is removed.
+func FetchRemoteTemplateWithOptions(ctx context.Context, uri string, opts FetchOptions) (string, error) {
+	res, err := FetchRemoteTemplateWithResult(ctx, uri, opts)
+	if err != nil {
+		return "", err
+	}
+	return res.Path, nil
+}
+
+// FetchRemoteTemplateWithResult is FetchRemoteTemplateWithOptions returning
+// both the local cache directory and the resolved GitHub commit SHA (when
+// fetched from a GitHub folder).
+func FetchRemoteTemplateWithResult(ctx context.Context, uri string, opts FetchOptions) (*RemoteFetchResult, error) {
+	budget := newFetchBudget(opts)
 	cacheDir, err := remoteCacheDir()
 	if err != nil {
-		return "", fmt.Errorf("failed to get cache directory: %w", err)
+		return nil, fmt.Errorf("failed to get cache directory: %w", err)
 	}
 
 	// Create a unique cache key based on the URI
 	cacheKey := generateCacheKey(uri)
-	templateCachePath := filepath.Join(cacheDir, cacheKey)
+	stableCachePath := filepath.Join(cacheDir, cacheKey)
+	templateCachePath := stableCachePath
 
-	// For now, always fetch fresh (could add caching logic later)
-	// Clean up any existing cache for this URI. If the old directory cannot
-	// be removed, the fetch fails: populating it anyway would mix the new
-	// content with whatever is left of the old.
-	if err := removeAllCache(templateCachePath); err != nil {
-		return "", fmt.Errorf("failed to remove the old cache directory %s: %w", templateCachePath, err)
+	lim := resolveSCMLimits(opts)
+	scmReg := resolveSCMRegistry(opts, lim)
+	remoteType, remoteProvider := detectRemoteSourceWithRegistry(uri, scmReg)
+	isSCM := remoteType == RemoteTypeSCM
+	usePrivateStaging := opts.PrivateCacheDir || isSCM
+	if usePrivateStaging {
+		// Stage into a private directory of this fetch's own, so concurrent
+		// fetches of the same URI cannot remove or mix each other's trees.
+		cacheRoot, err := openCreateScionDir(cacheDir, 0o755, scionfs.Options{Policy: scionfs.PolicyPrivateState})
+		if err != nil {
+			return nil, fmt.Errorf("failed to create cache directory: %w", err)
+		}
+		_ = cacheRoot.Close()
+		if templateCachePath, err = os.MkdirTemp(cacheDir, cacheKey+"-*"); err != nil {
+			return nil, fmt.Errorf("failed to create cache directory: %w", err)
+		}
+	} else {
+		// For now, always fetch fresh (could add caching logic later)
+		// Clean up any existing cache for this URI. If the old directory cannot
+		// be removed, the fetch fails: populating it anyway would mix the new
+		// content with whatever is left of the old.
+		if err := removeAllCache(templateCachePath); err != nil {
+			return nil, fmt.Errorf("failed to remove the old cache directory %s: %w", templateCachePath, err)
+		}
+
+		tplCacheDir, err := openCreateScionDir(templateCachePath, 0o755, scionfs.Options{Policy: scionfs.PolicyPrivateState})
+		if err != nil {
+			return nil, fmt.Errorf("failed to create cache directory: %w", err)
+		}
+		_ = tplCacheDir.Close()
 	}
 
-	if err := os.MkdirAll(templateCachePath, 0755); err != nil {
-		return "", fmt.Errorf("failed to create cache directory: %w", err)
+	cred := resolveFetchCredential(opts, remoteProvider)
+	f := &remoteFetcher{
+		download:    opts.Download,
+		budget:      budget,
+		scmRegistry: scmReg,
+		scmLimits:   &lim,
 	}
-
-	remoteType := DetectRemoteType(uri)
-
-	switch remoteType {
-	case RemoteTypeGitHub:
-		if err := fetchGitHubFolder(ctx, uri, templateCachePath, token); err != nil {
-			return "", fmt.Errorf("failed to fetch GitHub folder: %w", err)
+	if err := f.fetchInto(ctx, uri, templateCachePath, cred); err != nil {
+		if budget != nil || usePrivateStaging {
+			_ = removeRemoteCacheDirSafe(templateCachePath)
 		}
-	case RemoteTypeArchive:
-		if err := fetchArchive(ctx, uri, templateCachePath); err != nil {
-			return "", fmt.Errorf("failed to fetch archive: %w", err)
-		}
-	case RemoteTypeRclone:
-		if err := fetchRclone(ctx, uri, templateCachePath); err != nil {
-			return "", fmt.Errorf("failed to fetch via rclone: %w", err)
-		}
-	default:
-		return "", fmt.Errorf("unsupported remote template type: %s", uri)
+		return nil, err
 	}
 
 	// Whatever the fetch path, a fetched template holds regular files and
 	// directories only; refuse it (and drop the cache) otherwise.
 	if err := checkRegularTree(templateCachePath); err != nil {
-		_ = os.RemoveAll(templateCachePath)
-		return "", err
+		_ = removeRemoteCacheDirSafe(templateCachePath)
+		return nil, err
 	}
 
-	return templateCachePath, nil
+	finalPath := templateCachePath
+	if isSCM && !opts.PrivateCacheDir {
+		// Non-private callers (such as FindTemplateWithContext) do not remove
+		// the returned cache directory; swap the private staging dir into the
+		// stable per-URI cache directory so repeated resolutions do not leak
+		// unbounded cache directories.
+		swapped, err := swapRemoteCacheDir(stableCachePath, templateCachePath)
+		if err != nil {
+			_ = removeRemoteCacheDirSafe(templateCachePath)
+			return nil, err
+		}
+		finalPath = swapped
+	}
+
+	return &RemoteFetchResult{
+		Path:   finalPath,
+		Commit: f.sourceCommit,
+	}, nil
+}
+
+// remoteCacheSwapMu serializes in-process swaps into a stable per-URI remote
+// template cache directory so concurrent resolutions never leave orphaned
+// staging directories behind.
+var remoteCacheSwapMu gosync.Mutex
+
+// swapRemoteCacheDir atomically replaces stablePath with stagingPath (both
+// siblings in the same cache directory), removing the previous directory and
+// handling concurrent swaps cleanly.
+func swapRemoteCacheDir(stablePath, stagingPath string) (string, error) {
+	remoteCacheSwapMu.Lock()
+	defer remoteCacheSwapMu.Unlock()
+
+	if err := os.Rename(stagingPath, stablePath); err == nil {
+		return stablePath, nil
+	}
+
+	oldPath := stagingPath + ".old"
+	if err := os.Rename(stablePath, oldPath); err != nil && !os.IsNotExist(err) {
+		// Another process may have already replaced stablePath; if it is a
+		// usable directory, drop our losing staging dir and use it.
+		if info, statErr := os.Stat(stablePath); statErr == nil && info.IsDir() {
+			_ = removeRemoteCacheDirSafe(stagingPath)
+			return stablePath, nil
+		}
+		return "", fmt.Errorf("failed to rotate old cache directory %s: %w", stablePath, err)
+	}
+
+	if err := os.Rename(stagingPath, stablePath); err != nil {
+		_ = removeRemoteCacheDirSafe(stagingPath)
+		// If a concurrent process placed stablePath in the window, keep it
+		// and clean up our rotated oldPath.
+		if info, statErr := os.Stat(stablePath); statErr == nil && info.IsDir() {
+			_ = removeRemoteCacheDirSafe(oldPath)
+			return stablePath, nil
+		}
+		// Best-effort restore of the previous cache directory.
+		_ = os.Rename(oldPath, stablePath)
+		return "", fmt.Errorf("failed to swap staged cache directory into %s: %w", stablePath, err)
+	}
+
+	_ = removeRemoteCacheDirSafe(oldPath)
+	return stablePath, nil
+}
+
+func isNonZeroCredential(c scmfetch.Credential) bool {
+	return c.Token != "" || c.Scope != "" || c.Hint != "" || c.Kind != scmfetch.CredAnonymous
+}
+
+func envCredentialScope(provider scm.Provider, token string) string {
+	fp := scmfetch.TokenFingerprint(token)[:32]
+	if provider == "" || provider == scm.GitHub {
+		return "env:" + fp
+	}
+	return string(provider) + ":env:" + fp
+}
+
+func resolveFetchCredential(opts FetchOptions, provider scm.Provider) scmfetch.Credential {
+	if isNonZeroCredential(opts.SCMCredential) {
+		return opts.SCMCredential
+	}
+	// Legacy GitHub-only credential fields apply only to GitHub fetches so a
+	// GitHub token can never cross onto another provider's wire.
+	if provider == "" || provider == scm.GitHub {
+		if isNonZeroCredential(opts.GitHubCredential) {
+			return opts.GitHubCredential
+		}
+		if opts.AuthToken != "" {
+			return scmfetch.Credential{
+				Token: opts.AuthToken,
+				Scope: envCredentialScope(provider, opts.AuthToken),
+				Kind:  scmfetch.CredEnv,
+			}
+		}
+	}
+	return scmfetch.Credential{
+		Scope: scmfetch.AnonScope,
+		Kind:  scmfetch.CredAnonymous,
+	}
+}
+
+// EnvSCMCredential resolves the local CLI/process environment credential for
+// repo in deepest-first scmauth convention key order followed by the
+// provider's default key (e.g. GH_{OWNER}__{REPO} > GH_{OWNER} > GITHUB_TOKEN
+// for GitHub; GL_{GRP}__{SUB}__{PROJ} > ... > GL_{GRP} > GITLAB_TOKEN for
+// GitLab). Keys are read only for repo's own provider. Unknown providers or
+// empty paths return an anonymous credential without reading environment
+// variables.
+func EnvSCMCredential(repo scm.Repo) scmfetch.Credential {
+	cred, _ := EnvSCMCredentialWithName(repo)
+	return cred
+}
+
+// EnvSCMCredentialWithName is EnvSCMCredential returning the environment
+// variable name that supplied the token (or "" when anonymous), so callers can
+// log the variable name without ever logging its value.
+func EnvSCMCredentialWithName(repo scm.Repo) (scmfetch.Credential, string) {
+	if !repo.Provider.Valid() || len(repo.Path) == 0 {
+		return scmfetch.Credential{Scope: scmfetch.AnonScope, Kind: scmfetch.CredAnonymous}, ""
+	}
+	val, name := scmauth.Lookup(repo, os.Getenv)
+	if val == "" {
+		return scmfetch.Credential{Scope: scmfetch.AnonScope, Kind: scmfetch.CredAnonymous}, ""
+	}
+	return scmfetch.Credential{
+		Token: val,
+		Scope: envCredentialScope(repo.Provider, val),
+		Kind:  scmfetch.CredEnv,
+	}, name
+}
+
+// EnvSCMCredentialForURL resolves the local CLI/process environment credential
+// for sourceURL via SCMRepoForURL and EnvSCMCredential. Non-SCM sources
+// (archives, rclone, unregistered providers, invalid URLs) return an anonymous
+// credential without reading environment variables.
+func EnvSCMCredentialForURL(sourceURL string) scmfetch.Credential {
+	cred, _ := EnvSCMCredentialForURLWithName(sourceURL)
+	return cred
+}
+
+// EnvSCMCredentialForURLWithName is EnvSCMCredentialForURL returning the
+// environment variable name that supplied the token (or "" when anonymous).
+func EnvSCMCredentialForURLWithName(sourceURL string) (scmfetch.Credential, string) {
+	repo, ok := SCMRepoForURL(sourceURL)
+	if !ok {
+		return scmfetch.Credential{Scope: scmfetch.AnonScope, Kind: scmfetch.CredAnonymous}, ""
+	}
+	return EnvSCMCredentialWithName(repo)
+}
+
+// remoteFetcher carries the download hook, SCM registry, and budget of one
+// fetch.
+type remoteFetcher struct {
+	download     RemoteDownloadFunc
+	budget       *fetchBudget
+	scmRegistry  *scmfetch.Registry
+	scmLimits    *scmfetch.Limits
+	sourceCommit string
+}
+
+// fetchInto fetches uri into the existing directory destPath.
+func (f *remoteFetcher) fetchInto(ctx context.Context, uri, destPath string, cred scmfetch.Credential) error {
+	reg := f.scmRegistry
+	if reg == nil {
+		reg = activeDetectionRegistry()
+	}
+	remoteType, remoteProvider := detectRemoteSourceWithRegistry(uri, reg)
+	switch remoteType {
+	case RemoteTypeSCM:
+		if err := f.fetchSCMFolder(ctx, uri, destPath, cred); err != nil {
+			return fmt.Errorf("failed to fetch %s folder: %w", remoteProvider.DisplayName(), err)
+		}
+	case RemoteTypeArchive:
+		if err := f.fetchArchive(ctx, uri, destPath); err != nil {
+			return fmt.Errorf("failed to fetch archive: %w", err)
+		}
+	case RemoteTypeRclone:
+		if err := f.fetchRclone(ctx, uri, destPath); err != nil {
+			return fmt.Errorf("failed to fetch via rclone: %w", err)
+		}
+	default:
+		if f.budget != nil {
+			return errors.New("unsupported remote template type")
+		}
+		return fmt.Errorf("unsupported remote template type: %s", uri)
+	}
+	return nil
+}
+
+// remoteHTTPStatusError records a non-200 HTTP response from the default
+// client download path without exposing request headers or response bodies.
+type remoteHTTPStatusError struct {
+	what   string
+	status int
+}
+
+func (e *remoteHTTPStatusError) Error() string {
+	if e.what == "archive" {
+		return fmt.Sprintf("failed to download archive: HTTP %d", e.status)
+	}
+	return fmt.Sprintf("%s download failed: HTTP %d", e.what, e.status)
+}
+
+// get downloads rawURL with the download hook, or with http.DefaultClient
+// when there is none. A non-200 answer is an error naming its status only
+// for the default client; the hook reports its own errors. When authorization
+// is non-empty, it is sent only to rawURL's own HTTPS host and never forwarded
+// on redirects to any other host, subdomain, or plain HTTP.
+func (f *remoteFetcher) get(ctx context.Context, rawURL, authorization, what string) (io.ReadCloser, error) {
+	if f.download != nil {
+		body, err := f.download(ctx, rawURL, authorization)
+		if err != nil {
+			return nil, err
+		}
+		return io.NopCloser(bytes.NewReader(body)), nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request: %w", err)
+	}
+	client := http.DefaultClient
+	if authorization != "" {
+		req.Header.Set("Authorization", authorization)
+		c := *http.DefaultClient
+		origCheck := c.CheckRedirect
+		initialHost := req.URL.Host
+		c.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+			if origCheck != nil {
+				if err := origCheck(next, via); err != nil {
+					return err
+				}
+			} else if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			// Never forward Authorization to any other host (including
+			// subdomains or codeload.github.com) or over plain HTTP.
+			if !strings.EqualFold(next.URL.Scheme, "https") || !strings.EqualFold(next.URL.Host, initialHost) {
+				next.Header.Del("Authorization")
+			}
+			return nil
+		}
+		client = &c
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("failed to download %s: %w", what, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		return nil, &remoteHTTPStatusError{what: what, status: resp.StatusCode}
+	}
+	return resp.Body, nil
 }
 
 // checkRegularTree returns an error if the tree at dir contains anything
@@ -255,593 +799,271 @@ func generateCacheKey(uri string) string {
 	return fmt.Sprintf("%x", hash[:8]) // Use first 8 bytes (16 hex chars)
 }
 
-// fetchGitHubFolder fetches a folder from a GitHub repository.
-// Uses the GitHub tarball API (plain HTTPS, no git binary required),
-// with a fallback to sparse git checkout. When token is non-empty it is
-// used for authentication (e.g. a GitHub App installation token).
-func fetchGitHubFolder(ctx context.Context, uri string, destPath string, token string) error {
-	parsed, err := parseGitHubURL(uri)
+// LocalSCMProviderBuilder constructs an scmfetch.Fetcher for a local CLI
+// (NetworkSystem) fetch with the given limits.
+type LocalSCMProviderBuilder func(lim scmfetch.Limits) scmfetch.Fetcher
+
+var (
+	localSCMProvidersMu gosync.RWMutex
+	localSCMProviders   = map[scm.Provider]LocalSCMProviderBuilder{
+		scm.GitHub:      defaultLocalGitHubFetcher,
+		scm.GitLab:      defaultLocalGitLabFetcher,
+		scm.AzureDevOps: defaultLocalADOFetcher,
+		scm.Bitbucket:   defaultLocalBitbucketFetcher,
+	}
+)
+
+// registerLocalSCMProvider registers a provider builder used by
+// NewLocalSCMRegistry for local CLI remote template fetches.
+func registerLocalSCMProvider(p scm.Provider, build LocalSCMProviderBuilder) {
+	if !p.Valid() || build == nil {
+		return
+	}
+	localSCMProvidersMu.Lock()
+	defer localSCMProvidersMu.Unlock()
+	localSCMProviders[p] = build
+}
+
+// defaultGitHubClientForTest, when non-nil, overrides defaultLocalGitHubClient
+// so tests in pkg/config, cmd, and pkg/hub can inject an httptest-backed
+// githubfetch.Client without contacting the network.
+var defaultGitHubClientForTest *githubfetch.Client
+
+// SetGitHubClientForTest replaces the default githubfetch.Client used by
+// FetchRemoteTemplate for GitHub folder fetches when FetchOptions.GitHubClient
+// and FetchOptions.SCMRegistry are nil, and returns a func that restores the
+// previous client.
+//
+// TEST-ONLY: never call this from production code. It mutates package-global
+// state and is not safe for use from parallel tests.
+func SetGitHubClientForTest(c *githubfetch.Client) (restore func()) {
+	prev := defaultGitHubClientForTest
+	defaultGitHubClientForTest = c
+	return func() { defaultGitHubClientForTest = prev }
+}
+
+// defaultSCMRegistryForTest, when non-nil, overrides NewLocalSCMRegistry for
+// detection, URL parsing, and fetching when FetchOptions.SCMRegistry is nil.
+var defaultSCMRegistryForTest *scmfetch.Registry
+
+// SetSCMRegistryForTest replaces the default *scmfetch.Registry used by
+// DetectRemoteSource, SCMRepoForURL, ValidateRemoteURI, and
+// FetchRemoteTemplate* when FetchOptions.SCMRegistry is nil, and returns a
+// func that restores the previous registry.
+//
+// TEST-ONLY: never call this from production code. It mutates package-global
+// state and is not safe for use from parallel tests.
+func SetSCMRegistryForTest(r *scmfetch.Registry) (restore func()) {
+	prev := defaultSCMRegistryForTest
+	defaultSCMRegistryForTest = r
+	return func() { defaultSCMRegistryForTest = prev }
+}
+
+func resolveSCMLimits(opts FetchOptions) scmfetch.Limits {
+	if opts.SCMLimits != nil {
+		return *opts.SCMLimits
+	}
+	if opts.GitHubLimits != nil {
+		return *opts.GitHubLimits
+	}
+	return scmfetch.ImportLocalLimits()
+}
+
+func resolveSCMRegistry(opts FetchOptions, lim scmfetch.Limits) *scmfetch.Registry {
+	if opts.SCMRegistry != nil {
+		return opts.SCMRegistry
+	}
+	if defaultSCMRegistryForTest != nil && opts.GitHubClient == nil {
+		return defaultSCMRegistryForTest
+	}
+	reg := NewLocalSCMRegistry(lim)
+	if opts.GitHubClient != nil {
+		reg.Register(githubfetch.NewFetcher(opts.GitHubClient))
+	}
+	return reg
+}
+
+// NewLocalSCMRegistry builds an *scmfetch.Registry populated with every
+// registered local SCM provider (GitHub, GitLab, Azure DevOps, and Bitbucket
+// by default), each configured with remotefetch.NetworkSystem and lim.
+func NewLocalSCMRegistry(lim scmfetch.Limits) *scmfetch.Registry {
+	localSCMProvidersMu.RLock()
+	builders := make([]LocalSCMProviderBuilder, 0, len(localSCMProviders))
+	for _, b := range localSCMProviders {
+		builders = append(builders, b)
+	}
+	localSCMProvidersMu.RUnlock()
+
+	reg := scmfetch.NewRegistry(nil)
+	for _, build := range builders {
+		if f := build(lim); f != nil {
+			reg.Register(f)
+		}
+	}
+	return reg
+}
+
+// activeDetectionRegistry returns the registry used for URI detection,
+// validation, and repo extraction: defaultSCMRegistryForTest when installed in
+// tests, otherwise a fresh local registry built with NewLocalSCMRegistry.
+func activeDetectionRegistry() *scmfetch.Registry {
+	if defaultSCMRegistryForTest != nil {
+		return defaultSCMRegistryForTest
+	}
+	return NewLocalSCMRegistry(scmfetch.ImportLocalLimits())
+}
+
+func defaultLocalGitHubFetcher(lim scmfetch.Limits) scmfetch.Fetcher {
+	return githubfetch.NewFetcher(defaultLocalGitHubClient(lim))
+}
+
+func defaultLocalGitHubClient(lim githubfetch.Limits) *githubfetch.Client {
+	if defaultGitHubClientForTest != nil {
+		return defaultGitHubClientForTest
+	}
+	ep := githubfetch.DefaultEndpoint()
+	reqTimeout := lim.RequestTimeout
+	if reqTimeout <= 0 {
+		reqTimeout = lim.Timeout
+	}
+	doer := githubfetch.NewDoer(ep, remotefetch.NetworkSystem, lim.MaxDownload, reqTimeout, slog.Default())
+	return githubfetch.New(githubfetch.Options{
+		Endpoint:   ep,
+		Doer:       doer,
+		Cooldown:   githubfetch.SharedCooldown(),
+		MaxRetries: 3,
+	})
+}
+
+func defaultLocalGitLabFetcher(lim scmfetch.Limits) scmfetch.Fetcher {
+	ep := gitlabfetch.DefaultEndpoint()
+	reqTimeout := lim.RequestTimeout
+	if reqTimeout <= 0 {
+		reqTimeout = lim.Timeout
+	}
+	doer := scmfetch.NewDoer(ep.AllowedHosts(), remotefetch.NetworkSystem, lim.MaxDownload, reqTimeout, slog.Default())
+	return gitlabfetch.NewFetcher(gitlabfetch.New(gitlabfetch.Options{
+		Endpoint:   ep,
+		Doer:       doer,
+		MaxRetries: 3,
+	}))
+}
+
+func defaultLocalADOFetcher(lim scmfetch.Limits) scmfetch.Fetcher {
+	ep := adofetch.DefaultEndpoint()
+	reqTimeout := lim.RequestTimeout
+	if reqTimeout <= 0 {
+		reqTimeout = lim.Timeout
+	}
+	doer := scmfetch.NewNoRedirectDoer(ep.AllowedHosts(), remotefetch.NetworkSystem, lim.MaxDownload, reqTimeout, slog.Default())
+	return adofetch.NewFetcher(adofetch.New(adofetch.Options{
+		Endpoint:   ep,
+		Doer:       doer,
+		MaxRetries: 3,
+	}))
+}
+
+func defaultLocalBitbucketFetcher(lim scmfetch.Limits) scmfetch.Fetcher {
+	ep := bitbucketfetch.DefaultEndpoint()
+	reqTimeout := lim.RequestTimeout
+	if reqTimeout <= 0 {
+		reqTimeout = lim.Timeout
+	}
+	doer := scmfetch.NewDoer(ep.AllowedHosts(), remotefetch.NetworkSystem, lim.MaxDownload, reqTimeout, slog.Default())
+	return bitbucketfetch.NewFetcher(bitbucketfetch.New(bitbucketfetch.Options{
+		Endpoint:   ep,
+		Doer:       doer,
+		MaxRetries: 3,
+	}))
+}
+
+// parseSCMURLWithRegistry dispatches uri directly to the detected provider's
+// ParseWebURL when its host is registered in reg, so provider-specific errors
+// (such as GitHub's "invalid GitHub source URL (...)" for http://, non-443
+// ports, and userinfo) retain their provider name rather than falling back to
+// scmfetch.Registry.ForURL's generic "SCM" pre-check errors.
+func parseSCMURLWithRegistry(reg *scmfetch.Registry, uri string) (scmfetch.Fetcher, scmfetch.Source, error) {
+	if reg != nil {
+		if u, err := url.Parse(uri); err == nil {
+			if entry, ok := reg.HostTable().LookupWebHost(u.Hostname()); ok {
+				if f, registered := reg.Fetcher(entry.Provider); registered {
+					src, perr := f.ParseWebURL(uri)
+					return f, src, perr
+				}
+			}
+		}
+	}
+	return reg.ForURL(uri)
+}
+
+// fetchSCMFolder fetches a folder from a registered SCM repository via
+// scmfetch.Registry into destPath opened as an *os.Root. No git binary is
+// invoked.
+func (f *remoteFetcher) fetchSCMFolder(ctx context.Context, uri, destPath string, cred scmfetch.Credential) error {
+	lim := scmfetch.ImportLocalLimits()
+	if f.scmLimits != nil {
+		lim = *f.scmLimits
+	}
+	reg := f.scmRegistry
+	if reg == nil {
+		reg = resolveSCMRegistry(FetchOptions{}, lim)
+	}
+	fetcher, src, err := parseSCMURLWithRegistry(reg, uri)
 	if err != nil {
 		return err
 	}
-
-	// Resolve branch names that may contain slashes
-	resolveGitHubRef(ctx, parsed, token)
-
-	if _, err := cleanRemoteSubPath(parsed.Path); err != nil {
-		return err
+	root, err := os.OpenRoot(destPath)
+	if err != nil {
+		return fmt.Errorf("failed to open staging directory: %w", err)
 	}
-
-	// Try GitHub tarball download first (works without git installed)
-	err = fetchGitHubTarball(ctx, parsed, destPath, token)
-	if err == nil {
-		return nil
+	res, fetchErr := fetcher.FetchFolder(ctx, src, cred, root, lim)
+	closeErr := root.Close()
+	if fetchErr != nil {
+		return fetchErr
 	}
-	if errors.Is(err, errRemoteContentRefused) {
-		// The content was fetched but refused; a sparse checkout of the
-		// same content would be refused too, so keep the clear error.
-		return err
+	if closeErr != nil {
+		return closeErr
 	}
-
-	// Fall back to sparse git checkout
-	return sparseGitCheckout(ctx, parsed, destPath, token)
+	f.sourceCommit = res.CommitSHA
+	return nil
 }
 
-// errRemoteContentRefused marks errors where fetched template content (or the
-// requested sub-path) is refused, as opposed to a download or checkout
-// failure. fetchGitHubFolder does not fall back to a sparse checkout for it.
-var errRemoteContentRefused = errors.New("remote template content refused")
-
-// cleanRemoteSubPath returns subPath cleaned ("." for the repository root).
-// It refuses a sub-path that is not local to the repository (absolute, or
-// with ".." leaving it) or that has a .git component.
-func cleanRemoteSubPath(subPath string) (string, error) {
-	sub := filepath.Clean(subPath)
-	if subPath == "" {
-		sub = "."
-	}
-	if !filepath.IsLocal(sub) {
-		return "", fmt.Errorf("path %s is not inside the repository: %w", subPath, errRemoteContentRefused)
-	}
-	for _, part := range strings.Split(sub, string(filepath.Separator)) {
-		if part == ".git" {
-			return "", fmt.Errorf("path %s is inside a .git directory: %w", subPath, errRemoteContentRefused)
-		}
-	}
-	return sub, nil
-}
-
-// GitLsRemoteFunc runs `git ls-remote --heads <repoURL>` and returns its
-// stdout, authenticating with token when it is non-empty. repoURL is the plain
-// repository URL. It is the signature of the ls-remote seam used by
-// resolveGitHubRef.
-type GitLsRemoteFunc func(ctx context.Context, repoURL, token string) ([]byte, error)
-
-// gitLsRemote is the ls-remote runner used by resolveGitHubRef. It is a
-// package-level variable only so tests can replace it (see
-// SetGitLsRemoteForTest); production code never reassigns it.
-var gitLsRemote GitLsRemoteFunc = execGitLsRemote
-
-// gitLsRemoteTimeout bounds a single production `git ls-remote` invocation so
-// a stalled connection to the remote cannot hang a template import forever
-// (ptone/scion#3749). It is a variable only so tests can shorten it.
+// gitLsRemoteTimeout bounds a single production `git ls-remote` invocation for
+// welcome-project pinned ref resolution (execGitLsRemoteRef).
 var gitLsRemoteTimeout = 30 * time.Second
 
-// gitLsRemoteWaitDelay bounds how long execGitLsRemote waits for the git
-// process's output pipes to close after the timeout kills git. Without it, a
-// helper child (e.g. git-remote-https) that inherited the pipes could keep
-// cmd.Output blocked after git itself was killed.
+// gitLsRemoteWaitDelay bounds how long execGitLsRemoteRef waits for the git
+// process's output pipes to close after the timeout kills git.
 var gitLsRemoteWaitDelay = 5 * time.Second
 
-// execGitLsRemote is the production ls-remote runner: it shells out to the
-// git binary as host-side git (util.HostGitArgs, util.HostGitEnv) with the
-// remote authentication layer (util.HostGitRemoteEnv): no host credential, and
-// without a token git runs anonymously. When token is non-empty, git
-// authenticates through the credential helper scoped to repoURL's host only.
-// The invocation is bounded by gitLsRemoteTimeout (a shorter deadline on ctx
-// still wins); if that bound fires, a descriptive timeout error naming
-// owner/repo is returned.
-func execGitLsRemote(ctx context.Context, repoURL, token string) ([]byte, error) {
-	tctx, cancel := context.WithTimeout(ctx, gitLsRemoteTimeout)
-	defer cancel()
-
-	cmd := exec.CommandContext(tctx, "git", append(util.HostGitArgs(), "ls-remote", "--heads", repoURL)...)
-	cmd.Env = util.HostGitRemoteEnv(util.HostGitEnv(os.Environ()), repoURL, token)
-	cmd.WaitDelay = gitLsRemoteWaitDelay
-	out, err := cmd.Output()
-	if err != nil && ctx.Err() == nil && errors.Is(tctx.Err(), context.DeadlineExceeded) {
-		// Our own bound fired (not the caller's ctx). Name the repository as
-		// owner/repo only, with any URL credentials stripped.
-		return out, fmt.Errorf("git ls-remote for %s timed out after %s: %w",
-			redactedRepoName(repoURL), gitLsRemoteTimeout, context.DeadlineExceeded)
-	}
-	return out, err
-}
-
-// redactedRepoName returns the "owner/repo" portion of a git remote URL with
-// any credentials stripped, for use in logs and error messages.
+// redactedRepoName returns the "owner/repo" portion of a git remote URL using
+// the shared urlredact.HostAndPath rule, for use in logs and error messages.
 func redactedRepoName(repoURL string) string {
-	u, err := url.Parse(repoURL)
-	if err != nil || u.Path == "" {
+	u, ok := urlredact.HostAndPath(repoURL)
+	if !ok || u.Path == "" {
 		return "<unknown repository>"
 	}
 	return strings.TrimSuffix(strings.TrimPrefix(u.Path, "/"), ".git")
 }
 
-// SetGitLsRemoteForTest replaces the git ls-remote runner used when resolving
-// GitHub branch names that contain slashes, and returns a func that restores
-// the previous runner. It exists so tests in other packages (e.g. pkg/hub)
-// can keep remote-import paths hermetic instead of shelling out to a real
-// `git ls-remote` against github.com (ptone/scion#3670).
-//
-// TEST-ONLY: never call this from production code. It mutates package-global
-// state and is not safe for use from parallel tests.
-func SetGitLsRemoteForTest(fn GitLsRemoteFunc) (restore func()) {
-	prev := gitLsRemote
-	gitLsRemote = fn
-	return func() { gitLsRemote = prev }
+// SCMRepoForURL returns the canonical SCM repository identity of uri when
+// FetchRemoteTemplate would fetch it as an SCM folder (a remote type that
+// dispatches through scmfetch.Registry and sends a provider credential).
+// ok is false for archive, rclone, unregistered providers, and invalid URLs.
+func SCMRepoForURL(uri string) (scm.Repo, bool) {
+	return scmRepoForURLWithRegistry(uri, activeDetectionRegistry())
 }
 
-// resolveGitHubRef uses git ls-remote to disambiguate branch names that may
-// contain slashes. It updates parts.Branch and parts.Path in place.
-// Falls back to the naive parse if git is unavailable or fails (silently),
-// or if ls-remote times out (with one warning log line).
-func resolveGitHubRef(ctx context.Context, parts *GitHubURLParts, token string) {
-	afterTree := parts.Branch
-	if parts.Path != "" {
-		afterTree = parts.Branch + "/" + parts.Path
+func scmRepoForURLWithRegistry(uri string, reg *scmfetch.Registry) (scm.Repo, bool) {
+	typ, _ := detectRemoteSourceWithRegistry(uri, reg)
+	if typ != RemoteTypeSCM {
+		return scm.Repo{}, false
 	}
-
-	if !strings.Contains(afterTree, "/") {
-		return
+	_, src, err := reg.ForURL(uri)
+	if err != nil || !src.Repo.Provider.Valid() || len(src.Repo.Path) == 0 {
+		return scm.Repo{}, false
 	}
-
-	repoURL := fmt.Sprintf("https://github.com/%s/%s.git", parts.Owner, parts.Repo)
-
-	output, err := gitLsRemote(ctx, repoURL, token)
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			// Keep the naive parse, but make the stall visible. The error text
-			// names owner/repo only.
-			slog.Warn("git ls-remote timed out; using naive branch/path parse",
-				"repo", parts.Owner+"/"+parts.Repo, "error", err)
-		}
-		return
-	}
-
-	refs := make(map[string]bool)
-	for _, line := range strings.Split(strings.TrimSpace(string(output)), "\n") {
-		line = strings.TrimRight(line, "\r")
-		if line == "" {
-			continue
-		}
-		fields := strings.SplitN(line, "\t", 2)
-		if len(fields) == 2 {
-			ref := strings.TrimPrefix(fields[1], "refs/heads/")
-			refs[ref] = true
-		}
-	}
-
-	if branch, path, ok := matchBranchFromRefs(afterTree, refs); ok {
-		parts.Branch = branch
-		parts.Path = path
-	}
-}
-
-// matchBranchFromRefs finds the longest branch name from refs that is a prefix
-// of afterTree (the URL path segments after "tree/").
-func matchBranchFromRefs(afterTree string, refs map[string]bool) (branch, path string, found bool) {
-	bestMatch := ""
-	for ref := range refs {
-		if ref == afterTree || strings.HasPrefix(afterTree, ref+"/") {
-			if len(ref) > len(bestMatch) {
-				bestMatch = ref
-			}
-		}
-	}
-
-	if bestMatch == "" {
-		return "", "", false
-	}
-
-	rest := strings.TrimPrefix(afterTree, bestMatch)
-	return bestMatch, strings.TrimPrefix(rest, "/"), true
-}
-
-// fetchGitHubTarball downloads the repo tarball from GitHub and extracts the
-// desired sub-path. This uses plain HTTPS and does not require git or svn.
-// When token is non-empty it is sent as a Bearer authorization header.
-func fetchGitHubTarball(ctx context.Context, parts *GitHubURLParts, destPath string, token string) error {
-	branch := parts.Branch
-	if branch == "" {
-		branch = "main"
-	}
-
-	tarballURL := fmt.Sprintf("https://github.com/%s/%s/archive/refs/heads/%s.tar.gz",
-		parts.Owner, parts.Repo, branch)
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, tarballURL, nil)
-	if err != nil {
-		return fmt.Errorf("failed to create request: %w", err)
-	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("failed to download tarball: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("tarball download failed: HTTP %d", resp.StatusCode)
-	}
-
-	// Save to a temp file
-	tmpFile, err := os.CreateTemp("", "scion-gh-tarball-*.tar.gz")
-	if err != nil {
-		return fmt.Errorf("failed to create temp file: %w", err)
-	}
-	tmpPath := tmpFile.Name()
-	defer func() { _ = os.Remove(tmpPath) }()
-
-	if _, err := io.Copy(tmpFile, resp.Body); err != nil {
-		_ = tmpFile.Close()
-		return fmt.Errorf("failed to save tarball: %w", err)
-	}
-	_ = tmpFile.Close()
-
-	// If no sub-path, extract directly to destPath
-	subPath := strings.TrimRight(parts.Path, "/")
-	if subPath == "" {
-		return extractTarGz(tmpPath, destPath)
-	}
-
-	// Extract to a temp directory, then copy the desired sub-path
-	tmpExtract, err := os.MkdirTemp("", "scion-gh-extract-*")
-	if err != nil {
-		return fmt.Errorf("failed to create temp directory: %w", err)
-	}
-	defer func() { _ = os.RemoveAll(tmpExtract) }()
-
-	if err := extractTarGz(tmpPath, tmpExtract); err != nil {
-		return err
-	}
-
-	return copyDirExcludingGit(tmpExtract, subPath, destPath)
-}
-
-// GitHubURLParts contains parsed parts of a GitHub URL.
-type GitHubURLParts struct {
-	Owner  string
-	Repo   string
-	Branch string
-	Path   string
-}
-
-// parseGitHubURL extracts components from a GitHub folder URL.
-func parseGitHubURL(uri string) (*GitHubURLParts, error) {
-	// Patterns to match:
-	// https://github.com/owner/repo/tree/branch/path/to/folder
-	// https://github.com/owner/repo/tree/branch (repo root at branch)
-	// https://github.com/owner/repo/path/to/folder (defaults to main branch)
-	// https://github.com/owner/repo (repo root, defaults to main branch)
-
-	u, err := url.Parse(uri)
-	if err != nil {
-		return nil, fmt.Errorf("invalid URL: %w", err)
-	}
-
-	if u.Host != "github.com" {
-		return nil, fmt.Errorf("not a GitHub URL: %s", uri)
-	}
-
-	// Remove leading slash and split path
-	pathParts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
-
-	if len(pathParts) < 2 {
-		return nil, fmt.Errorf("invalid GitHub URL format, expected owner/repo: %s", uri)
-	}
-
-	result := &GitHubURLParts{
-		Owner: pathParts[0],
-		Repo:  pathParts[1],
-	}
-
-	// Check for tree/branch/path format
-	if len(pathParts) >= 4 && pathParts[2] == "tree" {
-		result.Branch = pathParts[3]
-		if len(pathParts) > 4 {
-			result.Path = strings.Join(pathParts[4:], "/")
-		}
-	} else if len(pathParts) == 2 {
-		// Just owner/repo, default to main branch
-		result.Branch = "main"
-	} else if len(pathParts) > 2 {
-		// Direct path without /tree/branch/ — default to main branch
-		// e.g., https://github.com/org/repo/some/path/.scion/templates
-		result.Branch = "main"
-		result.Path = strings.Join(pathParts[2:], "/")
-	}
-
-	// Trim trailing slashes from the path to normalise URLs like
-	// .../tree/main/harnesses/ that browsers copy with a trailing slash.
-	result.Path = strings.TrimRight(result.Path, "/")
-
-	return result, nil
-}
-
-// GitHubRepoForURL returns the owner and repository of uri when
-// FetchRemoteTemplate would fetch it as a GitHub folder (the only remote type
-// that sends a credential). ok is false for archive, rclone and other URLs,
-// and for GitHub URLs without an owner/repo path.
-func GitHubRepoForURL(uri string) (owner, repo string, ok bool) {
-	if DetectRemoteType(uri) != RemoteTypeGitHub {
-		return "", "", false
-	}
-	parts, err := parseGitHubURL(uri)
-	if err != nil || parts.Owner == "" || parts.Repo == "" {
-		return "", "", false
-	}
-	return parts.Owner, parts.Repo, true
-}
-
-// GitSparseCheckoutFunc performs a sparse checkout of parts (a GitHub repo,
-// branch and optional sub-path) into destPath, authenticating with token when
-// it is non-empty. It is the signature of the sparse-checkout seam used by
-// fetchGitHubFolder.
-type GitSparseCheckoutFunc func(ctx context.Context, parts *GitHubURLParts, destPath string, token string) error
-
-// sparseGitCheckout is the sparse-checkout runner used by fetchGitHubFolder
-// when the tarball download fails. It is a package-level variable only so
-// tests can replace it (see SetGitSparseCheckoutForTest); production code
-// never reassigns it.
-var sparseGitCheckout GitSparseCheckoutFunc = execSparseGitCheckout
-
-// SetGitSparseCheckoutForTest replaces the sparse git checkout runner used as
-// the fallback when a GitHub tarball download fails, and returns a func that
-// restores the previous runner. It exists so tests in other packages (e.g.
-// pkg/hub) can keep remote-import paths hermetic instead of shelling out to a
-// real `git fetch` against github.com (ptone/scion#3750).
-//
-// TEST-ONLY: never call this from production code. It mutates package-global
-// state and is not safe for use from parallel tests.
-func SetGitSparseCheckoutForTest(fn GitSparseCheckoutFunc) (restore func()) {
-	prev := sparseGitCheckout
-	sparseGitCheckout = fn
-	return func() { sparseGitCheckout = prev }
-}
-
-// ProductionGitSparseCheckoutForTest returns the production sparse-checkout
-// runner. Test binaries that install a hermetic runner for every test (pkg/hub
-// does, see SetGitSparseCheckoutForTest) use it to run the real checkout and
-// copy code in one test, with a fake git first on PATH so nothing reaches the
-// network.
-//
-// TEST-ONLY: never call this from production code.
-func ProductionGitSparseCheckoutForTest() GitSparseCheckoutFunc {
-	return execSparseGitCheckout
-}
-
-// execSparseGitCheckout is the production sparse-checkout runner: it performs
-// a sparse git checkout to get only the needed folder.
-// Every git command runs with the remote authentication layer
-// (util.HostGitRemoteEnv): no host credential, and without a token git runs
-// anonymously. When token is non-empty, git authenticates through the
-// credential helper scoped to the remote URL's host only.
-func execSparseGitCheckout(ctx context.Context, parts *GitHubURLParts, destPath string, token string) error {
-	// Create a temporary directory for the git clone
-	tmpDir, err := os.MkdirTemp("", "scion-git-sparse-*")
-	if err != nil {
-		return fmt.Errorf("failed to create temp directory: %w", err)
-	}
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-
-	repoURL := fmt.Sprintf("https://github.com/%s/%s.git", parts.Owner, parts.Repo)
-
-	// Host-side git for the template cache: run with the fixed pins (no
-	// repository hooks, fsmonitor, pager; ext transport off) and with the LFS
-	// smudge skipped, so the checkout below never resolves an LFS pointer
-	// through an endpoint named in the template's own tracked .lfsconfig.
-	// The remote layer applies to every command here; it changes nothing for
-	// the local ones (init, remote add, config, checkout). A token is offered
-	// to https://github.com and to no other endpoint.
-	gitEnv := util.HostGitRemoteEnv(
-		append(util.HostGitEnv(os.Environ()), "GIT_LFS_SKIP_SMUDGE=1"), repoURL, token)
-
-	// Initialize git repo with sparse checkout
-	commands := [][]string{
-		{"git", "init"},
-		{"git", "remote", "add", "origin", repoURL},
-		{"git", "config", "core.sparseCheckout", "true"},
-	}
-
-	for _, args := range commands {
-		cmd := exec.CommandContext(ctx, args[0], append(util.HostGitArgs(), args[1:]...)...)
-		cmd.Dir = tmpDir
-		cmd.Env = gitEnv
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("git command %v failed: %w", args, err)
-		}
-	}
-
-	// Write sparse-checkout config
-	sparseCheckoutPath := filepath.Join(tmpDir, ".git", "info", "sparse-checkout")
-	if err := os.MkdirAll(filepath.Dir(sparseCheckoutPath), 0755); err != nil {
-		return err
-	}
-
-	// If there's a path, only check out that path; otherwise, check out everything
-	sparsePattern := "/**"
-	if parts.Path != "" {
-		sparsePattern = parts.Path + "/**"
-	}
-	if err := os.WriteFile(sparseCheckoutPath, []byte(sparsePattern+"\n"), 0644); err != nil {
-		return fmt.Errorf("failed to write sparse-checkout config: %w", err)
-	}
-
-	// Fetch and checkout the branch
-	var stderrBuf strings.Builder
-	fetchCmd := exec.CommandContext(ctx, "git", append(util.HostGitArgs(), "fetch", "--depth=1", "origin", parts.Branch)...)
-	fetchCmd.Dir = tmpDir
-	fetchCmd.Env = gitEnv
-	fetchCmd.Stderr = &stderrBuf
-	if err := fetchCmd.Run(); err != nil {
-		detail := strings.TrimSpace(stderrBuf.String())
-		if detail != "" {
-			return fmt.Errorf("git fetch failed: %s", detail)
-		}
-		return fmt.Errorf("git fetch failed: %w", err)
-	}
-
-	stderrBuf.Reset()
-	checkoutCmd := exec.CommandContext(ctx, "git", append(util.HostGitArgs(), "checkout", parts.Branch)...)
-	checkoutCmd.Dir = tmpDir
-	checkoutCmd.Env = gitEnv
-	checkoutCmd.Stderr = &stderrBuf
-	if err := checkoutCmd.Run(); err != nil {
-		detail := strings.TrimSpace(stderrBuf.String())
-		if detail != "" {
-			return fmt.Errorf("git checkout failed: %s", detail)
-		}
-		return fmt.Errorf("git checkout failed: %w", err)
-	}
-
-	// Copy the desired folder to the destination, excluding .git. The
-	// checkout may contain symbolic links (git materialises them as links);
-	// copyDirExcludingGit never follows or copies them, so the template holds
-	// regular files and directories only.
-	return copyDirExcludingGit(tmpDir, parts.Path, destPath)
-}
-
-// copyDirExcludingGit copies the directory subPath of baseDir into dst,
-// excluding .git directories. subPath is relative to baseDir ("" or "." for
-// baseDir itself), must stay inside it, and must not name a .git directory
-// (cleanRemoteSubPath).
-//
-// Fetched content is untrusted, so the copy never follows symbolic links:
-//   - the source is read only through an os.Root opened at baseDir, so no
-//     path (including a ".." in subPath) can resolve outside it;
-//   - every component of subPath must be a real directory, not a link;
-//   - symbolic links and other non-regular entries inside the tree are
-//     skipped (logged), never followed or recreated;
-//   - each regular file is opened only after an Lstat confirms it is a
-//     regular file, and the opened file must be the same file (os.SameFile),
-//     which gives O_NOFOLLOW semantics without relying on the open flag.
-//
-// Writes go through an os.Root opened at dst. The result therefore contains
-// regular files and directories only.
-func copyDirExcludingGit(baseDir, subPath, dst string) error {
-	sub, err := cleanRemoteSubPath(subPath)
-	if err != nil {
-		return err
-	}
-
-	srcRoot, err := os.OpenRoot(baseDir)
-	if err != nil {
-		return fmt.Errorf("failed to open source directory: %w", err)
-	}
-	defer func() { _ = srcRoot.Close() }()
-
-	if err := checkRealDirPath(srcRoot, sub, subPath); err != nil {
-		return err
-	}
-
-	dstRoot, err := os.OpenRoot(dst)
-	if err != nil {
-		return fmt.Errorf("failed to open destination directory: %w", err)
-	}
-	defer func() { _ = dstRoot.Close() }()
-
-	walkRoot := filepath.ToSlash(sub)
-	return iofs.WalkDir(srcRoot.FS(), walkRoot, func(p string, d iofs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		srcName := filepath.FromSlash(p)
-		rel, err := filepath.Rel(sub, srcName)
-		if err != nil {
-			return err
-		}
-
-		switch {
-		case d.IsDir():
-			if rel == "." {
-				return nil
-			}
-			if d.Name() == ".git" {
-				return iofs.SkipDir
-			}
-			info, err := d.Info()
-			if err != nil {
-				return err
-			}
-			return dstRoot.MkdirAll(rel, dirPerm(info.Mode()))
-		case d.Type().IsRegular():
-			return copyRegularFileNoFollow(srcRoot, srcName, dstRoot, rel)
-		default:
-			// Symbolic links, devices, sockets and pipes are never copied.
-			slog.Warn("Skipping non-regular file in remote template", "path", filepath.ToSlash(rel), "type", d.Type().String())
-			return nil
-		}
-	})
-}
-
-// checkRealDirPath verifies that every component of sub (a local, cleaned
-// path) inside root is a directory and not a symbolic link. display is the
-// path as the caller named it, used in error messages.
-func checkRealDirPath(root *os.Root, sub, display string) error {
-	if sub == "." {
-		return nil
-	}
-	cur := ""
-	for _, part := range strings.Split(sub, string(filepath.Separator)) {
-		cur = filepath.Join(cur, part)
-		info, err := root.Lstat(cur)
-		if errors.Is(err, iofs.ErrNotExist) {
-			return fmt.Errorf("path %s not found in repository", display)
-		}
-		if err != nil {
-			return fmt.Errorf("failed to inspect path %s: %w", display, err)
-		}
-		if info.Mode()&iofs.ModeSymlink != 0 {
-			return fmt.Errorf("path %s in repository goes through a symbolic link: %w", display, errRemoteContentRefused)
-		}
-		if !info.IsDir() {
-			return fmt.Errorf("path %s in repository is not a directory: %w", display, errRemoteContentRefused)
-		}
-	}
-	return nil
-}
-
-// copyRegularFileNoFollow copies the regular file srcName in srcRoot to
-// dstName in dstRoot. It refuses anything that is not a regular file at the
-// time of the Lstat, and anything that is not that same file once opened.
-func copyRegularFileNoFollow(srcRoot *os.Root, srcName string, dstRoot *os.Root, dstName string) error {
-	linfo, err := srcRoot.Lstat(srcName)
-	if err != nil {
-		return err
-	}
-	if !linfo.Mode().IsRegular() {
-		slog.Warn("Skipping non-regular file in remote template", "path", filepath.ToSlash(dstName), "type", linfo.Mode().Type().String())
-		return nil
-	}
-
-	in, err := srcRoot.Open(srcName)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = in.Close() }()
-	oinfo, err := in.Stat()
-	if err != nil {
-		return err
-	}
-	if !oinfo.Mode().IsRegular() || !os.SameFile(linfo, oinfo) {
-		return fmt.Errorf("file %s changed while copying the remote template: %w", filepath.ToSlash(dstName), errRemoteContentRefused)
-	}
-
-	return writeFileInRoot(dstRoot, dstName, in, linfo.Mode())
+	return src.Repo, true
 }
 
 // writeFileInRoot creates (or truncates) the regular file name inside root,
@@ -872,7 +1094,7 @@ func dirPerm(mode iofs.FileMode) iofs.FileMode {
 }
 
 // fetchArchive downloads and extracts a compressed archive.
-func fetchArchive(ctx context.Context, uri string, destPath string) error {
+func (f *remoteFetcher) fetchArchive(ctx context.Context, uri string, destPath string) error {
 	// Download the archive to a temp file
 	tmpFile, err := os.CreateTemp("", "scion-archive-*")
 	if err != nil {
@@ -883,22 +1105,13 @@ func fetchArchive(ctx context.Context, uri string, destPath string) error {
 	defer func() { _ = tmpFile.Close() }()
 
 	// Download
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
+	body, err := f.get(ctx, uri, "", "archive")
 	if err != nil {
-		return fmt.Errorf("failed to create request: %w", err)
+		return err
 	}
+	defer func() { _ = body.Close() }()
 
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("failed to download archive: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("failed to download archive: HTTP %d", resp.StatusCode)
-	}
-
-	if _, err := io.Copy(tmpFile, resp.Body); err != nil {
+	if _, err := io.Copy(tmpFile, body); err != nil {
 		return fmt.Errorf("failed to save archive: %w", err)
 	}
 	_ = tmpFile.Close()
@@ -906,11 +1119,16 @@ func fetchArchive(ctx context.Context, uri string, destPath string) error {
 	// Extract based on file type
 	lower := strings.ToLower(uri)
 	if strings.HasSuffix(lower, ".zip") {
-		return extractZip(tmpPath, destPath)
+		return f.extractZip(tmpPath, destPath)
 	} else if strings.HasSuffix(lower, ".tgz") || strings.HasSuffix(lower, ".tar.gz") {
-		return extractTarGz(tmpPath, destPath)
+		err := f.extractTarGz(tmpPath, destPath)
+		f.sourceCommit = ""
+		return err
 	}
 
+	if f.budget != nil {
+		return errors.New("unsupported archive format")
+	}
 	return fmt.Errorf("unsupported archive format: %s", uri)
 }
 
@@ -920,6 +1138,17 @@ func fetchArchive(ctx context.Context, uri string, destPath string) error {
 // skipped (logged). Entry names are checked by sanitizePath, and every write
 // goes through an os.Root opened at destPath, so all writes stay inside it.
 func extractZip(zipPath, destPath string) error {
+	return (&remoteFetcher{}).extractZip(zipPath, destPath)
+}
+
+func (f *remoteFetcher) extractZip(zipPath, destPath string) error {
+	if f.budget != nil {
+		// zip.OpenReader parses the whole central directory into memory,
+		// so bound it first.
+		if err := checkZipDirectory(zipPath, f.budget.maxFiles); err != nil {
+			return err
+		}
+	}
 	r, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return fmt.Errorf("failed to open zip: %w", err)
@@ -934,15 +1163,15 @@ func extractZip(zipPath, destPath string) error {
 
 	// Detect if there's a common root directory
 	commonRoot := detectCommonRoot(func(yield func(string) bool) {
-		for _, f := range r.File {
-			if !yield(f.Name) {
+		for _, zf := range r.File {
+			if !yield(zf.Name) {
 				return
 			}
 		}
 	})
 
-	for _, f := range r.File {
-		name := f.Name
+	for _, zf := range r.File {
+		name := zf.Name
 
 		// Strip common root if present
 		if commonRoot != "" {
@@ -958,23 +1187,29 @@ func extractZip(zipPath, destPath string) error {
 			continue
 		}
 
-		mode := f.Mode()
+		mode := zf.Mode()
 		if mode.IsDir() {
+			if err := f.budget.addPath(destPath, name, true); err != nil {
+				return err
+			}
 			if err := root.MkdirAll(name, dirPerm(mode)); err != nil {
 				return err
 			}
 			continue
 		}
 		if !mode.IsRegular() {
-			slog.Warn("Skipping non-regular archive entry", "name", f.Name, "type", mode.Type().String())
+			slog.Warn("Skipping non-regular archive entry", "name", zf.Name, "type", mode.Type().String())
 			continue
 		}
+		if err := f.budget.addPath(destPath, name, false); err != nil {
+			return err
+		}
 
-		rc, err := f.Open()
+		rc, err := zf.Open()
 		if err != nil {
 			return err
 		}
-		err = writeFileInRoot(root, name, rc, mode)
+		err = writeFileInRoot(root, name, f.budget.content(rc), mode)
 		_ = rc.Close()
 		if err != nil {
 			return err
@@ -984,6 +1219,114 @@ func extractZip(zipPath, destPath string) error {
 	return nil
 }
 
+// Zip record layout used by checkZipDirectory.
+const (
+	zipEndLen           = 22         // end of central directory record, without comment
+	zipEndSignature     = 0x06054b50 // end of central directory record
+	zip64LocatorLen     = 20         // ZIP64 end of central directory locator
+	zip64LocatorSig     = 0x07064b50 // ZIP64 end of central directory locator
+	zipDirLen           = 46         // central directory record, without variable fields
+	zipDirSignature     = 0x02014b50 // central directory record
+	zipMaxCommentLen    = 0xffff
+	zipMaxRecordExtra   = 256 // extra field and comment bytes allowed per record on average
+	zipMaxRecordAverage = zipDirLen + maxFetchEntryName + zipMaxRecordExtra
+)
+
+// checkZipDirectory bounds the central directory of the zip at path before
+// it is parsed: zip.OpenReader holds every record in memory, and the
+// per-entry budget checks run only after that. It refuses, with
+// ErrRemoteFetchLimit, a ZIP64 archive (not needed within a fetch budget),
+// an end record declaring more than maxFiles entries or a directory too
+// large for that many, a directory that does not end where the end record
+// begins, and a directory holding more than maxFiles records or a name
+// longer than maxFetchEntryName. The record walk is needed because the Go
+// reader checks the declared count only modulo 65536 and reads records
+// until it meets another signature. maxFiles <= 0 leaves the count
+// unbounded.
+func checkZipDirectory(path string, maxFiles int) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("failed to open zip: %w", err)
+	}
+	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("failed to open zip: %w", err)
+	}
+	size := info.Size()
+	tailLen := int64(zipEndLen + zipMaxCommentLen)
+	if tailLen > size {
+		tailLen = size
+	}
+	tail := make([]byte, tailLen)
+	if _, err := file.ReadAt(tail, size-tailLen); err != nil {
+		return fmt.Errorf("failed to read zip: %w", err)
+	}
+	// The last end-record signature, as the Go reader finds it.
+	at := -1
+	for i := len(tail) - zipEndLen; i >= 0; i-- {
+		if binary.LittleEndian.Uint32(tail[i:]) == zipEndSignature {
+			at = i
+			break
+		}
+	}
+	if at < 0 {
+		return errors.New("failed to open zip: no end of central directory record")
+	}
+	end := tail[at : at+zipEndLen]
+	endOffset := size - tailLen + int64(at)
+	count := binary.LittleEndian.Uint16(end[10:])
+	dirSize := binary.LittleEndian.Uint32(end[12:])
+	dirOffset := binary.LittleEndian.Uint32(end[16:])
+	zip64 := count == 0xffff || binary.LittleEndian.Uint16(end[8:]) == 0xffff ||
+		dirSize == 0xffffffff || dirOffset == 0xffffffff
+	if !zip64 && endOffset >= zip64LocatorLen {
+		// The Go reader takes the ZIP64 record's values whenever this
+		// locator is present.
+		var sig [4]byte
+		if _, err := file.ReadAt(sig[:], endOffset-zip64LocatorLen); err == nil {
+			zip64 = binary.LittleEndian.Uint32(sig[:]) == zip64LocatorSig
+		}
+	}
+	if zip64 {
+		return fmt.Errorf("%w (ZIP64 archives are not supported)", ErrRemoteFetchLimit)
+	}
+	if maxFiles > 0 {
+		if int(count) > maxFiles {
+			return fmt.Errorf("%w (more than %d archive entries)", ErrRemoteFetchLimit, maxFiles)
+		}
+		if int64(dirSize) > int64(maxFiles)*zipMaxRecordAverage {
+			return fmt.Errorf("%w (the zip central directory is too large for %d entries)", ErrRemoteFetchLimit, maxFiles)
+		}
+	}
+	if int64(dirOffset)+int64(dirSize) != endOffset {
+		// Prepended data, or records between the directory and the end
+		// record; the Go reader would guess where the directory starts.
+		return fmt.Errorf("%w (the zip central directory is not where its end record says)", ErrRemoteFetchLimit)
+	}
+	// Walk the records as the Go reader will: from the directory offset
+	// until a record is short or has another signature. The Go reader may
+	// stop sooner (on a malformed extra field), never later.
+	br := bufio.NewReader(io.NewSectionReader(file, int64(dirOffset), size-int64(dirOffset)))
+	hdr := make([]byte, zipDirLen)
+	for records := 0; ; records++ {
+		if _, err := io.ReadFull(br, hdr); err != nil || binary.LittleEndian.Uint32(hdr) != zipDirSignature {
+			return nil
+		}
+		if maxFiles > 0 && records >= maxFiles {
+			return fmt.Errorf("%w (more than %d archive entries)", ErrRemoteFetchLimit, maxFiles)
+		}
+		nameLen := int(binary.LittleEndian.Uint16(hdr[28:]))
+		if nameLen > maxFetchEntryName {
+			return fmt.Errorf("%w (an entry name is longer than %d bytes)", ErrRemoteFetchLimit, maxFetchEntryName)
+		}
+		rest := nameLen + int(binary.LittleEndian.Uint16(hdr[30:])) + int(binary.LittleEndian.Uint16(hdr[32:]))
+		if n, _ := br.Discard(rest); n < rest {
+			return nil
+		}
+	}
+}
+
 // extractTarGz extracts a .tar.gz or .tgz archive to the destination path.
 //
 // Only directories and regular files are extracted; link, device and FIFO
@@ -991,6 +1334,10 @@ func extractZip(zipPath, destPath string) error {
 // every write goes through an os.Root opened at destPath, so all writes stay
 // inside it.
 func extractTarGz(tarGzPath, destPath string) error {
+	return (&remoteFetcher{}).extractTarGz(tarGzPath, destPath)
+}
+
+func (rf *remoteFetcher) extractTarGz(tarGzPath, destPath string) error {
 	f, err := os.Open(tarGzPath)
 	if err != nil {
 		return fmt.Errorf("failed to open archive: %w", err)
@@ -1008,7 +1355,7 @@ func extractTarGz(tarGzPath, destPath string) error {
 	// metadata entries must be skipped or they break common-root detection
 	// (GitHub tarballs start with a pax_global_header entry whose name
 	// does not share the repo-root prefix).
-	tarReader := tar.NewReader(gzr)
+	tarReader := tar.NewReader(rf.budget.unpacked(gzr))
 	var entries []string
 	for {
 		header, err := tarReader.Next()
@@ -1018,7 +1365,19 @@ func extractTarGz(tarGzPath, destPath string) error {
 		if err != nil {
 			return fmt.Errorf("failed to read tar header: %w", err)
 		}
+		if header.Typeflag == tar.TypeXGlobalHeader {
+			continue
+		}
 		if header.Typeflag == tar.TypeDir || header.Typeflag == tar.TypeReg || header.Typeflag == tar.TypeSymlink {
+			if rf.budget != nil {
+				// Bound the names held for common-root detection.
+				if len(header.Name) > maxFetchEntryName {
+					return fmt.Errorf("%w (an entry name is longer than %d bytes)", ErrRemoteFetchLimit, maxFetchEntryName)
+				}
+				if rf.budget.maxFiles > 0 && len(entries) >= rf.budget.maxFiles {
+					return fmt.Errorf("%w (more than %d archive entries)", ErrRemoteFetchLimit, rf.budget.maxFiles)
+				}
+			}
 			entries = append(entries, header.Name)
 		}
 	}
@@ -1045,7 +1404,7 @@ func extractTarGz(tarGzPath, destPath string) error {
 	}
 	defer func() { _ = gzr.Close() }()
 
-	tarReader = tar.NewReader(gzr)
+	tarReader = tar.NewReader(rf.budget.unpacked(gzr))
 
 	root, err := os.OpenRoot(destPath)
 	if err != nil {
@@ -1080,11 +1439,17 @@ func extractTarGz(tarGzPath, destPath string) error {
 
 		switch header.Typeflag {
 		case tar.TypeDir:
+			if err := rf.budget.addPath(destPath, name, true); err != nil {
+				return err
+			}
 			if err := root.MkdirAll(name, dirPerm(os.FileMode(header.Mode))); err != nil {
 				return err
 			}
 		case tar.TypeReg:
-			if err := writeFileInRoot(root, name, tarReader, os.FileMode(header.Mode)); err != nil {
+			if err := rf.budget.addPath(destPath, name, false); err != nil {
+				return err
+			}
+			if err := writeFileInRoot(root, name, rf.budget.content(tarReader), os.FileMode(header.Mode)); err != nil {
 				return err
 			}
 		case tar.TypeSymlink, tar.TypeLink:
@@ -1145,33 +1510,135 @@ func sanitizePath(name string) string {
 }
 
 // fetchRclone fetches a template using rclone from a remote storage location.
-func fetchRclone(ctx context.Context, uri string, destPath string) error {
+func (f *remoteFetcher) fetchRclone(ctx context.Context, uri string, destPath string) error {
 	// uri is expected to be in rclone format, e.g., :gcs:bucket/path or :s3:bucket/path
 	srcFs, err := fs.NewFs(ctx, uri)
 	if err != nil {
+		if f.budget != nil {
+			return fmt.Errorf("failed to create source fs: %w", err)
+		}
 		return fmt.Errorf("failed to create source fs for %s: %w", uri, err)
+	}
+
+	maxBytes, maxFiles := f.budget.rcloneLimits()
+	if maxBytes > 0 || maxFiles > 0 {
+		// rclone checks the transfer cap against the stats group in ctx;
+		// without one of its own, that is the process-wide group, whose
+		// byte count never resets, so every limited fetch gets its own and
+		// deletes it on exit so groups do not accumulate.
+		groupName := fmt.Sprintf("scion-template-fetch-%d", rcloneStatsSeq.Add(1))
+		ctx = accounting.WithStatsGroup(ctx, groupName)
+		defer deleteRcloneStatsGroup(groupName)
+
+		// Pre-count the source before copying anything, stopping early as
+		// soon as maxFiles+1 objects or >maxBytes total size is seen.
+		if err := checkRcloneSourceLimits(ctx, srcFs, maxBytes, maxFiles); err != nil {
+			return err
+		}
+		if maxBytes > 0 {
+			var ci *fs.ConfigInfo
+			ctx, ci = fs.AddConfig(ctx)
+			ci.MaxTransfer = fs.SizeSuffix(maxBytes)
+			ci.CutoffMode = fs.CutoffModeHard
+		}
 	}
 
 	dstFs, err := fs.NewFs(ctx, destPath)
 	if err != nil {
-		return fmt.Errorf("failed to create destination fs for %s: %w", destPath, err)
+		return fmt.Errorf("failed to create destination fs: %w", err)
+	}
+	if maxFiles > 0 {
+		dstFs = &limitedDestFs{Fs: dstFs, maxFiles: int64(maxFiles)}
 	}
 
 	// Sync from remote to local
 	if err := sync.Sync(ctx, dstFs, srcFs, false); err != nil {
+		if errors.Is(err, accounting.ErrorMaxTransferLimitReached) || errors.Is(err, accounting.ErrorMaxTransferLimitReachedFatal) {
+			return fmt.Errorf("%w (transfer limit reached)", ErrRemoteFetchLimit)
+		}
+		if errors.Is(err, ErrRemoteFetchLimit) {
+			return err
+		}
 		return fmt.Errorf("rclone sync failed: %w", err)
 	}
 
 	return nil
 }
 
-// CleanRemoteTemplateCache cleans up the remote template cache.
+// checkRcloneSourceLimits walks srcFs and returns ErrRemoteFetchLimit as soon
+// as more than maxFiles objects or more than maxBytes total bytes are seen,
+// without enumerating the remainder of the prefix.
+func checkRcloneSourceLimits(ctx context.Context, srcFs fs.Fs, maxBytes int64, maxFiles int) error {
+	listCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var objects int64
+	var size int64
+	var limitErr error
+	err := walk.ListR(listCtx, srcFs, "", false, -1, walk.ListObjects, func(entries fs.DirEntries) error {
+		for _, entry := range entries {
+			obj, ok := entry.(fs.Object)
+			if !ok {
+				continue
+			}
+			objects++
+			if maxFiles > 0 && objects > int64(maxFiles) {
+				limitErr = fmt.Errorf("%w (more than %d files)", ErrRemoteFetchLimit, maxFiles)
+				cancel()
+				return limitErr
+			}
+			if s := obj.Size(); s > 0 {
+				size += s
+			}
+			if maxBytes > 0 && size > maxBytes {
+				limitErr = fmt.Errorf("%w (more than %d bytes)", ErrRemoteFetchLimit, maxBytes)
+				cancel()
+				return limitErr
+			}
+		}
+		return nil
+	})
+	if limitErr != nil {
+		return limitErr
+	}
+	if err != nil {
+		return fmt.Errorf("failed to list source: %w", err)
+	}
+	return nil
+}
+
+// limitedDestFs wraps a destination fs.Fs to enforce a hard file-count cap
+// during sync.Sync (covering 0-byte objects and objects added after pre-count).
+type limitedDestFs struct {
+	fs.Fs
+	maxFiles int64
+	written  atomic.Int64
+}
+
+func (l *limitedDestFs) Put(ctx context.Context, in io.Reader, src fs.ObjectInfo, options ...fs.OpenOption) (fs.Object, error) {
+	if l.written.Add(1) > l.maxFiles {
+		return nil, fserrors.FatalError(fmt.Errorf("%w (more than %d files)", ErrRemoteFetchLimit, l.maxFiles))
+	}
+	return l.Fs.Put(ctx, in, src, options...)
+}
+
+// deleteRcloneStatsGroup deletes a per-fetch rclone stats group so repeated
+// fetches do not accumulate global stats entries.
+func deleteRcloneStatsGroup(groupName string) {
+	if call := rc.Calls.Get("core/stats-delete"); call != nil {
+		_, _ = call.Fn(context.Background(), rc.Params{"group": groupName})
+	}
+}
+
+// rcloneStatsSeq numbers the rclone stats groups of limited fetches.
+var rcloneStatsSeq atomic.Uint64
+
+// CleanRemoteTemplateCache cleans up the remote template cache safely.
 func CleanRemoteTemplateCache() error {
 	cacheDir, err := remoteCacheDir()
 	if err != nil {
 		return err
 	}
-	return os.RemoveAll(cacheDir)
+	return removeRemoteCacheDirSafe(cacheDir)
 }
 
 // TODO: Future enhancement - simple template names may resolve to remote storage when
@@ -1184,6 +1651,9 @@ func CleanRemoteTemplateCache() error {
 // - Hub bucket/prefix configuration
 // - Fallback chain: local project -> hub project -> hub global -> error
 
+// rcloneURIPattern matches rclone remote URI syntax (e.g., :backend:path).
+var rcloneURIPattern = regexp.MustCompile(`^:\w+:.+`)
+
 // ValidateRemoteURI performs basic validation on a remote template URI.
 func ValidateRemoteURI(uri string) error {
 	if !IsRemoteURI(uri) {
@@ -1193,9 +1663,10 @@ func ValidateRemoteURI(uri string) error {
 	remoteType := DetectRemoteType(uri)
 
 	switch remoteType {
-	case RemoteTypeGitHub:
-		// Validate GitHub URL format
-		_, err := parseGitHubURL(uri)
+	case RemoteTypeSCM:
+		// Validate SCM URL format via the detected provider's ParseWebURL
+		// so provider-specific error wording (including GitHub parity) is preserved.
+		_, _, err := parseSCMURLWithRegistry(activeDetectionRegistry(), uri)
 		return err
 
 	case RemoteTypeArchive:
@@ -1205,7 +1676,7 @@ func ValidateRemoteURI(uri string) error {
 
 	case RemoteTypeRclone:
 		// Basic validation - should match :backend:path format
-		if !regexp.MustCompile(`^:\w+:.+`).MatchString(uri) {
+		if !rcloneURIPattern.MatchString(uri) {
 			return fmt.Errorf("invalid rclone URI format: %s (expected :backend:path)", uri)
 		}
 		return nil
@@ -1388,8 +1859,8 @@ func CanonicalGitHubOwnerRepo(owner, repo string) (string, string, error) {
 
 // GitHubArchiveURLBySHA returns the public archive URL of a GitHub
 // repository at a commit: https://github.com/<owner>/<repo>/archive/<sha>.tar.gz.
-// It is the by-sha sibling of the branch tarball fetchGitHubTarball
-// downloads; sha must be a full 40-hex commit id.
+// It is the anonymous by-sha archive URL for a resolved commit; sha must be a
+// full 40-hex commit id.
 func GitHubArchiveURLBySHA(owner, repo, sha string) (string, error) {
 	if !IsFullGitSHA(sha) {
 		return "", fmt.Errorf("archive by sha needs a full commit id")

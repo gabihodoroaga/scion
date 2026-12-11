@@ -63,10 +63,10 @@ func WithTimeout(d time.Duration) TransportOption {
 // WithRetry configures automatic retry behavior for Do: up to maxRetries
 // further attempts after a transport error or a 5xx response, waiting wait
 // between attempts. Retries are off by default (MaxRetries 0); negative
-// values also disable retries, without skipping the initial request. A retry
-// replays the whole request, body included, so only enable this for
-// transports whose Do callers are idempotent; DoNoRetry is never retried.
-// Pinning non-idempotent callers is tracked in ptone/scion#2955.
+// values also disable retries, without skipping the initial request. Only
+// idempotent HTTP methods (GET, HEAD, PUT, DELETE, OPTIONS) with rewindable
+// bodies are retried; non-idempotent methods such as POST and PATCH are
+// sent once, and DoNoRetry is never retried.
 func WithRetry(maxRetries int, wait time.Duration) TransportOption {
 	return func(t *Transport) {
 		t.MaxRetries = maxRetries
@@ -132,17 +132,19 @@ func requestTimeoutFrom(ctx context.Context) (time.Duration, bool) {
 // Handles retries, timeout, and wraps errors.
 //
 // With MaxRetries > 0 (WithRetry), a transport error or a 5xx response is
-// retried. Each retry re-sends the full request body, rewound from
-// req.GetBody (which http.NewRequest populates for *bytes.Reader,
-// *bytes.Buffer and *strings.Reader bodies). A request whose body cannot be
-// rewound (non-empty Body, nil GetBody) is sent exactly once: its first
-// response is returned as-is, and its first transport error is returned
-// wrapped as "request failed: %w".
+// retried for idempotent HTTP methods (GET, HEAD, PUT, DELETE, OPTIONS, or
+// empty method treated as GET). Non-idempotent methods (such as POST and
+// PATCH) are sent exactly once. Each retry re-sends the full request body,
+// rewound from req.GetBody (which http.NewRequest populates for
+// *bytes.Reader, *bytes.Buffer and *strings.Reader bodies). A request whose
+// body cannot be rewound (non-empty Body, nil GetBody) is sent exactly once:
+// its first response is returned as-is, and its first transport error is
+// returned wrapped as "request failed: %w".
 // Canceling ctx interrupts the wait between attempts and returns ctx.Err().
 //
-// A retry replays the request, so Do must only be used with retries enabled
-// for idempotent operations. Non-idempotent operations should use DoNoRetry
-// (or a *NoRetry helper such as PostNoRetry) instead.
+// Operations that must also never follow HTTP redirects (or idempotent
+// methods that must not be retried even when WithRetry is enabled) should
+// use DoNoRetry (or a *NoRetry helper such as PostNoRetry) instead.
 func (t *Transport) Do(ctx context.Context, req *http.Request) (*http.Response, error) {
 	if err := t.prepare(req); err != nil {
 		return nil, err
@@ -156,7 +158,7 @@ func (t *Transport) Do(ctx context.Context, req *http.Request) (*http.Response, 
 	if d, ok := requestTimeoutFrom(ctx); ok {
 		client.Timeout = d
 	}
-	canRewind := bodyRewindable(req)
+	canRetry := isIdempotentMethod(req.Method) && bodyRewindable(req)
 	for i := 0; ; i++ {
 		if i > 0 {
 			timer := time.NewTimer(t.RetryWait)
@@ -183,7 +185,7 @@ func (t *Transport) Do(ctx context.Context, req *http.Request) (*http.Response, 
 		}
 
 		resp, err = client.Do(attempt)
-		retry := i < t.MaxRetries && canRewind
+		retry := i < t.MaxRetries && canRetry
 		if err != nil {
 			// Check if context was cancelled
 			if ctx.Err() != nil {
@@ -209,31 +211,46 @@ func (t *Transport) Do(ctx context.Context, req *http.Request) (*http.Response, 
 	return resp, nil
 }
 
-// hubScopedClient returns the client Do sends with: a shallow copy of
-// HTTPClient (sharing its RoundTripper and connection pool) whose redirect
-// policy applies the hub origin rule. A redirect hop to another origin than
-// BaseURL's has the credential headers and the X-Scion-* headers removed,
-// then HTTPClient.CheckRedirect (or the 10-hop limit) applies; same-origin
-// hops are unchanged. When HTTPClient.Transport is a HubOnlyRoundTripper
-// (transportauth.Wrap), such a hop is also sent below that layer, so the
-// transport credential is not added to it again. The first request of each
-// attempt is sent exactly as before.
-func (t *Transport) hubScopedClient() *http.Client {
-	base := t.HTTPClient
+// HubScopedHTTPClient returns a shallow copy of base (or http.DefaultClient
+// when base is nil), sharing its RoundTripper and connection pool, whose
+// redirect policy applies the hub origin rule for baseURL. A redirect hop to
+// another origin than baseURL's has the credential headers and the X-Scion-*
+// headers removed, then base.CheckRedirect (or the 10-hop limit) applies;
+// same-origin hops are unchanged. When base.Transport is a
+// HubOnlyRoundTripper (such as transportauth.Wrap), such a hop is also sent
+// below that layer, so the transport credential is not added to it again. The
+// first request of each attempt is sent unchanged.
+func HubScopedHTTPClient(base *http.Client, baseURL string) *http.Client {
 	if base == nil {
 		base = http.DefaultClient
 	}
-	hub := parseOrigin(t.BaseURL)
+	hub := parseOrigin(baseURL)
 	c := *base
 	c.CheckRedirect = hubRedirectPolicy(hub, base.CheckRedirect)
 	if _, ok := base.Transport.(HubOnlyRoundTripper); ok {
-		c.Transport = &redirectHopRoundTripper{
-			base:  base.Transport,
-			other: withoutHubOnlyLayers(base.Transport),
-			hub:   hub,
-		}
+		c.Transport = scopeRedirectHopTransport(base.Transport, hub)
 	}
 	return &c
+}
+
+// hubScopedClient returns the client Do sends with: HubScopedHTTPClient for
+// HTTPClient and BaseURL.
+func (t *Transport) hubScopedClient() *http.Client {
+	return HubScopedHTTPClient(t.HTTPClient, t.BaseURL)
+}
+
+func scopeRedirectHopTransport(rt http.RoundTripper, hub origin) http.RoundTripper {
+	if rh, ok := rt.(*redirectHopRoundTripper); ok {
+		if rh.hub == hub {
+			return rh
+		}
+		rt = rh.base
+	}
+	return &redirectHopRoundTripper{
+		base:  rt,
+		other: withoutHubOnlyLayers(rt),
+		hub:   hub,
+	}
 }
 
 // hubRedirectPolicy returns a CheckRedirect function that removes the
@@ -286,6 +303,38 @@ func (rt *redirectHopRoundTripper) RoundTrip(req *http.Request) (*http.Response,
 		return other.RoundTrip(req)
 	}
 	return rt.base.RoundTrip(req)
+}
+
+// HubOnlyBase implements HubOnlyRoundTripper so withoutHubOnlyLayers peels
+// both this wrapper and the hub-only layers it wraps.
+func (rt *redirectHopRoundTripper) HubOnlyBase() http.RoundTripper {
+	return rt.other
+}
+
+// CloseIdleConnections forwards cleanup to the wrapped transport when supported.
+func (rt *redirectHopRoundTripper) CloseIdleConnections() {
+	if closer, ok := rt.base.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+		return
+	}
+	other := rt.other
+	if other == nil {
+		other = http.DefaultTransport
+	}
+	if closer, ok := other.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
+// isIdempotentMethod reports whether an HTTP method is safe to retry by
+// default. An empty method means GET in net/http.
+func isIdempotentMethod(method string) bool {
+	switch method {
+	case "", http.MethodGet, http.MethodHead, http.MethodPut, http.MethodDelete, http.MethodOptions:
+		return true
+	default:
+		return false
+	}
 }
 
 // bodyRewindable reports whether req can be re-sent with its full body: it
@@ -592,6 +641,13 @@ func (t *Transport) Patch(ctx context.Context, path string, body interface{}, he
 	return t.doJSON(ctx, http.MethodPatch, path, body, headers)
 }
 
+// PatchNoRetry performs an HTTP PATCH request with a JSON body via DoNoRetry:
+// exactly one attempt, no retry on network error or 5xx, no redirect
+// following.
+func (t *Transport) PatchNoRetry(ctx context.Context, path string, body interface{}, headers http.Header) (*http.Response, error) {
+	return t.doJSONVia(ctx, t.DoNoRetry, http.MethodPatch, path, body, headers)
+}
+
 // Delete performs an HTTP DELETE request.
 func (t *Transport) Delete(ctx context.Context, path string, headers http.Header) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, t.buildURL(path, nil), nil)
@@ -604,6 +660,21 @@ func (t *Transport) Delete(ctx context.Context, path string, headers http.Header
 	}
 
 	return t.Do(ctx, req)
+}
+
+// DeleteNoRetry performs an HTTP DELETE request via DoNoRetry: exactly one
+// attempt, no retry on network error or 5xx, no redirect following.
+func (t *Transport) DeleteNoRetry(ctx context.Context, path string, headers http.Header) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, t.buildURL(path, nil), nil)
+	if err != nil {
+		return nil, redactURLError(err)
+	}
+
+	for k, v := range headers {
+		req.Header[k] = v
+	}
+
+	return t.DoNoRetry(ctx, req)
 }
 
 // DeleteJSON performs an HTTP DELETE request with a JSON body, for

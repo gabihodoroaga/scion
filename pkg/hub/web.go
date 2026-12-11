@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"html/template"
 	"io/fs"
 	"log"
@@ -97,8 +98,11 @@ const webLogSubsystem = "hub.web"
 
 // Session key constants for storing values in the gorilla session map.
 const (
-	sessKeyUserID            = "uid"
-	sessKeyUserEmail         = "email"
+	sessKeyUserID    = "uid"
+	sessKeyUserEmail = "email"
+	// sessKeyUserName is a login-time display-name hint stored in the session
+	// cookie. It is not rewritten on PATCH /api/v1/users/{id}; readers (/auth/me,
+	// prefetchPageData, JWT middleware) prefer the authoritative users row.
 	sessKeyUserName          = "name"
 	sessKeyUserAvatar        = "avatar"
 	sessKeyUserRole          = "role"
@@ -108,6 +112,7 @@ const (
 	sessKeyHubRefreshToken   = "hubRefreshToken"
 	sessKeyHubTokenExpiry    = "hubTokenExpiry"
 	sessKeySessionGeneration = "sessGen"
+	sessKeyViewAsMember      = "vam"
 )
 
 // webUserContextKey is the key for storing the web session user in the request context.
@@ -121,20 +126,43 @@ type dbUserContextKey struct{}
 
 // webSessionUser represents an authenticated user from the web session.
 type webSessionUser struct {
-	UserID    string `json:"id"`
-	Email     string `json:"email"`
-	Name      string `json:"displayName"`
-	AvatarURL string `json:"avatarUrl,omitempty"`
-	Role      string `json:"role,omitempty"`
+	UserID       string `json:"id"`
+	Email        string `json:"email"`
+	Name         string `json:"displayName"`
+	AvatarURL    string `json:"avatarUrl,omitempty"`
+	Role         string `json:"role,omitempty"`
+	ViewAsMember bool   `json:"viewAsMember,omitempty"`
 
 	// Preferences is populated only by handleAuthMe, from a live store read,
 	// never cached on the session. It is nil wherever webSessionUser is
 	// built or read for purposes other than that response.
 	Preferences *store.UserPreferences `json:"preferences,omitempty"`
 
+	// SCIMManaged is populated only by handleAuthMe, from a live store read,
+	// so the profile settings UI can render display name read-only for
+	// SCIM-managed accounts without waiting for a 409 Conflict.
+	SCIMManaged bool `json:"scimManaged,omitempty"`
+
 	// TestIdentity is set only by handleAuthMe, for a valid test identity
 	// web session (ptone/scion#4240, WS1).
 	TestIdentity *webTestIdentityInfo `json:"testIdentity,omitempty"`
+
+	// storedRole holds the session's real (unclamped) role from sessKeyUserRole.
+	// Unexported so it is never serialized to JSON; only RealByDesign gates
+	// (such as adminModeWebMiddleware, ptone/scion#8648 D4) read it via realRole.
+	storedRole string
+}
+
+// realRole returns the user's real (stored) role, falling back to Role when
+// constructed directly in tests without storedRole.
+func (u *webSessionUser) realRole() string {
+	if u == nil {
+		return ""
+	}
+	if u.storedRole != "" {
+		return u.storedRole
+	}
+	return u.Role
 }
 
 // getWebSessionUser retrieves the web session user from the request context.
@@ -153,6 +181,12 @@ type ProfilingSettingsProvider interface {
 	ReadinessMarksEnabled() bool
 }
 
+// BrandingSettingsProvider supplies the live Hub-wide UI branding snapshot to
+// WebServer. *Server implements it.
+type BrandingSettingsProvider interface {
+	ResolvedBranding() *config.ResolvedBranding
+}
+
 // AccessSettingsProvider supplies the operational access settings that can
 // change at runtime (e.g. via the admin UI or ApplySnapshot). WebServer
 // reads these through the provider instead of holding its own snapshot.
@@ -166,8 +200,12 @@ type AccessSettingsProvider interface {
 	// ("open", "domain_restricted", "invite_only").
 	UserAccessMode() string
 	// DefaultUserRole returns the configured default role for new users
-	// ("member" or "viewer"). Returns "member" when unconfigured.
+	// ("member", "viewer", or a custom system-scope role name when enabled).
+	// Returns "member" when unconfigured.
 	DefaultUserRole() string
+	// CustomDefaultRoleEnabled reports whether the hub.custom_default_user_role
+	// experiment is enabled.
+	CustomDefaultRoleEnabled() bool
 }
 
 // WebServerConfig holds configuration for the web frontend server.
@@ -252,6 +290,11 @@ type WebServerConfig struct {
 	// event. Defaults to config.SSEDefaultHeartbeatInterval (30s) when zero
 	// or negative.
 	SSEHeartbeatInterval time.Duration
+	// SSEMaxStreamsPerUser is the maximum concurrent events streams one user
+	// may hold on this hub instance (ptone/scion#5232). Defaults to
+	// config.SSEDefaultMaxStreamsPerUser (8) when zero; negative disables
+	// the cap (tests).
+	SSEMaxStreamsPerUser int
 
 	// PerfTrace turns on performance tracing for the SSE endpoint
 	// (server.hub.perf_trace): connect-time wildcard expansion and subject
@@ -269,6 +312,7 @@ type WebServer struct {
 	config         WebServerConfig
 	accessSettings AccessSettingsProvider    // live operational settings (nil-safe: falls back to zero values)
 	profiling      ProfilingSettingsProvider // live profiling switches (nil: everything off)
+	branding       BrandingSettingsProvider  // live Hub-wide branding (nil: DefaultResolvedBranding)
 	httpServer     *http.Server
 	mux            *http.ServeMux
 	assets         fs.FS  // embedded or nil
@@ -292,9 +336,9 @@ type WebServer struct {
 	startTime      time.Time
 	log            *slog.Logger // subsystem logger for hub.web
 
-	// contentHostGuard is the mounted hub's content host guard, applied
-	// outermost by buildHandler (SetContentHostGuard), or nil.
-	contentHostGuard func(http.Handler) http.Handler
+	// hostRoleGuard is the mounted hub's host-role guard, applied
+	// outermost by buildHandler (SetHostRoleGuard), or nil.
+	hostRoleGuard func(http.Handler) http.Handler
 
 	// sessionCodecs are sessionStore's codecs, active generation first.
 	sessionCodecs []securecookie.Codec
@@ -313,6 +357,9 @@ type WebServer struct {
 	// testIdentityHub is the hub whose test identity state backs test
 	// identity web sessions (SetTestIdentityWebSessions), or nil.
 	testIdentityHub *Server
+	// viewAsMemberHub is the hub whose policy, audit, and SSE hooks back
+	// POST /auth/view-as-member (SetViewAsMemberHub), or nil.
+	viewAsMemberHub viewAsMemberHub
 	// testIdentityRedeemLimiter rate-limits POST /auth/test-identity/redeem
 	// per source IP, and in proxy mode also per verified proxy assertion
 	// email (a separate key, testIdentityRedeemEmailRateKey).
@@ -328,7 +375,7 @@ type WebServer struct {
 	// test identity row (kind test_fixture or a reserved-domain email),
 	// for classifyTestIdentitySession's fast path; see the soundness note
 	// there.
-	testIdentityKinds testFixtureClampCache
+	testIdentityKinds webTestIdentityKindCache
 
 	// fingerprintedAssets holds the request paths (/assets/x-<hash>.js) of
 	// the files Vite fingerprinted, read from its build manifest when assets
@@ -381,14 +428,18 @@ var spaShellTemplate = `{{template "head" .}}{{template "body" .}}
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
-    <title>Scion</title>
+    <title>{{if .BrandTitle}}{{.BrandTitle}}{{else}}Scion{{end}}</title>
 
-    <!-- app-icons:start -- kept identical to web/index.html; see TestSPAShellAppIconTags. -->
+    <!-- app-icons:start -- kept identical to web/index.html when unbranded; see TestSPAShellAppIconTags. -->
+{{- if .HasCustomFavicon}}
+    <link rel="icon" href="{{.FaviconHref}}"{{if .FaviconType}} type="{{.FaviconType}}"{{end}} />
+{{- else}}
     <link rel="icon" href="/favicon.ico" sizes="32x32" />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+{{- end}}
+    <link rel="apple-touch-icon" sizes="180x180" href="{{if .AppleTouchIconHref}}{{.AppleTouchIconHref}}{{else}}/apple-touch-icon.png{{end}}" />
     <link rel="manifest" href="/manifest.webmanifest" />
-    <meta name="theme-color" content="#1e293b" />
+    <meta name="theme-color" content="{{if .ThemeColor}}{{.ThemeColor}}{{else}}#1e293b{{end}}" />
     <!-- app-icons:end -->
 
     <!-- Preconnect to font CDNs for faster loading -->
@@ -396,7 +447,13 @@ var spaShellTemplate = `{{template "head" .}}{{template "body" .}}
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 
     <!-- Fonts -->
+{{- if .HasCustomFontSans}}
+{{- if .BrandFontSansURL}}
+    <link id="scion-brand-font-sans" href="{{.BrandFontSansURL}}" rel="stylesheet">
+{{- end}}
+{{- else}}
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+{{- end}}
     <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 
     <!-- Shoelace components, theme CSS and icons are bundled with the client
@@ -547,6 +604,8 @@ var spaShellTemplate = `{{template "head" .}}{{template "body" .}}
         /* Prevent FOUC for custom elements */
         scion-app:not(:defined),
         scion-login-page:not(:defined),
+        scion-page-invite:not(:defined),
+        scion-page-onboarding:not(:defined),
         scion-nav:not(:defined),
         scion-header:not(:defined),
         scion-breadcrumb:not(:defined),
@@ -574,6 +633,10 @@ var spaShellTemplate = `{{template "head" .}}{{template "body" .}}
             visibility: hidden;
         }
     </style>
+{{- if .BrandingCSS}}
+    <style id="scion-branding-tokens">
+{{.BrandingCSS}}    </style>
+{{- end}}
 
     <!-- Theme detection script (runs before paint). It is the shell's only
          inline executable script, and it carries this response's script
@@ -592,18 +655,17 @@ var spaShellTemplate = `{{template "head" .}}{{template "body" .}}
 </head>
 {{end}}
 {{- define "body"}}<body>
-    <div id="app">{{if .IsLoginPage}}<scion-login-page></scion-login-page>{{else if .IsInvitePage}}<scion-page-invite></scion-page-invite>{{else}}<scion-app></scion-app>{{end}}</div>
+    <div id="app">{{if .IsLoginPage}}<scion-login-page></scion-login-page>{{else if .IsInvitePage}}<scion-page-invite></scion-page-invite>{{else if .IsOnboardingPage}}<scion-page-onboarding></scion-page-onboarding>{{else}}<scion-app></scion-app>{{end}}</div>
 
     <!-- Initial state for hydration -->
     <script id="__SCION_DATA__" type="application/json">{{.InitialData}}</script>
 </body>
 </html>{{end}}`
 
-// noAssetsPage is a self-contained HTML page served when the binary was built
-// without embedded web assets (e.g. via `go install`) and no --web-assets-dir
-// was provided. It requires no external resources so it renders correctly even
-// when the static asset routes return 404.
-var noAssetsPage = `<!DOCTYPE html>
+// stockNoAssetsPage is the exact stock HTML page served when the binary was
+// built without embedded web assets (e.g. via `go install`) and no
+// --web-assets-dir was provided, with no custom Hub branding configured.
+const stockNoAssetsPage = `<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -648,10 +710,110 @@ var noAssetsPage = `<!DOCTYPE html>
 </body>
 </html>`
 
+// renderNoAssetsPage returns a self-contained HTML page served when the binary
+// was built without embedded web assets and no --web-assets-dir was provided.
+// When branding is unconfigured, it returns stockNoAssetsPage unchanged.
+func renderNoAssetsPage(b *config.ResolvedBranding) string {
+	if b == nil || !b.IsCustomized() {
+		return stockNoAssetsPage
+	}
+	dark := b.Dark
+	bodyColor := "#e2e8f0"
+	if b.HasCustomPalette {
+		bodyColor = dark.Text
+	}
+	codeRadius, hintRadius := brandPageNoAssetsRadii(b)
+	fontStack := "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif"
+	if b.FontSans != "" && b.FontSans != config.BrandFontSansDefault && b.FontSansStack != "" {
+		fontStack = b.FontSansStack
+	}
+	var badgeHTML string
+	if isCustomBrandIdentity(b) {
+		badgeHTML = fmt.Sprintf("\n        <span class=\"badge\">%s</span>", html.EscapeString(brandBadgeText(b)))
+	}
+	return fmt.Sprintf(`<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>%s – Web UI Not Available</title>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            font-family: %s;
+            background: %s; color: %s;
+            display: flex; align-items: center; justify-content: center;
+            min-height: 100vh; padding: 2rem;
+        }
+        .container {
+            max-width: 540px; text-align: center;
+        }
+        .brand-logo-wrap { display: block; }
+        .brand-logo {
+            max-height: 36px; max-width: 180px; width: auto; height: auto;
+            object-fit: contain; display: block; margin: 0 auto 1.25rem;
+        }
+        h1 { font-size: 1.5rem; margin-bottom: 1rem; color: %s; }
+        p  { line-height: 1.6; margin-bottom: 1rem; color: %s; }
+        code {
+            background: %s; padding: 0.15em 0.4em; border-radius: %s;
+            font-size: 0.9em; color: %s;
+        }
+        .hint {
+            margin-top: 1.5rem; padding: 1rem; background: %s;
+            border-radius: %s; text-align: left; font-size: 0.9rem;
+        }
+        .hint p { margin-bottom: 0.5rem; }
+        .hint p:last-child { margin-bottom: 0; }
+        .badge {
+            display: inline-block; margin-top: 1.5rem; padding: 0.25rem 0.75rem;
+            font-size: 0.75rem; font-weight: 500; color: %s;
+            border: 1px solid %s; border-radius: 9999px; background: %s;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        %s<h1>Web UI Not Available</h1>
+        <p>This hub binary was built without embedded web assets.
+           The Hub API is still fully operational.</p>
+        <div class="hint">
+            <p>To use the web UI, either:</p>
+            <p>1. Rebuild with assets: <code>make all</code> (or <code>make web &amp;&amp; make build</code>)</p>
+            <p>2. Point to pre-built assets: <code>--web-assets-dir /path/to/dist/client</code></p>
+        </div>%s
+    </div>
+</body>
+</html>`,
+		html.EscapeString(b.Name),
+		fontStack,
+		dark.Bg, bodyColor,
+		dark.Text,
+		dark.TextMuted,
+		dark.Surface, codeRadius, dark.Primary,
+		dark.Surface, hintRadius,
+		dark.Primary, dark.Border, dark.Surface,
+		brandLogoHTML(b),
+		badgeHTML,
+	)
+}
+
 // spaShellData holds the template data for the SPA shell.
 type spaShellData struct {
-	IsLoginPage  bool
-	IsInvitePage bool
+	IsLoginPage        bool
+	IsInvitePage       bool
+	IsOnboardingPage   bool
+	BrandTitle         string
+	HasCustomFavicon   bool
+	FaviconHref        string
+	FaviconType        string
+	AppleTouchIconHref string
+	ThemeColor         string
+	HasCustomFontSans  bool
+	BrandFontSansURL   string
+	// BrandingCSS holds validated custom palette and style CSS rules injected into
+	// <style id="scion-branding-tokens"> in <head> for zero-FOUC first paint.
+	BrandingCSS template.CSS
 	// InitialData is safe-for-HTML JSON embedded in the __SCION_DATA__ script tag.
 	// It is typed as template.JS so html/template does not escape it further.
 	InitialData template.JS
@@ -741,6 +903,14 @@ func NewWebServer(cfg WebServerConfig) *WebServer {
 	if cfg.DevAuthToken != "" {
 		ws.devSignIn = newDevSignInCodes()
 	}
+
+	maxStreamsPerUser := cfg.SSEMaxStreamsPerUser
+	if maxStreamsPerUser == 0 {
+		maxStreamsPerUser = config.SSEDefaultMaxStreamsPerUser
+	} else if maxStreamsPerUser < 0 {
+		maxStreamsPerUser = 0
+	}
+	ws.streams.SetMaxStreamsPerUser(maxStreamsPerUser)
 
 	// Initialize session store
 	ring := cfg.SigningRing
@@ -926,7 +1096,7 @@ func (ws *WebServer) resaveUnderActiveGeneration(w http.ResponseWriter, r *http.
 // suspended-user checks run first.
 func (ws *WebServer) keyringResaveMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if len(ws.sessionCodecs) > 1 && !isPublicRoute(r.URL.Path) && getWebSessionUser(r.Context()) != nil {
+		if len(ws.sessionCodecs) > 1 && !isPublicRequest(r) && getWebSessionUser(r.Context()) != nil {
 			if session, err := ws.sessionStore.Get(r, webSessionName); err == nil {
 				ws.resaveUnderActiveGeneration(w, r, session)
 			}
@@ -1041,6 +1211,15 @@ func (ws *WebServer) defaultUserRole() string {
 	return ws.accessSettings.DefaultUserRole()
 }
 
+// customDefaultRoleEnabled reports whether the hub.custom_default_user_role
+// experiment is enabled via the access settings provider.
+func (ws *WebServer) customDefaultRoleEnabled() bool {
+	if ws.accessSettings == nil {
+		return false
+	}
+	return ws.accessSettings.CustomDefaultRoleEnabled()
+}
+
 // auditLoggerSource is implemented by an access settings provider that also
 // carries the hub's audit logger. *Server is the production provider (see
 // SetAccessSettingsProvider's caller in cmd/server_foreground.go).
@@ -1049,6 +1228,15 @@ type auditLoggerSource interface {
 }
 
 var _ auditLoggerSource = (*Server)(nil)
+
+// ruleProposalCardReader is implemented by an access settings provider that
+// evaluates whether a caller may read rule-proposal decision cards (*Server in
+// production, wired via SetAccessSettingsProvider).
+type ruleProposalCardReader interface {
+	ruleProposalCardReadable(ctx context.Context, identity Identity, projectID string) bool
+}
+
+var _ ruleProposalCardReader = (*Server)(nil)
 
 // auditLogger returns the hub's audit logger when the access settings
 // provider carries one, otherwise nil (LogInviteAuditFailure treats nil as
@@ -1080,6 +1268,22 @@ func (ws *WebServer) SetAccessSettingsProvider(p AccessSettingsProvider) {
 // shell's initial data carries for a signed-in user.
 func (ws *WebServer) SetProfilingSettingsProvider(p ProfilingSettingsProvider) {
 	ws.profiling = p
+}
+
+// SetBrandingSettingsProvider sets the live Hub-wide UI branding provider.
+func (ws *WebServer) SetBrandingSettingsProvider(p BrandingSettingsProvider) {
+	ws.branding = p
+}
+
+// resolvedBranding returns the live Hub branding snapshot, or stock Scion
+// defaults when no BrandingSettingsProvider is wired.
+func (ws *WebServer) resolvedBranding() *config.ResolvedBranding {
+	if ws != nil && ws.branding != nil {
+		if b := ws.branding.ResolvedBranding(); b != nil {
+			return b
+		}
+	}
+	return config.DefaultResolvedBranding()
 }
 
 // SetAuthzService sets the authorization service for SSE subject-level checks.
@@ -1134,10 +1338,21 @@ func (ws *WebServer) MountHubAPI(hubHandler http.Handler, hubShutdown func(conte
 	// (hub + web on the same port). Without this, the SPA catch-all "/"
 	// intercepts /.well-known/ requests and returns HTML instead of JSON.
 	ws.mux.Handle("/.well-known/", hubHandler)
+	// Forward SCIM 2.0 provisioning endpoints (both bare /scim/v2 and
+	// /scim/v2/*) directly to the Hub handler without sessionToBearerMiddleware
+	// or gzip compression so RFC 7644 application/scim+json traffic stays
+	// strictly isolated from web sessions.
+	ws.mux.Handle("/scim/v2", hubHandler)
+	ws.mux.Handle("/scim/v2/", hubHandler)
 	// Forward /readyz to the hub handler so readiness checks work via the
 	// public URL. The hub mux already has handleReadyz registered, and
 	// /readyz is in isHealthEndpoint() so auth middleware allows it through.
 	ws.mux.Handle("/readyz", hubHandler)
+	// Forward /github-app/setup (exact path) to the hub handler so GitHub's
+	// post-install redirect reaches handleGitHubAppSetup on the combined
+	// web+hub server instead of falling through to the SPA catch-all.
+	// /github-app/installed and any other /github-app/* paths stay on the SPA.
+	ws.mux.Handle("/github-app/setup", hubHandler)
 }
 
 // sessionToBearerMiddleware bridges cookie-based web sessions to the
@@ -1230,6 +1445,7 @@ func (ws *WebServer) sessionToBearerMiddleware(next http.Handler) http.Handler {
 		// tiSessionNotFixture / tiSessionUserMissing: an ordinary account
 		// (a missing one is refused by the hub's row block); continue.
 
+		sessionVam := sessionViewAsMember(session)
 		accessToken, _ := session.Values[sessKeyHubAccessToken].(string)
 		if accessToken == "" {
 			// Session has no Hub token — this happens when the OAuth callback's
@@ -1245,7 +1461,15 @@ func (ws *WebServer) sessionToBearerMiddleware(next http.Handler) http.Handler {
 				// read: a session established before a revocation yields a
 				// token the hub refuses. A cookie without the key reads 0.
 				gen, _ := session.Values[sessKeySessionGeneration].(int64)
-				if tok, _, err := ws.userTokenSvc.MintAccessToken(uid, email, name, role, gen, ClientTypeWeb); err == nil {
+				if tok, _, err := ws.userTokenSvc.MintAccessToken(UserTokenSubject{
+					UserID:            uid,
+					Email:             email,
+					DisplayName:       name,
+					Role:              role,
+					SessionGeneration: gen,
+					ClientType:        ClientTypeWeb,
+					ViewAsMember:      sessionVam,
+				}); err == nil {
 					accessToken = tok
 				} else {
 					ws.logger().Warn("Failed to regenerate Bearer token for cookie-overflow session", "error", err, "user", uid)
@@ -1271,11 +1495,18 @@ func (ws *WebServer) sessionToBearerMiddleware(next http.Handler) http.Handler {
 
 		// Validate the access token. If the signing key was rotated,
 		// the token will fail signature verification and we must
-		// force the user to re-authenticate.
+		// force the user to re-authenticate. If the token's vam claim
+		// disagrees with the session cookie, heal to the cookie by
+		// re-minting from session values (the cookie is the source of truth).
 		tokenValid := false
+		vamMismatch := false
 		if ws.userTokenSvc != nil {
-			if _, err := ws.userTokenSvc.ValidateUserToken(accessToken); err == nil {
-				tokenValid = true
+			if claims, err := ws.userTokenSvc.ValidateUserToken(accessToken); err == nil && isBearerTokenType(claims.TokenType) {
+				if claims.ViewAsMember != sessionVam {
+					vamMismatch = true
+				} else {
+					tokenValid = true
+				}
 			}
 		} else {
 			// No token service — pass through and let Hub decide.
@@ -1283,6 +1514,36 @@ func (ws *WebServer) sessionToBearerMiddleware(next http.Handler) http.Handler {
 		}
 
 		saved := false
+		if vamMismatch && ws.userTokenSvc != nil {
+			if uid, ok := session.Values[sessKeyUserID].(string); ok && uid != "" {
+				email, _ := session.Values[sessKeyUserEmail].(string)
+				name, _ := session.Values[sessKeyUserName].(string)
+				role, _ := session.Values[sessKeyUserRole].(string)
+				gen, _ := session.Values[sessKeySessionGeneration].(int64)
+				if newAccess, newRefresh, expiresIn, err := ws.userTokenSvc.MintTokenPair(UserTokenSubject{
+					UserID:            uid,
+					Email:             email,
+					DisplayName:       name,
+					Role:              role,
+					SessionGeneration: gen,
+					ClientType:        ClientTypeWeb,
+					ViewAsMember:      sessionVam,
+				}); err == nil {
+					accessToken = newAccess
+					tokenValid = true
+					session.Values[sessKeyHubAccessToken] = newAccess
+					session.Values[sessKeyHubRefreshToken] = newRefresh
+					session.Values[sessKeyHubTokenExpiry] = time.Now().Add(time.Duration(expiresIn) * time.Second).UnixMilli()
+					saved = true
+					ws.applyDevSessionCookieOptions(session)
+					if err := session.Save(r, w); err != nil {
+						ws.logger().Warn("Failed to persist healed Hub token to session", "error", err)
+					}
+				} else {
+					ws.logger().Warn("Failed to re-mint Hub token on view-as-member mismatch", "error", err, "user", uid)
+				}
+			}
+		}
 		// If token is invalid (expired or bad signature), try to refresh.
 		if !tokenValid {
 			refreshToken, _ := session.Values[sessKeyHubRefreshToken].(string)
@@ -1424,7 +1685,15 @@ func (ws *WebServer) refreshHubTokens(ctx context.Context, refreshToken string) 
 			return "", "", 0, errHubRefreshRefused
 		}
 	}
-	return ws.userTokenSvc.MintTokenPair(claims.UserID, claims.Email, claims.DisplayName, claims.Role, claims.SessionGeneration, claims.ClientType)
+	return ws.userTokenSvc.MintTokenPair(UserTokenSubject{
+		UserID:            claims.UserID,
+		Email:             claims.Email,
+		DisplayName:       claims.DisplayName,
+		Role:              claims.Role,
+		SessionGeneration: claims.SessionGeneration,
+		ClientType:        claims.ClientType,
+		ViewAsMember:      claims.ViewAsMember && claims.ClientType == ClientTypeWeb,
+	})
 }
 
 // registerRoutes sets up the web server routes.
@@ -1433,11 +1702,15 @@ func (ws *WebServer) registerRoutes() {
 	ws.mux.HandleFunc("/health", ws.handleHealthz)
 	ws.mux.Handle("/assets/", ws.staticHandler())
 	ws.mux.Handle("/shoelace/", ws.staticHandler())
+	ws.mux.HandleFunc("/brand/", ws.handleBrandAsset)
+	ws.mux.HandleFunc("/manifest.webmanifest", ws.handleWebManifest)
 	// Auth routes (no session auth required)
+	ws.mux.HandleFunc("/auth/login", ws.handleOAuthLogin)
 	ws.mux.HandleFunc("/auth/login/", ws.handleOAuthLogin)
 	ws.mux.HandleFunc("/auth/callback/", ws.handleOAuthCallback)
 	ws.mux.HandleFunc("/auth/logout", ws.handleLogout)
 	ws.mux.HandleFunc("/auth/me", ws.handleAuthMe)
+	ws.mux.HandleFunc("/auth/view-as-member", ws.handleViewAsMember)
 	ws.mux.HandleFunc("/auth/providers", ws.handleAuthProviders)
 	ws.mux.HandleFunc("/auth/debug", ws.handleAuthDebug)
 	ws.mux.HandleFunc(devLaunchPath, ws.handleDevLaunch)
@@ -1506,8 +1779,15 @@ func (ws *WebServer) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	status := http.StatusOK
+	if ws.shutdownMark.shuttingDown() {
+		webHealth.Status = "shutting_down"
+		resp.Status = HealthStatusUnhealthy
+		status = http.StatusServiceUnavailable
+	}
+
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
+	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
@@ -1525,7 +1805,7 @@ func (ws *WebServer) serveStaticAsset(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.WriteHeader(http.StatusNotFound)
-		_, _ = fmt.Fprint(w, noAssetsPage)
+		_, _ = fmt.Fprint(w, renderNoAssetsPage(ws.resolvedBranding()))
 		return
 	}
 
@@ -1557,7 +1837,7 @@ func (ws *WebServer) serveStaticAsset(w http.ResponseWriter, r *http.Request) {
 	// always the name checked here.
 	// A segment starting with a dot (such as .vite) is never public.
 	clean := cleanStaticPath(r.URL.Path)
-	if clean != r.URL.Path || webassets.IsVariantName(clean) || hasDotSegment(clean) {
+	if clean != r.URL.Path || webassets.IsVariantName(clean) || hasDotSegment(clean) || strings.Contains(clean, "\\") {
 		http.NotFound(w, r)
 		return
 	}
@@ -1870,11 +2150,12 @@ func resolveAPIPath(urlPath string) string {
 func (ws *WebServer) prefetchPageData(r *http.Request) template.JS {
 	// Build user info from session context (set by auth middleware).
 	type pageUser struct {
-		ID        string `json:"id"`
-		Email     string `json:"email"`
-		Name      string `json:"name"`
-		AvatarURL string `json:"avatarUrl,omitempty"`
-		Role      string `json:"role,omitempty"`
+		ID           string `json:"id"`
+		Email        string `json:"email"`
+		Name         string `json:"name"`
+		AvatarURL    string `json:"avatarUrl,omitempty"`
+		Role         string `json:"role,omitempty"`
+		ViewAsMember bool   `json:"viewAsMember,omitempty"`
 		// TestIdentity is set for a test identity web session (WS1), as
 		// in GET /auth/me; the web shell shows the identity chip from it.
 		TestIdentity *webTestIdentityInfo `json:"testIdentity,omitempty"`
@@ -1893,26 +2174,40 @@ func (ws *WebServer) prefetchPageData(r *http.Request) template.JS {
 		// as that endpoint answered the session user in-process. Omitted for
 		// an anonymous shell or when the endpoint did not answer 200.
 		Experiments map[string]bool `json:"experiments,omitempty"`
+		// Branding carries Hub-wide UI branding on both authenticated and
+		// anonymous (/login, /invite) shells when customized.
+		Branding *config.PublicBranding `json:"branding,omitempty"`
 	}
 
+	resolvedBranding := ws.resolvedBranding()
 	envelope := pageDataEnvelope{
-		Path:  r.URL.Path,
-		Title: "Scion",
+		Path:     r.URL.Path,
+		Title:    resolvedBranding.Name,
+		Branding: resolvedBranding.Public(),
 	}
 
-	// Populate user from session context.
+	// Populate user from session context, preferring the live users row for
+	// Name so renames take effect without re-login.
 	if u := getWebSessionUser(r.Context()); u != nil {
+		liveName := u.Name
+		dbRow, hasDBRow := r.Context().Value(dbUserContextKey{}).(*store.User)
+		if hasDBRow && dbRow != nil && dbRow.ID == u.UserID {
+			liveName = dbRow.DisplayName
+		} else if profile, ok := loadUserProfile(r.Context(), ws.store, u.UserID); ok {
+			liveName = profile.DisplayName
+		}
 		envelope.User = &pageUser{
-			ID:        u.UserID,
-			Email:     u.Email,
-			Name:      u.Name,
-			AvatarURL: u.AvatarURL,
-			Role:      u.Role,
+			ID:           u.UserID,
+			Email:        u.Email,
+			Name:         liveName,
+			AvatarURL:    u.AvatarURL,
+			Role:         u.Role,
+			ViewAsMember: u.ViewAsMember,
 		}
 		// The session middleware admitted this request; a test identity
 		// row here means a valid test identity web session.
-		if row, ok := r.Context().Value(dbUserContextKey{}).(*store.User); ok && row != nil && testIdentityRowByKind(row) && row.ID == u.UserID {
-			if m, _ := ws.readTestIdentityMarker(r); m != nil && m.UserID == row.ID {
+		if hasDBRow && dbRow != nil && testIdentityRowByKind(dbRow) && dbRow.ID == u.UserID {
+			if m, _ := ws.readTestIdentityMarker(r); m != nil && m.UserID == dbRow.ID {
 				envelope.User.TestIdentity = &webTestIdentityInfo{ExpiresAt: time.UnixMilli(m.Expiry).UTC()}
 			}
 		}
@@ -1929,29 +2224,41 @@ func (ws *WebServer) prefetchPageData(r *http.Request) template.JS {
 		}
 	}
 
-	// Prefetch API data if Hub is mounted and the route maps to an API path.
-	if apiPath := resolveAPIPath(r.URL.Path); apiPath != "" && ws.hubHandler != nil {
-		if body, ok := ws.prefetchHubGET(r.Context(), apiPath, accessToken); ok {
-			var apiData interface{}
-			if err := json.Unmarshal(body, &apiData); err == nil {
-				envelope.Data = apiData
+	// Prefetch API data and resolved experiments under one shared 2-second
+	// deadline (ptone/scion#5699) so the worst-case shell delay stays bounded
+	// at 2 seconds across both in-process calls.
+	const prefetchBudget = 2 * time.Second
+	apiPath := resolveAPIPath(r.URL.Path)
+	wantPageData := apiPath != "" && ws.hubHandler != nil
+	wantExperiments := envelope.User != nil && accessToken != "" && ws.hubHandler != nil
+	if wantPageData || wantExperiments {
+		prefetchCtx, cancel := context.WithTimeout(r.Context(), prefetchBudget)
+		defer cancel()
+
+		// Prefetch API data if Hub is mounted and the route maps to an API path.
+		if wantPageData {
+			if body, ok := ws.prefetchHubGET(prefetchCtx, apiPath, accessToken); ok {
+				var apiData interface{}
+				if err := json.Unmarshal(body, &apiData); err == nil {
+					envelope.Data = apiData
+				}
 			}
 		}
-	}
 
-	// Embed the resolved experiment map (ptone/scion#2489), so the client
-	// can skip its boot request for GET /api/v1/experiments. Only for a
-	// signed-in shell with a session hub token, and only through that
-	// endpoint itself, called in-process as the session user: the hub's own
-	// route authorization decides, exactly as for the client's request. An
-	// anonymous shell (login, invite, a visitor without a session) never
-	// carries it; any non-200 answer leaves it out and the client falls
-	// back to its own request.
-	if envelope.User != nil && accessToken != "" && ws.hubHandler != nil {
-		if body, ok := ws.prefetchHubGET(r.Context(), "/api/v1/experiments", accessToken); ok {
-			var exp experimentsResponse
-			if err := json.Unmarshal(body, &exp); err == nil && exp.Experiments != nil {
-				envelope.Experiments = exp.Experiments
+		// Embed the resolved experiment map (ptone/scion#2489), so the client
+		// can skip its boot request for GET /api/v1/experiments. Only for a
+		// signed-in shell with a session hub token, and only through that
+		// endpoint itself, called in-process as the session user: the hub's own
+		// route authorization decides, exactly as for the client's request. An
+		// anonymous shell (login, invite, a visitor without a session) never
+		// carries it; any non-200 answer leaves it out and the client falls
+		// back to its own request.
+		if wantExperiments {
+			if body, ok := ws.prefetchHubGET(prefetchCtx, "/api/v1/experiments", accessToken); ok {
+				var exp experimentsResponse
+				if err := json.Unmarshal(body, &exp); err == nil && exp.Experiments != nil {
+					envelope.Experiments = exp.Experiments
+				}
 			}
 		}
 	}
@@ -1967,15 +2274,18 @@ func (ws *WebServer) prefetchPageData(r *http.Request) template.JS {
 
 // prefetchHubGET serves a synthetic GET for apiPath through the mounted Hub
 // API in-process, with accessToken (if any) as the bearer token, and
-// returns the body of a 200 answer. It has a 2-second deadline. The shell
-// head is already sent when this runs (spaHandler), so a panic here must
-// not cut the document short: it degrades to no data, like a timeout or an
-// error status. parent is used for cancellation only: the request's
-// identity comes from the Authorization header alone (the web session user
-// lives under a context key the hub does not read), so the token decides.
-func (ws *WebServer) prefetchHubGET(parent context.Context, apiPath, accessToken string) ([]byte, bool) {
-	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
-	defer cancel()
+// returns the body of a 200 answer. Callers supply the deadline on ctx
+// (prefetchPageData shares one 2-second deadline across all prefetches for a
+// shell). The shell head is already sent when this runs (spaHandler), so a
+// panic here must not cut the document short: it degrades to no data, like a
+// timeout or an error status. ctx is used for cancellation and deadline only:
+// the request's identity comes from the Authorization header alone (the web
+// session user lives under a context key the hub does not read), so the token
+// decides.
+func (ws *WebServer) prefetchHubGET(ctx context.Context, apiPath, accessToken string) ([]byte, bool) {
+	if ctx.Err() != nil {
+		return nil, false
+	}
 
 	apiReq, err := http.NewRequestWithContext(ctx, http.MethodGet, apiPath, nil)
 	if err != nil {
@@ -1989,7 +2299,7 @@ func (ws *WebServer) prefetchHubGET(parent context.Context, apiPath, accessToken
 		defer func() {
 			if p := recover(); p != nil {
 				panicked = true
-				ws.logger().Error("SPA shell page data prefetch panicked; rendering the shell without it", "path", apiPath, "panic", p)
+				ws.logger().Error("SPA shell page data prefetch panicked; rendering the shell without it", "path", apiPath, "panic_type", fmt.Sprintf("%T", p))
 			}
 		}()
 		ws.hubHandler.ServeHTTP(rec, apiReq)
@@ -2059,7 +2369,7 @@ func (ws *WebServer) spaHandler() http.HandlerFunc {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-cache")
 			w.WriteHeader(http.StatusOK)
-			_, _ = fmt.Fprint(w, noAssetsPage)
+			_, _ = fmt.Fprint(w, renderNoAssetsPage(ws.resolvedBranding()))
 			return
 		}
 
@@ -2074,11 +2384,34 @@ func (ws *WebServer) spaHandler() http.HandlerFunc {
 			return
 		}
 
+		branding := ws.resolvedBranding()
+		appleTouchHref := branding.AppleTouchIconURL
+		if appleTouchHref == "" {
+			appleTouchHref = "/apple-touch-icon.png"
+		}
+		themeColor := branding.ThemeColor
+		if themeColor == "" {
+			themeColor = config.DefaultBrandThemeColor
+		}
+		var brandingCSS template.CSS
+		if (branding.HasCustomPalette || branding.HasCustomStyle) && branding.CSSText != "" {
+			brandingCSS = template.CSS(branding.CSSText)
+		}
 		data := spaShellData{
-			IsLoginPage:    r.URL.Path == "/login",
-			IsInvitePage:   r.URL.Path == "/invite",
-			ModulePreloads: ws.shellModulePreloads,
-			ScriptNonce:    nonce,
+			IsLoginPage:        r.URL.Path == "/login",
+			IsInvitePage:       r.URL.Path == "/invite",
+			IsOnboardingPage:   r.URL.Path == "/onboarding",
+			BrandTitle:         branding.Name,
+			HasCustomFavicon:   branding.FaviconURL != "",
+			FaviconHref:        branding.FaviconURL,
+			FaviconType:        branding.FaviconMediaType,
+			AppleTouchIconHref: appleTouchHref,
+			ThemeColor:         themeColor,
+			HasCustomFontSans:  branding.FontSans != "" && branding.FontSans != config.BrandFontSansDefault,
+			BrandFontSansURL:   branding.FontSansStylesheetURL,
+			BrandingCSS:        brandingCSS,
+			ModulePreloads:     ws.shellModulePreloads,
+			ScriptNonce:        nonce,
 		}
 		// Send the head first and flush it, so the browser starts fetching
 		// the entry and its preloaded chunks while the page data is
@@ -2109,17 +2442,22 @@ func (ws *WebServer) tryServeStaticFile(w http.ResponseWriter, r *http.Request) 
 		return false
 	}
 	// A non-clean decoded path (dot or empty segments left by %2e or %2f),
-	// a precompressed sibling (*.br, *.gz, checked on the clean name) and a
-	// path with a segment starting with a dot (such as .vite) are never
-	// public files: treat them as missing.
-	if clean := cleanStaticPath(r.URL.Path); clean != r.URL.Path || webassets.IsVariantName(clean) || hasDotSegment(clean) {
+	// a precompressed sibling (*.br, *.gz, checked on the clean name), a
+	// path with a segment starting with a dot (such as .vite), and any path
+	// containing a backslash are never public files: treat them as missing.
+	clean := cleanStaticPath(r.URL.Path)
+	if clean != r.URL.Path || webassets.IsVariantName(clean) || hasDotSegment(clean) || strings.Contains(clean, "\\") {
 		return false
 	}
 
 	if ws.assetsDisk != "" {
-		p := filepath.Join(ws.assetsDisk, filepath.FromSlash(name))
-		info, err := os.Stat(p)
-		if err != nil || info.IsDir() {
+		f, err := webassets.DirFileSystem(ws.assetsDisk).Open(clean)
+		if err != nil {
+			return false
+		}
+		info, statErr := f.Stat()
+		_ = f.Close()
+		if statErr != nil || info.IsDir() {
 			return false
 		}
 	} else if ws.assets != nil {
@@ -2159,6 +2497,27 @@ func (ws *WebServer) sseMaxAge() time.Duration {
 		u = mathrand.Float64
 	}
 	return config.JitterLifetime(base, 1, u())
+}
+
+// sseWriteTimeout bounds a single SSE frame write + flush so an abandoned
+// proxy or stalled TCP connection fails promptly instead of blocking the
+// handler goroutine indefinitely (ptone/scion#5109).
+const sseWriteTimeout = 10 * time.Second
+
+// writeSSEFrame writes frame to w and flushes it under a bounded per-write
+// deadline, clearing the deadline afterward so idle intervals remain
+// unbounded. ResponseWriters that do not support deadlines (such as
+// httptest.ResponseRecorder) are handled transparently.
+func writeSSEFrame(w http.ResponseWriter, flusher http.Flusher, rc *http.ResponseController, frame string) (int, error) {
+	deadlineSet := rc != nil && rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout)) == nil
+	n, err := fmt.Fprint(w, frame)
+	if err == nil {
+		flusher.Flush()
+	}
+	if deadlineSet {
+		_ = rc.SetWriteDeadline(time.Time{})
+	}
+	return n, err
 }
 
 // handleSSE serves the Server-Sent Events endpoint. It subscribes to the
@@ -2293,17 +2652,22 @@ func (ws *WebServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 		ws.logger().Debug("Failed to clear write deadline for SSE", "error", err)
 	}
 
-	// Install the subscription before flushing headers: EventSource can start
-	// its metadata snapshot as soon as the client observes the open stream.
-	ch, unsubscribe := ws.events.Subscribe(subjects...)
-	defer unsubscribe()
-
-	// Register the stream (ptone/scion#5227) and close it on every exit
-	// path below, with the reason set where the loop returns. A panic is
-	// reported as a client close.
-	stream := ws.streams.Register(eventStreamKeyFromRequest(r), len(subjects))
+	// Register the stream before subscribing (ptone/scion#5227, #5231, #5232):
+	// if this request supersedes an earlier stream with the same
+	// (user, browser, tab, kind) key or exceeds the per-user cap, the older
+	// stream is signaled to close before the new subscription is installed.
+	// Close runs on every exit path below, with the reason set where the loop
+	// returns; a panic is reported as a client close.
+	stream := ws.streams.RegisterWithLogger(eventStreamKeyFromRequest(r), len(subjects), ws.logger())
 	closeReason := eventstreams.CloseClient
 	defer func() { stream.Close(closeReason, ws.logger()) }()
+
+	// Install the subscription before flushing headers: EventSource can start
+	// its metadata snapshot as soon as the client observes the open stream.
+	// Opt into stalled-subscriber eviction: browser SSE clients reconnect and
+	// resync on EOF.
+	ch, wasEvicted, unsubscribe := subscribeEvictable(ws.events, subjects...)
+	defer unsubscribe()
 
 	// The stream also ends when the server begins shutting down, so it
 	// does not hold the HTTP drain (ptone/scion#5054).
@@ -2356,6 +2720,21 @@ func (ws *WebServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 		if !membershipChangedNames(evt, streamUserID) {
 			return false
 		}
+		// A session-mode toggle (view-as-member enter or exit) updates the
+		// session cookie, which this stream's connect-time context cannot
+		// observe. Skip the subject re-check and unconditionally force a
+		// reconnect so the client re-reads the cookie and re-expands wildcards
+		// (ptone/scion#9073).
+		// Client contract (consumed by web SSE client in Phase 4):
+		// `event: reconnect` with JSON payload `{"reason":"session_mode"}` —
+		// do not rename the reason value without coordinating with the frontend.
+		if membershipChangedReason(evt) == membershipChangedReasonSessionMode {
+			n, _ := fmt.Fprintf(w, "event: reconnect\ndata: {\"reason\":%q}\n\n", membershipChangedReasonSessionMode)
+			flusher.Flush()
+			stream.RecordBytes(n)
+			closeReason = eventstreams.CloseAccessChanged
+			return true
+		}
 		// Fail closed: a subject the caller may no longer read, or a
 		// re-check that cannot decide, ends the stream with a reconnect
 		// hint, so the client reconnects and is authorized afresh.
@@ -2366,8 +2745,8 @@ func (ws *WebServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 			closeReason = eventstreams.CloseAccessChanged
 			return true
 		}
-		// Still authorized: drop cached per-agent decisions so the message
-		// rules are decided again.
+		// Still authorized: drop cached per-agent, DM, and rule-proposal
+		// decisions so visibility rules are decided again.
 		viewer = ws.newSSEMessageViewer(r)
 		return false
 	}
@@ -2393,8 +2772,12 @@ func (ws *WebServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 		select {
 		case evt, ok := <-ch:
 			if !ok {
-				// Publisher closed
-				closeReason = eventstreams.ClosePublisher
+				if wasEvicted() {
+					closeReason = eventstreams.CloseEvicted
+				} else {
+					// Publisher closed
+					closeReason = eventstreams.ClosePublisher
+				}
 				return
 			}
 			if drainMembership() {
@@ -2413,9 +2796,15 @@ func (ws *WebServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 			//   data: {"subject":"project.xxx.agent.created","data":{...}}
 			// The client's SSEClient listens for event type "update" and
 			// the StateManager parses the subject to route the event.
-			n, _ := fmt.Fprintf(w, "id: %d\nevent: update\ndata: {\"subject\":%q,\"data\":%s}\n\n",
-				eventID, evt.Subject, evt.Data)
-			flusher.Flush()
+			n, writeErr := writeSSEFrame(w, flusher, rc, fmt.Sprintf("id: %d\nevent: update\ndata: {\"subject\":%q,\"data\":%s}\n\n",
+				eventID, evt.Subject, evt.Data))
+			if writeErr != nil {
+				if n > 0 {
+					stream.RecordBytes(n)
+				}
+				closeReason = eventstreams.CloseClient
+				return
+			}
 			stream.RecordEvent(n)
 			if trace != nil {
 				trace.addSSEEvent(time.Since(writeStart))
@@ -2424,6 +2813,17 @@ func (ws *WebServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 			if recheckMembership(evt, ok) {
 				return
 			}
+		case reason := <-stream.Evicted():
+			supersededReason := "tab"
+			if reason == eventstreams.CloseCap {
+				supersededReason = "cap"
+			}
+			n, _ := writeSSEFrame(w, flusher, rc, fmt.Sprintf("event: superseded\ndata: {\"reason\":%q}\n\n", supersededReason))
+			if n > 0 {
+				stream.RecordBytes(n)
+			}
+			closeReason = reason
+			return
 		case <-heartbeat.C:
 			if tiSession && !ws.sseTestIdentitySessionStillValid(r) {
 				closeReason = eventstreams.CloseSessionEnded
@@ -2432,9 +2832,14 @@ func (ws *WebServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 			// A named event rather than an SSE comment: browsers never pass
 			// comments to page code, so the client could not observe them.
 			// No id line, so Last-Event-ID and update ids are unaffected.
-			n, _ := fmt.Fprintf(w, "event: heartbeat\ndata: %d\n\n", time.Now().UnixMilli())
-			flusher.Flush()
-			stream.RecordBytes(n)
+			n, writeErr := writeSSEFrame(w, flusher, rc, fmt.Sprintf("event: heartbeat\ndata: %d\n\n", time.Now().UnixMilli()))
+			if n > 0 {
+				stream.RecordBytes(n)
+			}
+			if writeErr != nil {
+				closeReason = eventstreams.CloseClient
+				return
+			}
 		case <-tiDeadline:
 			closeReason = eventstreams.CloseSessionEnded
 			return
@@ -2442,9 +2847,10 @@ func (ws *WebServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 			// Send a reconnect hint so clients can distinguish a
 			// server-initiated close from an error, then return to
 			// close the connection cleanly.
-			n, _ := fmt.Fprintf(w, "event: reconnect\ndata: {}\n\n")
-			flusher.Flush()
-			stream.RecordBytes(n)
+			n, _ := writeSSEFrame(w, flusher, rc, "event: reconnect\ndata: {}\n\n")
+			if n > 0 {
+				stream.RecordBytes(n)
+			}
 			closeReason = eventstreams.CloseMaxAge
 			return
 		case <-streamCtx.Done():
@@ -2504,13 +2910,24 @@ func sseUserMessageSubject(subject string) (subjectAgentID string, agentSubject,
 	return "", false, false
 }
 
+// sseProjectDecisionUpdatedSubject matches project.<pid>.chat.decision.updated
+// and returns <pid>.
+func sseProjectDecisionUpdatedSubject(subject string) (projectID string, ok bool) {
+	tokens := strings.Split(subject, ".")
+	if len(tokens) == 5 && tokens[0] == "project" && tokens[1] != "" && tokens[2] == "chat" && tokens[3] == "decision" && tokens[4] == "updated" {
+		return tokens[1], true
+	}
+	return "", false
+}
+
 // sseUserMessage holds the UserMessageEvent fields the visibility rules
 // read.
 type sseUserMessage struct {
-	ThreadID    string `json:"threadId"`
-	AgentID     string `json:"agentId"`
-	SenderID    string `json:"senderId"`
-	RecipientID string `json:"recipientId"`
+	ThreadID       string `json:"threadId"`
+	ConversationID string `json:"conversationId"`
+	AgentID        string `json:"agentId"`
+	SenderID       string `json:"senderId"`
+	RecipientID    string `json:"recipientId"`
 }
 
 // decodeSSEUserMessage decodes a user message payload. ok is false when it
@@ -2520,8 +2937,10 @@ func decodeSSEUserMessage(data []byte) (msg sseUserMessage, ok bool) {
 	return msg, json.Unmarshal(data, &msg) == nil
 }
 
-// sseDMRuleAllows applies the DM rule: a "dm:" thread goes only to users
-// named in the DM key; any other thread passes.
+// sseDMRuleAllows applies the DM rule for events without a conversationId:
+// a "dm:" thread goes only to users named in the DM key; any other thread
+// passes. When conversationId is present, sseMessageViewer.dmAllows resolves
+// the conversation and checks its kind and participants instead.
 func sseDMRuleAllows(msg sseUserMessage, userID string) bool {
 	if !strings.HasPrefix(msg.ThreadID, "dm:") {
 		return true
@@ -2551,10 +2970,22 @@ type sseMessageViewer struct {
 	// attach anywhere.
 	decideAttach func(agentID string) (allowed, cacheable bool)
 	attach       map[string]bool
+	// decideDM reports whether the caller passes the DM privacy rule for
+	// conversationID and whether that answer may be cached.
+	decideDM  func(conversationID string) (allowed, cacheable bool)
+	dmAllowed map[string]bool
+	// decideRuleProposal reports whether the caller may read rule-proposal
+	// decision cards in projectID and whether that answer may be cached.
+	decideRuleProposal func(projectID string) (allowed, cacheable bool)
+	rpAllowed          map[string]bool
 }
 
 func (ws *WebServer) newSSEMessageViewer(r *http.Request) *sseMessageViewer {
-	v := &sseMessageViewer{attach: map[string]bool{}}
+	v := &sseMessageViewer{
+		attach:    map[string]bool{},
+		dmAllowed: map[string]bool{},
+		rpAllowed: map[string]bool{},
+	}
 	su := getWebSessionUser(r.Context())
 	if su == nil {
 		return v
@@ -2574,20 +3005,67 @@ func (ws *WebServer) newSSEMessageViewer(r *http.Request) *sseMessageViewer {
 		}
 		return agentFullHistoryDecide(ctx, ws.authzService, identity, agent).Allowed, true
 	}
+	v.decideDM = func(conversationID string) (bool, bool) {
+		conv, err := ws.store.GetConversation(ctx, conversationID)
+		if err != nil || conv == nil {
+			return false, errors.Is(err, store.ErrNotFound)
+		}
+		if conv.Kind != "direct" {
+			return true, true
+		}
+		if v.userID == "" {
+			return false, true
+		}
+		if isDMParticipant(conv.ExternalRef, v.userID) {
+			return true, true
+		}
+		participants, err := ws.store.ListParticipants(ctx, conv.ID)
+		if err != nil {
+			return false, false
+		}
+		for _, p := range participants {
+			if p.PrincipalKind == "user" && p.PrincipalID == v.userID && p.LeftAt == nil {
+				return true, true
+			}
+		}
+		return false, true
+	}
+	if reader, ok := ws.accessSettings.(ruleProposalCardReader); ok {
+		v.decideRuleProposal = func(projectID string) (bool, bool) {
+			return reader.ruleProposalCardReadable(ctx, identity, projectID), true
+		}
+	}
 	return v
 }
 
 // visible reports whether evt may be written to the caller's stream. On
-// the user message subjects it matches the subject and decodes the payload
-// once, then applies the DM rule and the attach-or-participant rule, in
-// that order. Other events pass through.
+// project.<pid>.chat.decision.updated, rule-proposal card events are delivered
+// only to callers who satisfy ruleProposalCardReadable (unparseable payloads
+// fail closed). On the user message subjects it matches the subject and decodes
+// the payload once, then applies the DM rule and the attach-or-participant rule,
+// in that order. Other events pass through.
 func (v *sseMessageViewer) visible(evt Event) bool {
+	if subjectProjectID, ok := sseProjectDecisionUpdatedSubject(evt.Subject); ok {
+		var env struct {
+			ThreadID string `json:"threadId"`
+		}
+		if err := json.Unmarshal(evt.Data, &env); err != nil {
+			return false
+		}
+		if rpProjectID, isRP := isRuleProposalChatKey(env.ThreadID); isRP {
+			if rpProjectID != subjectProjectID {
+				return false
+			}
+			return v.canReadRuleProposals(rpProjectID)
+		}
+		return true
+	}
 	subjectAgentID, agentSubject, ok := sseUserMessageSubject(evt.Subject)
 	if !ok {
 		return true
 	}
 	msg, ok := decodeSSEUserMessage(evt.Data)
-	if !ok || !sseDMRuleAllows(msg, v.userID) {
+	if !ok || !v.dmAllows(msg) {
 		return false
 	}
 	if v.userID != "" && (msg.SenderID == v.userID || msg.RecipientID == v.userID) {
@@ -2604,6 +3082,26 @@ func (v *sseMessageViewer) visible(evt Event) bool {
 	return agentID != "" && v.hasAttach(agentID)
 }
 
+func (v *sseMessageViewer) dmAllows(msg sseUserMessage) bool {
+	if msg.ConversationID == "" {
+		return sseDMRuleAllows(msg, v.userID)
+	}
+	if allowed, ok := v.dmAllowed[msg.ConversationID]; ok {
+		return allowed
+	}
+	if v.decideDM == nil {
+		return false
+	}
+	allowed, cacheable := v.decideDM(msg.ConversationID)
+	if cacheable {
+		if v.dmAllowed == nil {
+			v.dmAllowed = map[string]bool{}
+		}
+		v.dmAllowed[msg.ConversationID] = allowed
+	}
+	return allowed
+}
+
 func (v *sseMessageViewer) hasAttach(agentID string) bool {
 	if allowed, ok := v.attach[agentID]; ok {
 		return allowed
@@ -2614,6 +3112,23 @@ func (v *sseMessageViewer) hasAttach(agentID string) bool {
 	allowed, cacheable := v.decideAttach(agentID)
 	if cacheable {
 		v.attach[agentID] = allowed
+	}
+	return allowed
+}
+
+func (v *sseMessageViewer) canReadRuleProposals(projectID string) bool {
+	if allowed, ok := v.rpAllowed[projectID]; ok {
+		return allowed
+	}
+	if v.decideRuleProposal == nil {
+		return false
+	}
+	allowed, cacheable := v.decideRuleProposal(projectID)
+	if cacheable {
+		if v.rpAllowed == nil {
+			v.rpAllowed = map[string]bool{}
+		}
+		v.rpAllowed[projectID] = allowed
 	}
 	return allowed
 }
@@ -2662,11 +3177,11 @@ func validateSSESubjects(subjects []string) string {
 // resource-scoped subjects. For example, "project.>" (meaning "all my
 // projects") is expanded to "project.<uuid>.>" for each project the caller
 // has ActionRead access to. Subjects that don't contain wildcards in a
-// resource-ID position pass through unchanged. "notification" and "broker"
-// wildcards pass through unchanged too, since authorizeSSESubjects does not
-// apply a per-resource check to those two categories. Every other category —
-// including "admin" and "system", and any namespace this function does not
-// recognize — also passes through unchanged rather than being dropped here:
+// resource-ID position pass through unchanged. "broker" wildcards pass
+// through unchanged too, since authorizeSSESubjects does not apply a
+// per-resource check to that category. Every other category — including
+// "admin", "system", and any namespace this function does not recognize —
+// also passes through unchanged rather than being dropped here:
 // authorizeSSESubjects is the single place that decides whether a category is
 // allowed, and its default case denies anything not explicitly allow-listed.
 // Dropping unknown categories at this stage instead would make a mixed
@@ -2720,9 +3235,9 @@ func (ws *WebServer) expandSSEWildcards(r *http.Request, subjects []string) []st
 				expanded = append(expanded, "user."+sessionUser.UserID+"."+s)
 			}
 
-		case "notification", "broker":
-			// These categories pass through authorization without
-			// resource checks — wildcards are fine as-is.
+		case "broker":
+			// Broker subjects pass through authorization without
+			// per-resource checks — wildcards are fine as-is.
 			expanded = append(expanded, sub)
 
 		default:
@@ -2860,7 +3375,7 @@ func isNATSWildcard(token string) bool {
 // have ActionRead on the project. Agent subjects require a concrete canonical
 // UUID and ActionRead on the resolved agent, matching the metadata endpoint.
 // For user-scoped subjects (user.<id>.*) the caller's identity must match the
-// user ID. notification.* and broker.* are an explicit, deliberate pass-through
+// user ID. broker.* is an explicit, deliberate pass-through
 // (see the switch below). system.images.<jobId> requires a concrete job ID,
 // and admin.* requires the admin role. Every other first token — including
 // any unknown or future namespace — is denied by default.
@@ -3007,13 +3522,8 @@ func (ws *WebServer) authorizeSSESubjects(r *http.Request, subjects []string) []
 			if len(tokens) < 2 || deniedUsers[tokens[1]] {
 				denied = append(denied, sub)
 			}
-		case "broker", "notification":
-			// Explicit, deliberate pass-through: neither category carries a
-			// per-resource authorization check today. notification.* is
-			// already known to over-share across projects — narrowing it
-			// to user.<subscriberId>.notification is left for a follow-up.
-			// TODO(ptone/scion#1934): scope notification.created per-user
-			// and drop this pass-through.
+		case "broker":
+			// Broker subjects do not carry a per-resource authorization check.
 		case "system":
 			// Only a concrete image-pull job ID is allowed; no wildcards
 			// and no trailing tokens past the job ID. Image-build output
@@ -3048,29 +3558,93 @@ func isAllowedSubjectChar(c rune) bool {
 		c == '*' || c == '>'
 }
 
+// isStaticAssetPath reports whether p is a normalized public static asset path
+// under /assets/ or /shoelace/. It requires the cleaned path to remain under
+// one of those prefixes and rejects non-clean paths (such as dot or empty
+// segments left by %2e or %2f), any segment starting with a dot, and backslashes.
+func isStaticAssetPath(p string) bool {
+	if p == "" || p[0] != '/' || strings.Contains(p, "\\") {
+		return false
+	}
+	clean := cleanStaticPath(p)
+	if clean != p || hasDotSegment(clean) {
+		return false
+	}
+	return strings.HasPrefix(clean, "/assets/") || strings.HasPrefix(clean, "/shoelace/")
+}
+
+// normalizePublicRoutePath validates rawPath (the escaped request path that
+// http.ServeMux routes on) and returns both rawPath and its percent-decoded
+// form. It returns ok == false for empty or non-rooted paths, literal
+// backslashes, NUL bytes (raw or decoded), malformed percent-encoding, or
+// non-clean escaped paths (dot or empty segments that http.ServeMux would
+// redirect rather than dispatch directly).
+func normalizePublicRoutePath(rawPath string) (raw, decoded string, ok bool) {
+	if rawPath == "" || rawPath[0] != '/' || strings.ContainsAny(rawPath, "\\\x00") {
+		return "", "", false
+	}
+	if cleanStaticPath(rawPath) != rawPath {
+		return "", "", false
+	}
+	dec, err := url.PathUnescape(rawPath)
+	if err != nil || dec == "" || dec[0] != '/' || strings.IndexByte(dec, 0) >= 0 {
+		return "", "", false
+	}
+	return rawPath, dec, true
+}
+
+// isPublicRequest reports whether r targets a public web route, checking the
+// escaped request path that http.ServeMux routes on so auth middleware and
+// routing cannot disagree.
+func isPublicRequest(r *http.Request) bool {
+	if r == nil || r.URL == nil {
+		return false
+	}
+	return isPublicRoute(r.URL.EscapedPath())
+}
+
 // isPublicRoute returns true for routes that do not require authentication.
+//
+// The path is validated in its escaped form (the form http.ServeMux routes on)
+// before matching. For /api/v1/, any clean rooted escaped path routes to the
+// Hub API handler and its own UnifiedAuth middleware, so encoded characters in
+// sub-path parameters (for example port-proxied app URLs) pass through to Hub
+// auth. For all other public routes, the percent-decoded path must also be
+// clean and free of backslashes.
 func isPublicRoute(path string) bool {
+	raw, decoded, ok := normalizePublicRoutePath(path)
+	if !ok {
+		return false
+	}
+	if strings.HasPrefix(raw, "/api/v1/") || raw == "/scim/v2" || strings.HasPrefix(raw, "/scim/v2/") {
+		// Hub API and SCIM 2.0 routes have their own auth (UnifiedAuth
+		// middleware). Let them pass through the Web session auth layer
+		// untouched.
+		return true
+	}
+	if strings.Contains(decoded, "\\") || cleanStaticPath(decoded) != decoded {
+		return false
+	}
 	switch {
-	case path == "/healthz" || path == "/health" || path == "/readyz":
+	case raw == "/healthz" || raw == "/health" || raw == "/readyz":
 		return true
-	case strings.HasPrefix(path, "/assets/"):
+	case isStaticAssetPath(raw) && isStaticAssetPath(decoded):
 		return true
-	case strings.HasPrefix(path, "/shoelace/"):
+	case strings.HasPrefix(raw, "/brand/"):
 		return true
-	case strings.HasPrefix(path, "/auth/"):
+	case strings.HasPrefix(raw, "/auth/"):
 		return true
-	case strings.HasPrefix(path, "/api/v1/"):
-		// Hub API routes have their own auth (UnifiedAuth middleware).
-		// Let them pass through the Web session auth layer untouched.
-		return true
-	case strings.HasPrefix(path, "/.well-known/"):
+	case strings.HasPrefix(raw, "/.well-known/"):
 		// OIDC discovery endpoints must be publicly accessible (unauthenticated).
 		return true
-	case path == "/login":
+	case raw == "/github-app/setup":
+		// GitHub App post-installation callback (public route on the hub).
 		return true
-	case path == "/invite":
+	case raw == "/login":
 		return true
-	case isRootLevelStaticFile(path): // e.g. /favicon.ico, /scion-notification-icon.png
+	case raw == "/invite":
+		return true
+	case isRootLevelStaticFile(raw): // e.g. /favicon.ico, /scion-notification-icon.png
 		return true
 	default:
 		return false
@@ -3153,6 +3727,7 @@ func isCompressBypassPath(path string) bool {
 		"/api/v1/agent/",
 		"/api/v1/test-identities",
 		"/api/v1/admin/invites",
+		"/api/v1/admin/scim/tokens",
 		"/api/v1/artifacts/view/",
 		"/api/v1/artifacts/shared/",
 		"/api/v1/portview/",
@@ -3166,11 +3741,16 @@ func isCompressBypassPath(path string) bool {
 	case "/api/v1/auth", "/api/v1/agent", "/api/v1/brokers", "/api/v1/brokers/join", "/api/v1/projects/register":
 		return true
 	}
+	// /events is a suffix bypass for SSE event streams, except /usage/events
+	// (usage ingest POST routes return a small JSON ack, not an event stream).
+	if strings.HasSuffix(trimmed, "/events") && !strings.HasSuffix(trimmed, "/usage/events") {
+		return true
+	}
 	for _, suffix := range []string{
 		"/stream",
-		"/events",
 		"/token/refresh",
 		"/refresh-token",
+		"/jira-token",
 		"/exchange",
 		"/rotate-secret",
 	} {
@@ -3186,26 +3766,64 @@ func isCompressBypassPath(path string) bool {
 	if len(segs) == 3 && segs[0] == "pending-secrets" && segs[2] == "reveal" {
 		return true
 	}
+	// Secret request responder endpoints handle secret values on fulfill.
+	if len(segs) >= 2 && segs[0] == "secret-requests" {
+		return true
+	}
+	// Command request output returns captured execution container output.
+	if len(segs) == 3 && segs[0] == "command-requests" && segs[2] == "output" {
+		return true
+	}
+	// POST /api/v1/projects/{projectId}/webhook-endpoints and
+	// POST /api/v1/projects/{projectId}/webhook-endpoints/{id}/rotate-secret
+	// return one-time HMAC signing secrets.
+	if len(segs) == 3 && segs[0] == "projects" && segs[2] == "webhook-endpoints" {
+		return true
+	}
+	if len(segs) == 5 && segs[0] == "projects" && segs[2] == "webhook-endpoints" && segs[4] == "rotate-secret" {
+		return true
+	}
 	for i, seg := range segs {
 		switch seg {
 		case "env", "secrets":
 			return true
 		case "agents":
 			// Agent item responses (GET/PATCH /api/v1/agents/{id} and the
-			// project-scoped form) stay uncompressed, as does the agent
-			// returned by DELETE /api/v1/agents/{id}/pending-config.
+			// project-scoped form) stay uncompressed, as do the agents
+			// returned by DELETE /api/v1/agents/{id}/pending-config and
+			// PATCH /api/v1/agents/{id}/labels.
 			if i+2 == len(segs) {
 				return true
 			}
 			if i+2 < len(segs) {
 				switch segs[i+2] {
-				case "pty", "ports", "workspace", "pending-config":
+				case "pty", "ports", "workspace", "pending-config", "labels":
 					return true
 				case "workspace-download":
 					// The broker-self signed workspace download
 					// (/api/v1/runtime-brokers/{id}/agents/{agentId}/workspace-download)
 					// answers with signed object URLs.
 					return true
+				case "move-bundle":
+					// The broker-self move-bundle signed URL endpoints
+					// (/api/v1/runtime-brokers/{id}/agents/{agentId}/move-bundle/{rid}/{upload-url,download-urls})
+					// answer with signed object URLs.
+					return true
+				case "trajectory":
+					// POST /api/v1/agents/{id}/trajectory/segments:prepare
+					// returns a signed or capability upload URL;
+					// GET /api/v1/agents/{id}/trajectory/segments/{segmentId}/download
+					// and GET /api/v1/agents/{id}/trajectory/runs/{runId}/sessions/{sessionId}/download
+					// return short-lived signed GET download URLs.
+					if i+3 < len(segs) && segs[i+3] == "segments:prepare" {
+						return true
+					}
+					if i+5 < len(segs) && segs[i+3] == "segments" && segs[i+5] == "download" {
+						return true
+					}
+					if i+7 < len(segs) && segs[i+3] == "runs" && segs[i+5] == "sessions" && segs[i+7] == "download" {
+						return true
+					}
 				}
 			}
 		}
@@ -3284,6 +3902,12 @@ func (ws *WebServer) devAuthMiddleware(next http.Handler) http.Handler {
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Never inspect or mutate web/dev/test-identity session cookies on
+		// SCIM 2.0 paths; they are authenticated solely by serveSCIMAuth.
+		if isSCIMPath(r.URL.Path) {
+			next.ServeHTTP(w, r)
+			return
+		}
 		session, err := ws.sessionStore.Get(r, webSessionName)
 		if err != nil {
 			// Session decode error — create fresh session
@@ -3336,14 +3960,7 @@ func (ws *WebServer) devAuthMiddleware(next http.Handler) http.Handler {
 				}
 			}
 
-			user := &webSessionUser{
-				UserID:    uid,
-				Email:     sessionString(session, sessKeyUserEmail),
-				Name:      sessionString(session, sessKeyUserName),
-				AvatarURL: sessionString(session, sessKeyUserAvatar),
-				Role:      sessionString(session, sessKeyUserRole),
-			}
-			ctx := context.WithValue(r.Context(), webUserContextKey{}, user)
+			ctx := ws.webSessionContextFromCookie(r.Context(), session, uid, "")
 			next.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
@@ -3368,8 +3985,15 @@ func (ws *WebServer) proxyAuthMiddleware(next http.Handler) http.Handler {
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Layer 4 hard-stop (ptone/scion#11037): never execute proxy
+		// authentication or session lookup on public-ingress requests.
+		if IsPublicIngressRequest(r.Context()) {
+			next.ServeHTTP(w, r)
+			return
+		}
+
 		// Skip public routes (login page, assets, API, etc.)
-		if isPublicRoute(r.URL.Path) {
+		if isPublicRequest(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -3482,14 +4106,7 @@ func (ws *WebServer) proxyAuthMiddleware(next http.Handler) http.Handler {
 				if currentRole == expectedRole {
 					// Role unchanged — inject user into context and proceed
 					// without saving session (avoids redundant write).
-					user := &webSessionUser{
-						UserID:    uid,
-						Email:     email,
-						Name:      sessionString(session, sessKeyUserName),
-						AvatarURL: sessionString(session, sessKeyUserAvatar),
-						Role:      currentRole,
-					}
-					ctx := context.WithValue(r.Context(), webUserContextKey{}, user)
+					ctx := ws.webSessionContextFromCookie(r.Context(), session, uid, email)
 					next.ServeHTTP(w, r.WithContext(ctx))
 					return
 				}
@@ -3507,9 +4124,15 @@ func (ws *WebServer) proxyAuthMiddleware(next http.Handler) http.Handler {
 					// row read (see the cookie-overflow mint in
 					// sessionToBearerMiddleware).
 					gen, _ := session.Values[sessKeySessionGeneration].(int64)
-					accessToken, refreshToken, expiresIn, err := ws.userTokenSvc.MintTokenPair(
-						uid, email, name, expectedRole, gen, ClientTypeWeb,
-					)
+					accessToken, refreshToken, expiresIn, err := ws.userTokenSvc.MintTokenPair(UserTokenSubject{
+						UserID:            uid,
+						Email:             email,
+						DisplayName:       name,
+						Role:              expectedRole,
+						SessionGeneration: gen,
+						ClientType:        ClientTypeWeb,
+						ViewAsMember:      sessionViewAsMember(session),
+					})
 					if err == nil {
 						session.Values[sessKeyHubAccessToken] = accessToken
 						session.Values[sessKeyHubRefreshToken] = refreshToken
@@ -3590,6 +4213,7 @@ func (ws *WebServer) proxyAuthMiddleware(next http.Handler) http.Handler {
 		// Find or create user (same pattern as handleOAuthCallback)
 		user, err := ws.store.GetUserByEmail(ctx, proxyUser.Email)
 		syncGrants := true
+		applyDefaultGrants := false
 		roleChanged := false
 		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			// Genuine DB error — don't treat as "create new user"
@@ -3598,6 +4222,7 @@ func (ws *WebServer) proxyAuthMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		if err != nil {
+			applyDefaultGrants = true
 			// User not found — create new user
 			role := determineUserRole(proxyUser.Email, ws.adminEmails(), "", ws.isDemotionSafe(), false, ws.defaultUserRole())
 			user = &store.User{
@@ -3638,6 +4263,7 @@ func (ws *WebServer) proxyAuthMiddleware(next http.Handler) http.Handler {
 			activating := user.Status == store.UserStatusInvited
 
 			if activating {
+				applyDefaultGrants = true
 				// Transition invited → active on first login
 				// (mirrors handleOAuthCallback's invited→active block)
 				ws.logger().Info("user activated from invited state via proxy auth", "email", proxyUser.Email, "user_id", user.ID)
@@ -3661,7 +4287,6 @@ func (ws *WebServer) proxyAuthMiddleware(next http.Handler) http.Handler {
 				} else if user.Role == "admin" {
 					bindingSuperAdmin = "ensure"
 				}
-				ws.logger().Info("invite audit: user_activated", "email", proxyUser.Email, "user_id", user.ID)
 			} else {
 				// Update last login and backfill profile
 				user.LastLogin = time.Now()
@@ -3677,22 +4302,61 @@ func (ws *WebServer) proxyAuthMiddleware(next http.Handler) http.Handler {
 					roleChanged = true
 					if oldRole == "admin" {
 						bindingSuperAdmin = "delete"
+						applyDefaultGrants = true
 					} else if newRole == "admin" {
 						bindingSuperAdmin = "ensure"
 					}
 				}
 			}
-			if err := ws.store.UpdateUser(ctx, user); err != nil {
+			patch := signInUserPatch{
+				activating:     activating,
+				status:         user.Status,
+				roleChanged:    roleChanged,
+				role:           user.Role,
+				idpDisplayName: proxyUser.DisplayName,
+				lastLogin:      user.LastLogin,
+			}
+			var freshUser *store.User
+			txErr := ws.store.WithTx(ctx, func(tx store.Store) error {
+				if err := tx.LockUserRow(ctx, user.ID, true); err != nil {
+					return err
+				}
+				fresh, err := tx.GetUser(ctx, user.ID)
+				if err != nil {
+					return err
+				}
+				if fresh.Status == store.UserStatusSuspended {
+					return ErrUserSuspended
+				}
+				applySignInUserPatch(fresh, patch)
+				if err := tx.UpdateUser(ctx, fresh); err != nil {
+					return err
+				}
+				freshUser = fresh
+				return nil
+			})
+			if errors.Is(txErr, ErrUserSuspended) {
+				ws.logger().Warn("Proxy auth: user is suspended", "email", proxyUser.Email, "user_id", user.ID)
+				ws.serveSuspendedResponse(w, r, proxyUser.Email)
+				return
+			}
+			if txErr != nil {
 				if activating {
 					// The stored row is still invited: issue no token or
 					// session for it (mirrors provisionUser).
-					ws.logger().Error("Proxy auth: failed to activate invited user", "email", proxyUser.Email, "user_id", user.ID, "error", err)
+					ws.logger().Error("Proxy auth: failed to activate invited user", "email", proxyUser.Email, "user_id", user.ID, "error", txErr)
 					http.Error(w, "internal server error", http.StatusInternalServerError)
 					return
 				}
-				ws.logger().Warn("Failed to update user via proxy auth", "email", proxyUser.Email, "error", err)
+				ws.logger().Warn("Failed to update user via proxy auth", "email", proxyUser.Email, "error", txErr)
 				syncGrants = false
 			} else {
+				if freshUser != nil {
+					user = freshUser
+				}
+				if activating {
+					LogInviteAudit(ctx, ws.auditLogger(), InviteAuditUserActivated, proxyUser.Email, "", user.ID, proxyUser.Email, nil)
+				}
 				// Apply binding changes only after UpdateUser has succeeded.
 				switch bindingSuperAdmin {
 				case "ensure":
@@ -3703,13 +4367,20 @@ func (ws *WebServer) proxyAuthMiddleware(next http.Handler) http.Handler {
 			}
 		}
 
-		// Make the hub-members group and hub-viewer binding match the stored
-		// role (mirrors provisionUser). Skipped when UpdateUser failed, so the
-		// grants keep following the persisted role. Best-effort: a failure is
-		// logged and the login continues; the startup backfill repairs it.
+		// Make the hub-members group, hub-viewer binding, or custom default role
+		// binding match the stored role (mirrors provisionUser). Skipped when
+		// UpdateUser failed, so the grants keep following the persisted role.
+		// Best-effort: a failure is logged and the login continues; the startup
+		// backfill repairs built-in grants.
 		if syncGrants {
-			if err := syncHubRoleGrants(ctx, ws.store, user.ID, user.Role, store.SystemReconcileCreatedBy); err != nil {
-				ws.logger().Warn("Proxy auth: failed to sync hub role grants", "email", proxyUser.Email, "user_id", user.ID, "role", user.Role, "error", err)
+			var grantErr error
+			if applyDefaultGrants {
+				grantErr = applyDefaultUserRoleGrants(ctx, ws.store, user.ID, user.Role, ws.defaultUserRole(), ws.customDefaultRoleEnabled())
+			} else {
+				grantErr = syncHubRoleGrants(ctx, ws.store, user.ID, user.Role, store.SystemReconcileCreatedBy)
+			}
+			if grantErr != nil {
+				ws.logger().Warn("Proxy auth: failed to sync hub role grants", "email", proxyUser.Email, "user_id", user.ID, "role", user.Role, "error", grantErr)
 			}
 		}
 		if syncGrants && roleChanged {
@@ -3718,9 +4389,14 @@ func (ws *WebServer) proxyAuthMiddleware(next http.Handler) http.Handler {
 
 		// Generate Hub JWT tokens (mirrors devAuthMiddleware / handleOAuthCallback)
 		if ws.userTokenSvc != nil {
-			accessToken, refreshToken, expiresIn, err := ws.userTokenSvc.MintTokenPair(
-				user.ID, user.Email, user.DisplayName, user.Role, user.SessionGeneration, ClientTypeWeb,
-			)
+			accessToken, refreshToken, expiresIn, err := ws.userTokenSvc.MintTokenPair(UserTokenSubject{
+				UserID:            user.ID,
+				Email:             user.Email,
+				DisplayName:       user.DisplayName,
+				Role:              user.Role,
+				SessionGeneration: user.SessionGeneration,
+				ClientType:        ClientTypeWeb,
+			})
 			if err == nil {
 				session.Values[sessKeyHubAccessToken] = accessToken
 				session.Values[sessKeyHubRefreshToken] = refreshToken
@@ -3732,6 +4408,7 @@ func (ws *WebServer) proxyAuthMiddleware(next http.Handler) http.Handler {
 
 		// Populate session
 		ws.dropTestIdentityValues(w, session)
+		delete(session.Values, sessKeyViewAsMember)
 		session.Values[sessKeyUserID] = user.ID
 		session.Values[sessKeyUserEmail] = user.Email
 		session.Values[sessKeyUserName] = user.DisplayName
@@ -3764,7 +4441,7 @@ func (ws *WebServer) proxyAuthMiddleware(next http.Handler) http.Handler {
 func (ws *WebServer) sessionAuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Skip auth for public routes
-		if isPublicRoute(r.URL.Path) {
+		if isPublicRequest(r) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -3849,14 +4526,7 @@ func (ws *WebServer) sessionAuthMiddleware(next http.Handler) http.Handler {
 				ctx = context.WithValue(ctx, dbUserContextKey{}, dbUser)
 			}
 
-			user := &webSessionUser{
-				UserID:    uid,
-				Email:     sessionString(session, sessKeyUserEmail),
-				Name:      sessionString(session, sessKeyUserName),
-				AvatarURL: sessionString(session, sessKeyUserAvatar),
-				Role:      sessionString(session, sessKeyUserRole),
-			}
-			ctx = context.WithValue(ctx, webUserContextKey{}, user)
+			ctx = ws.webSessionContextFromCookie(ctx, session, uid, "")
 			next.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
@@ -3926,9 +4596,12 @@ func (ws *WebServer) saveReturnTo(w http.ResponseWriter, r *http.Request, sessio
 // Route: GET /auth/login/{provider}
 // Also handles GET /auth/login (redirects to /login page).
 func (ws *WebServer) handleOAuthLogin(w http.ResponseWriter, r *http.Request) {
-	// Extract provider from path: /auth/login/{provider}
-	provider := strings.TrimPrefix(r.URL.Path, "/auth/login/")
-	provider = strings.TrimSuffix(provider, "/")
+	// Extract provider from path: /auth/login/{provider} (or empty for /auth/login)
+	var provider string
+	if p := r.URL.Path; p != "/auth/login" {
+		provider = strings.TrimPrefix(p, "/auth/login/")
+		provider = strings.TrimSuffix(provider, "/")
+	}
 
 	// If no provider specified, redirect to SPA login page
 	if provider == "" {
@@ -4087,8 +4760,10 @@ func (ws *WebServer) handleOAuthCallback(w http.ResponseWriter, r *http.Request)
 	// Find or create user
 	user, err := ws.store.GetUserByEmail(ctx, userInfo.Email)
 	syncGrants := true
+	applyDefaultGrants := false
 	roleChanged := false
 	if err != nil {
+		applyDefaultGrants = true
 		// Create new user (only reachable in open/domain_restricted modes;
 		// in invite_only mode, checkUserAuthorized already confirmed a User record exists)
 		role := determineUserRole(userInfo.Email, ws.adminEmails(), "", ws.isDemotionSafe(), false, ws.defaultUserRole())
@@ -4096,7 +4771,7 @@ func (ws *WebServer) handleOAuthCallback(w http.ResponseWriter, r *http.Request)
 			ID:          generateID(),
 			Email:       userInfo.Email,
 			DisplayName: userInfo.DisplayName,
-			AvatarURL:   userInfo.AvatarURL,
+			AvatarURL:   sanitizeAvatarURL(userInfo.AvatarURL),
 			Role:        role,
 			Status:      "active",
 			Created:     time.Now(),
@@ -4129,6 +4804,7 @@ func (ws *WebServer) handleOAuthCallback(w http.ResponseWriter, r *http.Request)
 		activating := user.Status == store.UserStatusInvited
 
 		if activating {
+			applyDefaultGrants = true
 			// Transition invited → active on first login
 			// TODO(NG4): This duplicates the invited→active logic in provisionUser.
 			// Consolidate into a shared function in a future refactor.
@@ -4137,8 +4813,10 @@ func (ws *WebServer) handleOAuthCallback(w http.ResponseWriter, r *http.Request)
 			if userInfo.DisplayName != "" {
 				user.DisplayName = userInfo.DisplayName
 			}
-			if userInfo.AvatarURL != "" {
-				user.AvatarURL = userInfo.AvatarURL
+			if avatarURL := sanitizeAvatarURL(userInfo.AvatarURL); avatarURL != "" {
+				user.AvatarURL = avatarURL
+			} else if isUnauthenticatedAvatarURL(user.AvatarURL) {
+				user.AvatarURL = ""
 			}
 			user.LastLogin = time.Now()
 			oldRole := user.Role
@@ -4156,14 +4834,13 @@ func (ws *WebServer) handleOAuthCallback(w http.ResponseWriter, r *http.Request)
 			} else if user.Role == "admin" {
 				bindingSuperAdmin = "ensure"
 			}
-			// Log the activation via slog (WebServer does not have a structured
-			// audit logger; the hub.Server audit path covers API/CLI auth).
-			ws.logger().Info("invite audit: user_activated", "email", userInfo.Email, "user_id", user.ID)
 		} else {
 			// Update last login
 			user.LastLogin = time.Now()
-			if userInfo.AvatarURL != "" && user.AvatarURL == "" {
-				user.AvatarURL = userInfo.AvatarURL
+			if avatarURL := sanitizeAvatarURL(userInfo.AvatarURL); isUnauthenticatedAvatarURL(user.AvatarURL) {
+				user.AvatarURL = avatarURL
+			} else if avatarURL != "" && user.AvatarURL == "" {
+				user.AvatarURL = avatarURL
 			}
 			if userInfo.DisplayName != "" && user.DisplayName == "" {
 				user.DisplayName = userInfo.DisplayName
@@ -4178,22 +4855,62 @@ func (ws *WebServer) handleOAuthCallback(w http.ResponseWriter, r *http.Request)
 				roleChanged = true
 				if oldRole == "admin" {
 					bindingSuperAdmin = "delete"
+					applyDefaultGrants = true
 				} else if newRole == "admin" {
 					bindingSuperAdmin = "ensure"
 				}
 			}
 		}
-		if err := ws.store.UpdateUser(ctx, user); err != nil {
+		patch := signInUserPatch{
+			activating:     activating,
+			status:         user.Status,
+			roleChanged:    roleChanged,
+			role:           user.Role,
+			idpDisplayName: userInfo.DisplayName,
+			idpAvatarURL:   userInfo.AvatarURL,
+			lastLogin:      user.LastLogin,
+		}
+		var freshUser *store.User
+		txErr := ws.store.WithTx(ctx, func(tx store.Store) error {
+			if err := tx.LockUserRow(ctx, user.ID, true); err != nil {
+				return err
+			}
+			fresh, err := tx.GetUser(ctx, user.ID)
+			if err != nil {
+				return err
+			}
+			if fresh.Status == store.UserStatusSuspended {
+				return ErrUserSuspended
+			}
+			applySignInUserPatch(fresh, patch)
+			if err := tx.UpdateUser(ctx, fresh); err != nil {
+				return err
+			}
+			freshUser = fresh
+			return nil
+		})
+		if errors.Is(txErr, ErrUserSuspended) {
+			ws.logger().Warn("login rejected: user is suspended", "email", userInfo.Email)
+			http.Redirect(w, r, "/login?error=suspended", http.StatusFound)
+			return
+		}
+		if txErr != nil {
 			if activating {
 				// The stored row is still invited: issue no token or
 				// session for it (mirrors provisionUser).
-				ws.logger().Error("Failed to activate invited user on login", "error", err)
+				ws.logger().Error("Failed to activate invited user on login", "error", txErr)
 				http.Redirect(w, r, "/login?error=user_create_failed", http.StatusFound)
 				return
 			}
-			ws.logger().Warn("Failed to update user on login", "email", userInfo.Email, "error", err)
+			ws.logger().Warn("Failed to update user on login", "email", userInfo.Email, "error", txErr)
 			syncGrants = false
 		} else {
+			if freshUser != nil {
+				user = freshUser
+			}
+			if activating {
+				LogInviteAudit(ctx, ws.auditLogger(), InviteAuditUserActivated, userInfo.Email, "", user.ID, userInfo.Email, nil)
+			}
 			// Apply binding changes only after UpdateUser has succeeded.
 			switch bindingSuperAdmin {
 			case "ensure":
@@ -4204,13 +4921,20 @@ func (ws *WebServer) handleOAuthCallback(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	// Make the hub-members group and hub-viewer binding match the stored
-	// role (mirrors provisionUser). Skipped when UpdateUser failed, so the
-	// grants keep following the persisted role. Best-effort: a failure is
-	// logged and the login continues; the startup backfill repairs it.
+	// Make the hub-members group, hub-viewer binding, or custom default role
+	// binding match the stored role (mirrors provisionUser). Skipped when
+	// UpdateUser failed, so the grants keep following the persisted role.
+	// Best-effort: a failure is logged and the login continues; the startup
+	// backfill repairs built-in grants.
 	if syncGrants {
-		if err := syncHubRoleGrants(ctx, ws.store, user.ID, user.Role, store.SystemReconcileCreatedBy); err != nil {
-			ws.logger().Warn("OAuth login: failed to sync hub role grants", "email", userInfo.Email, "user_id", user.ID, "role", user.Role, "error", err)
+		var grantErr error
+		if applyDefaultGrants {
+			grantErr = applyDefaultUserRoleGrants(ctx, ws.store, user.ID, user.Role, ws.defaultUserRole(), ws.customDefaultRoleEnabled())
+		} else {
+			grantErr = syncHubRoleGrants(ctx, ws.store, user.ID, user.Role, store.SystemReconcileCreatedBy)
+		}
+		if grantErr != nil {
+			ws.logger().Warn("OAuth login: failed to sync hub role grants", "email", userInfo.Email, "user_id", user.ID, "role", user.Role, "error", grantErr)
 		}
 	}
 	if syncGrants && roleChanged {
@@ -4219,9 +4943,14 @@ func (ws *WebServer) handleOAuthCallback(w http.ResponseWriter, r *http.Request)
 
 	// Generate Hub tokens if token service is available
 	if ws.userTokenSvc != nil {
-		accessToken, refreshToken, expiresIn, err := ws.userTokenSvc.MintTokenPair(
-			user.ID, user.Email, user.DisplayName, user.Role, user.SessionGeneration, ClientTypeWeb,
-		)
+		accessToken, refreshToken, expiresIn, err := ws.userTokenSvc.MintTokenPair(UserTokenSubject{
+			UserID:            user.ID,
+			Email:             user.Email,
+			DisplayName:       user.DisplayName,
+			Role:              user.Role,
+			SessionGeneration: user.SessionGeneration,
+			ClientType:        ClientTypeWeb,
+		})
 		if err != nil {
 			ws.logger().Warn("Failed to generate Hub tokens", "error", err)
 		} else {
@@ -4233,6 +4962,7 @@ func (ws *WebServer) handleOAuthCallback(w http.ResponseWriter, r *http.Request)
 
 	// Store user info in session
 	ws.dropTestIdentityValues(w, session)
+	delete(session.Values, sessKeyViewAsMember)
 	session.Values[sessKeyUserID] = user.ID
 	session.Values[sessKeyUserEmail] = user.Email
 	session.Values[sessKeyUserName] = user.DisplayName
@@ -4270,11 +5000,34 @@ func (ws *WebServer) handleOAuthCallback(w http.ResponseWriter, r *http.Request)
 func (ws *WebServer) handleLogout(w http.ResponseWriter, r *http.Request) {
 	// In proxy mode, the hub does not own the session.
 	if ws.config.AuthMode == "proxy" {
-		// A test identity web session is still cleared here.
+		// A test identity web session is still cleared here; a view-as-member
+		// flag is also cleared so IAP sign-out ends the mode.
 		if ws.sessionStore == nil {
 			// No session store: nothing to clear.
-		} else if session, err := ws.sessionStore.Get(r, webSessionName); err == nil && ws.classifyTestIdentitySession(r, session, nil).isTestIdentitySession() {
-			ws.clearTestIdentitySession(w, r, session)
+		} else if session, err := ws.sessionStore.Get(r, webSessionName); err == nil {
+			if ws.classifyTestIdentitySession(r, session, nil).isTestIdentitySession() {
+				ws.clearTestIdentitySession(w, r, session)
+			} else if sessionViewAsMember(session) {
+				uid := sessionString(session, sessKeyUserID)
+				delete(session.Values, sessKeyViewAsMember)
+				delete(session.Values, sessKeyHubAccessToken)
+				delete(session.Values, sessKeyHubRefreshToken)
+				delete(session.Values, sessKeyHubTokenExpiry)
+				if saveErr := session.Save(r, w); saveErr != nil {
+					ws.logger().Error("Failed to clear view-as-member on proxy logout", "error", saveErr)
+				}
+				if ws.viewAsMemberHub != nil && uid != "" {
+					ws.viewAsMemberHub.RecordViewAsMemberTransition(r.Context(), uid, false, viewAsMemberReasonSignOut)
+					defer func() {
+						if flusher, ok := w.(http.Flusher); ok {
+							flusher.Flush()
+						}
+						ws.viewAsMemberHub.PublishSessionModeChanged(r.Context(), uid)
+					}()
+				}
+			} else if _, present := ws.readTestIdentityMarker(r); present {
+				ws.expireTestIdentityMarker(w)
+			}
 		} else if _, present := ws.readTestIdentityMarker(r); present {
 			ws.expireTestIdentityMarker(w)
 		}
@@ -4297,6 +5050,9 @@ func (ws *WebServer) handleLogout(w http.ResponseWriter, r *http.Request) {
 		session, _ = ws.sessionStore.New(r, webSessionName)
 	}
 
+	wasVam := sessionViewAsMember(session)
+	vamUID := sessionString(session, sessKeyUserID)
+
 	// Clear all session values
 	for key := range session.Values {
 		delete(session.Values, key)
@@ -4307,6 +5063,15 @@ func (ws *WebServer) handleLogout(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, present := ws.readTestIdentityMarker(r); present {
 		ws.expireTestIdentityMarker(w)
+	}
+	if wasVam && ws.viewAsMemberHub != nil && vamUID != "" {
+		ws.viewAsMemberHub.RecordViewAsMemberTransition(r.Context(), vamUID, false, viewAsMemberReasonSignOut)
+		defer func() {
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			ws.viewAsMemberHub.PublishSessionModeChanged(r.Context(), vamUID)
+		}()
 	}
 
 	if isBrowserRequest(r) {
@@ -4356,6 +5121,7 @@ func (ws *WebServer) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 			case tiSessionValid:
 				resp := *testIdentityWebSessionUser(res.row)
 				resp.Preferences = res.row.Preferences
+				resp.SCIMManaged = res.row.SCIMManaged
 				resp.TestIdentity = &webTestIdentityInfo{ExpiresAt: time.UnixMilli(res.marker.Expiry).UTC()}
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("Cache-Control", "no-store")
@@ -4368,7 +5134,11 @@ func (ws *WebServer) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 	// Check context first (set by devAuthMiddleware or sessionAuthMiddleware)
 	if sessUser := getWebSessionUser(r.Context()); sessUser != nil {
 		resp := *sessUser
-		enrichWebSessionUserFromStore(r.Context(), ws.store, &resp)
+		if profile, ok := loadUserProfile(r.Context(), ws.store, sessUser.UserID); ok {
+			resp.Name = profile.DisplayName
+			resp.Preferences = profile.Preferences
+			resp.SCIMManaged = profile.SCIMManaged
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(resp)
 		return
@@ -4391,41 +5161,14 @@ func (ws *WebServer) handleAuthMe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user := &webSessionUser{
-		UserID:    uid,
-		Email:     sessionString(session, sessKeyUserEmail),
-		Name:      sessionString(session, sessKeyUserName),
-		AvatarURL: sessionString(session, sessKeyUserAvatar),
-		Role:      sessionString(session, sessKeyUserRole),
+	user := ws.webSessionUserFromCookie(session, uid, "")
+	if profile, ok := loadUserProfile(r.Context(), ws.store, uid); ok {
+		user.Name = profile.DisplayName
+		user.Preferences = profile.Preferences
+		user.SCIMManaged = profile.SCIMManaged
 	}
-	enrichWebSessionUserFromStore(r.Context(), ws.store, user)
-
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(user)
-}
-
-// enrichWebSessionUserFromStore populates live store fields (DisplayName and
-// Preferences) on a /auth/me response so profile edits take effect immediately
-// without waiting for a new login session.
-func enrichWebSessionUserFromStore(ctx context.Context, st store.Store, u *webSessionUser) {
-	if st == nil || u == nil || u.UserID == "" {
-		return
-	}
-	dbUser, err := st.GetUser(ctx, u.UserID)
-	if err != nil {
-		if !errors.Is(err, store.ErrNotFound) {
-			slog.WarnContext(ctx, "enrichWebSessionUserFromStore: store error reading user; degrading to session fields",
-				"user_id", u.UserID, "error", err)
-		}
-		return
-	}
-	if dbUser == nil {
-		return
-	}
-	if dbUser.DisplayName != "" {
-		u.Name = dbUser.DisplayName
-	}
-	u.Preferences = dbUser.Preferences
 }
 
 // handleAuthProviders returns which OAuth providers are enabled for web login.
@@ -4600,6 +5343,12 @@ func (ws *WebServer) buildHandler() http.Handler {
 	// only from a sign-in link, see handleDevSignIn)
 	handler = ws.devAuthMiddleware(handler)
 
+	// Behind an authenticating front proxy (AuthMode == "proxy"), apply the
+	// same state-changing request checks to web sign-in/sign-out endpoints
+	// (/auth/* and /api/v1/auth/test-login) before authentication. No-op in
+	// other auth modes.
+	handler = ws.proxyModeWriteGuard(handler)
+
 	// Refuse new requests once shutdown has begun (ptone/scion#5054); the
 	// health endpoints stay reachable, and requests for the mounted hub API
 	// are left to the hub handler's own refusal.
@@ -4619,47 +5368,59 @@ func (ws *WebServer) buildHandler() http.Handler {
 		handler = ws.loggingMiddleware(handler)
 	}
 
-	// Outermost: the mounted hub's content host guard, so a request on
-	// server.hub.content_url reaches neither the web app nor the session
-	// bridge unless it is a share or view read, and never with a
-	// credential. It comes from SetContentHostGuard, or else from the access
-	// settings provider when that is the hub (contentHostGuardSource), so a
-	// combined server that wires the hub as its provider cannot leave it out.
-	if guard := ws.contentHostGuardFor(); guard != nil {
+	// Outermost: the mounted hub's host-role guard, so a request on a
+	// configured non-IAP role host (content host, public ingress) reaches
+	// neither the web app nor the session bridge unless admitted by that
+	// role, and never with a credential. It comes from SetHostRoleGuard, or
+	// else from the access settings provider when that is the hub
+	// (hostRoleGuardSource), so a combined server that wires the hub as its
+	// provider cannot leave it out.
+	if guard := ws.hostRoleGuardFor(); guard != nil {
 		handler = guard(handler)
 	}
 
 	return handler
 }
 
-// errContentHostGuardMissing refuses to start a web server that mounts the
-// hub API without the hub's content host guard.
-var errContentHostGuardMissing = errors.New("web server: the hub API is mounted but no content host guard is set (set the hub as the access settings provider, or SetContentHostGuard)")
+// errHostRoleGuardMissing refuses to start a web server that mounts the
+// hub API without the hub's host-role guard.
+var errHostRoleGuardMissing = errors.New("web server: the hub API is mounted but no host-role guard is set (set the hub as the access settings provider, or SetHostRoleGuard)")
 
-// contentHostGuardSource is implemented by the hub Server: its content host
-// guard.
-type contentHostGuardSource interface {
-	ContentHostGuard(http.Handler) http.Handler
+// errContentHostGuardMissing is an alias for errHostRoleGuardMissing retained
+// for existing content-host tests.
+//
+//nolint:unused // Referenced by pkg/hub/content_host_test.go (unmodified on Commit 1).
+var errContentHostGuardMissing = errHostRoleGuardMissing
+
+// hostRoleGuardSource is implemented by the hub Server: its host-role guard.
+type hostRoleGuardSource interface {
+	HostRoleGuard(http.Handler) http.Handler
 }
 
-// contentHostGuardFor returns the guard buildHandler applies outermost: the
-// one SetContentHostGuard set, else the access settings provider's when it
-// is a contentHostGuardSource (the hub), else nil.
-func (ws *WebServer) contentHostGuardFor() func(http.Handler) http.Handler {
-	if ws.contentHostGuard != nil {
-		return ws.contentHostGuard
+// hostRoleGuardFor returns the guard buildHandler applies outermost: the
+// one SetHostRoleGuard set, else the access settings provider's when it
+// is a hostRoleGuardSource (the hub), else nil.
+func (ws *WebServer) hostRoleGuardFor() func(http.Handler) http.Handler {
+	if ws.hostRoleGuard != nil {
+		return ws.hostRoleGuard
 	}
-	if src, ok := ws.accessSettings.(contentHostGuardSource); ok {
-		return src.ContentHostGuard
+	if src, ok := ws.accessSettings.(hostRoleGuardSource); ok {
+		return src.HostRoleGuard
 	}
 	return nil
 }
 
-// SetContentHostGuard sets the middleware buildHandler applies outermost,
-// overriding the access settings provider's (contentHostGuardFor). Call it
+// SetHostRoleGuard sets the middleware buildHandler applies outermost,
+// overriding the access settings provider's (hostRoleGuardFor). Call it
 // before Start.
+func (ws *WebServer) SetHostRoleGuard(guard func(http.Handler) http.Handler) {
+	ws.hostRoleGuard = guard
+}
+
+// SetContentHostGuard is an alias for SetHostRoleGuard retained for callers
+// and existing content-host tests.
 func (ws *WebServer) SetContentHostGuard(guard func(http.Handler) http.Handler) {
-	ws.contentHostGuard = guard
+	ws.SetHostRoleGuard(guard)
 }
 
 // Start starts the web frontend HTTP server.
@@ -4669,11 +5430,11 @@ func (ws *WebServer) SetContentHostGuard(guard func(http.Handler) http.Handler) 
 // long-lived SSE streams. When deployed behind a TLS-terminating reverse
 // proxy (e.g. Caddy), the proxy negotiates HTTP/2 with the browser natively.
 func (ws *WebServer) Start(ctx context.Context) error {
-	// A mounted hub API is served only behind the hub's content host guard
-	// (contentHostGuardFor): fail closed rather than serve the web app and
+	// A mounted hub API is served only behind the hub's host-role guard
+	// (hostRoleGuardFor): fail closed rather than serve the web app and
 	// the session bridge unguarded.
-	if ws.hubHandler != nil && ws.contentHostGuardFor() == nil {
-		return errContentHostGuardMissing
+	if ws.hubHandler != nil && ws.hostRoleGuardFor() == nil {
+		return errHostRoleGuardMissing
 	}
 	handler := ws.buildHandler()
 
