@@ -25,7 +25,7 @@ func TestMemberSettableEnvScopes(t *testing.T) {
 	autoExpose := []string{"SCION_AUTO_EXPOSE_INTERVAL", "SCION_AUTO_EXPOSE_MODE", "SCION_AUTO_EXPOSE_PORTS", "SCION_AUTO_EXPOSE_PORTS_LIST"}
 	for scope, want := range map[MemberEnvScope][]string{
 		MemberEnvEdit:          autoExpose,
-		MemberEnvCreate:        append(slices.Clone(autoExpose), "SCION_LOG_LEVEL", "SCION_TELEMETRY_ENABLED"),
+		MemberEnvCreate:        append(slices.Clone(autoExpose), "SCION_LOG_LEVEL", "SCION_TELEMETRY_ENABLED", "SCION_USER_EMAIL", "SCION_USER_NAME"),
 		MemberEnvHarnessConfig: append(slices.Clone(autoExpose), "SCION_LIVENESS_HARNESS_ROOT_DEPTH", "SCION_AGENT_NAME"),
 	} {
 		got := slices.Sorted(maps.Keys(MemberSettableEnvNames(scope)))

@@ -69,6 +69,9 @@ var memberSettableEnv = []MemberSettableEnvName{
 	// Antigravity harness configs; the agent's env carries the agent's own
 	// name under it anyway.
 	{"SCION_AGENT_NAME", "harness config env_template (agent name)", MemberEnvHarnessConfig},
+	// Delegated user Git author identity passed at create time (e.g. jynko-plan).
+	{"SCION_USER_NAME", "delegated user git author name", MemberEnvCreate},
+	{"SCION_USER_EMAIL", "delegated user git author email", MemberEnvCreate},
 }
 
 // MemberSettableEnv returns a copy of the member-settable reserved env
