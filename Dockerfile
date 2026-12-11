@@ -40,11 +40,14 @@ COPY --from=frontend /web/dist/client web/dist/client
 ARG GIT_COMMIT=""
 ARG VERSION=""
 ARG BUILD_TIME=""
+ARG GO_BUILD_PARALLELISM="3"
 
 # Build a static binary (CGO_ENABLED=0) so it runs on the debian runtime image
-# without musl/glibc mismatch from the Alpine builder.
+# without musl/glibc mismatch from the Alpine builder. Cap -p and per-process
+# GOMEMLIMIT so 8-vCPU / 8-GB builders (e.g. Cloud Build E2_HIGHCPU_8) do not
+# swap-thrash or OOM during parallel package compilation and linking.
 RUN BUILD_TIME="${BUILD_TIME:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}" && \
-    CGO_ENABLED=0 go build -buildvcs=false \
+    GOMEMLIMIT=1500MiB CGO_ENABLED=0 go build -p "${GO_BUILD_PARALLELISM}" -buildvcs=false \
     -ldflags "-s -w -X github.com/GoogleCloudPlatform/scion/pkg/version.Version=${VERSION} -X github.com/GoogleCloudPlatform/scion/pkg/version.Commit=${GIT_COMMIT} -X github.com/GoogleCloudPlatform/scion/pkg/version.BuildTime=${BUILD_TIME}" \
     -o /scion ./cmd/scion/
 
