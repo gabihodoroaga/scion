@@ -10,6 +10,8 @@ steps:
       - 'build'
       - '--platform=linux/amd64'
       - '--target=hub-gke'
+      - '--cache-from=${_REGISTRY}/hub-gke:latest'
+      - '--build-arg=BUILDKIT_INLINE_CACHE=1'
       - '-t'
       - '${_REGISTRY}/hub-gke:${SHORT_SHA}'
       - '-t'
@@ -48,6 +50,6 @@ substitutions:
   _HUB_NAMESPACE: 'scion-system'
 
 options:
-  machineType: 'E2_HIGHCPU_8'
+  machineType: 'E2_HIGHCPU_32'
   logging: CLOUD_LOGGING_ONLY
-timeout: '1800s'
+timeout: '2400s'
