@@ -113,8 +113,6 @@ spec:
               cpu: "1"
               memory: 1536Mi
           volumeMounts:
-            - name: scion-home
-              mountPath: /home/scion/.scion
             - name: settings
               mountPath: /home/scion/.scion/settings.yaml
               subPath: settings.yaml
@@ -122,8 +120,6 @@ spec:
             - name: workspace-gcs
               mountPath: /mnt/gcs
       volumes:
-        - name: scion-home
-          emptyDir: {}
         - name: settings
           secret:
             secretName: scion-hub-settings
