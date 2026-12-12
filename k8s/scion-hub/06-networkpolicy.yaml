@@ -21,6 +21,9 @@ spec:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: scion-system
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: jynko-plan
       ports:
         - protocol: TCP
           port: 8080
