@@ -6,5 +6,5 @@ metadata:
 data:
   HOME: "/home/scion"
   KUBECONFIG: ""
-  SCION_SERVER_BASE_URL: "https://scion.aparaturafiscala.ro"
+  SCION_SERVER_BASE_URL: "https://scion.example.com"
   SCION_REQUIRE_STABLE_SIGNING_KEY: "true"

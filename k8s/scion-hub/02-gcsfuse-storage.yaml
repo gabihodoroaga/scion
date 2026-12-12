@@ -14,7 +14,7 @@ spec:
     - gid=1000
   csi:
     driver: gcsfuse.csi.storage.gke.io
-    volumeHandle: aparaturafiscala-178410-jynko-scion-test
+    volumeHandle: YOUR_PROJECT_ID-jynko-scion
     volumeAttributes:
       skipCSIBucketAccessCheck: "true"
   claimRef:
@@ -53,7 +53,7 @@ spec:
     - gid=1000
   csi:
     driver: gcsfuse.csi.storage.gke.io
-    volumeHandle: aparaturafiscala-178410-jynko-scion-test
+    volumeHandle: YOUR_PROJECT_ID-jynko-scion
     volumeAttributes:
       skipCSIBucketAccessCheck: "true"
   claimRef:

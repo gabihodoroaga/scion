@@ -11,7 +11,7 @@ spec:
       namespace: default
       sectionName: https
   hostnames:
-    - scion.aparaturafiscala.ro
+    - scion.example.com
   rules:
     - matches:
         - path:
@@ -32,7 +32,7 @@ spec:
   default:
     iap:
       enabled: true
-      clientID: 32362200361-lld0bqto91v0pt6mo9llfo4lrgubva65.apps.googleusercontent.com
+      clientID: YOUR_WEB_IAP_CLIENT_ID
       oauth2ClientSecret:
         name: iap-oauth-credentials
     timeoutSec: 3600

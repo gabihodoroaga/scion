@@ -37,7 +37,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: hub
-          image: eu.gcr.io/aparaturafiscala-178410/jynko-scion/hub-gke:latest
+          image: YOUR_REGION-docker.pkg.dev/YOUR_PROJECT_ID/jynko/hub-gke:latest
           imagePullPolicy: Always
           args:
             - "server"
