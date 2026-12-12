@@ -630,7 +630,9 @@ func TestVerifyPodClaims_GCSFusePodAnnotations(t *testing.T) {
 
 		assert.Equal(t, "true", pod.Annotations["gke-gcsfuse/volumes"])
 		assert.Equal(t, "100m", pod.Annotations["gke-gcsfuse/cpu-request"], "caller override preserved")
+		assert.Equal(t, "500m", pod.Annotations["gke-gcsfuse/cpu-limit"])
 		assert.Equal(t, "128Mi", pod.Annotations["gke-gcsfuse/memory-request"])
+		assert.Equal(t, "512Mi", pod.Annotations["gke-gcsfuse/memory-limit"])
 		assert.Equal(t, "500Mi", pod.Annotations["gke-gcsfuse/ephemeral-storage-request"])
 	})
 

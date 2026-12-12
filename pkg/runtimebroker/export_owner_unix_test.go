@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
@@ -102,6 +103,61 @@ func TestReadOrCreateExportOwner_MissingDirIsNotCreated(t *testing.T) {
 	require.Error(t, err)
 	require.False(t, created)
 	require.NoDirExists(t, dir)
+}
+
+func TestReadOrCreateExportOwner_FallsBackToRenameWhenHardLinkUnsupported(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"EPERM (FUSE)", syscall.EPERM},
+		{"ENOSYS", syscall.ENOSYS},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			linkCalls := 0
+			prevLink := exportOwnerLink
+			exportOwnerLink = func(oldname, newname string) error {
+				linkCalls++
+				return &os.LinkError{Op: "link", Old: oldname, New: newname, Err: tc.err}
+			}
+			t.Cleanup(func() { exportOwnerLink = prevLink })
+
+			uid, gid, created, err := readOrCreateExportOwner(dir, 1000, 2000)
+			require.NoError(t, err)
+			require.True(t, created)
+			require.Equal(t, 1000, uid)
+			require.Equal(t, 2000, gid)
+			require.Equal(t, 1, linkCalls)
+			require.FileExists(t, filepath.Join(dir, api.ExportOwnerMarkerName))
+
+			// Subsequent reads must not invoke link at all.
+			uid2, gid2, created2, err := readOrCreateExportOwner(dir, 3000, 4000)
+			require.NoError(t, err)
+			require.False(t, created2)
+			require.Equal(t, 1000, uid2)
+			require.Equal(t, 2000, gid2)
+			require.Equal(t, 1, linkCalls)
+		})
+	}
+
+	t.Run("preserves concurrent marker created before rename fallback", func(t *testing.T) {
+		dir := t.TempDir()
+		prevLink := exportOwnerLink
+		exportOwnerLink = func(oldname, newname string) error {
+			if err := os.WriteFile(newname, []byte("9000:9001\n"), 0o644); err != nil {
+				return err
+			}
+			return &os.LinkError{Op: "link", Old: oldname, New: newname, Err: syscall.EPERM}
+		}
+		t.Cleanup(func() { exportOwnerLink = prevLink })
+
+		uid, gid, created, err := readOrCreateExportOwner(dir, 1000, 2000)
+		require.NoError(t, err)
+		require.False(t, created)
+		require.Equal(t, 9000, uid)
+		require.Equal(t, 9001, gid)
+	})
 }
 
 func TestEffectiveAgentOwnerIDs(t *testing.T) {

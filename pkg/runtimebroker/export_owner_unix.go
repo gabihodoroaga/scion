@@ -22,12 +22,23 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"github.com/GoogleCloudPlatform/scion/pkg/api"
 	"github.com/GoogleCloudPlatform/scion/pkg/projectfs"
 	"github.com/GoogleCloudPlatform/scion/pkg/provision"
 	scionrt "github.com/GoogleCloudPlatform/scion/pkg/runtime"
 )
+
+var exportOwnerLink = os.Link
+
+func isHardLinkUnsupported(err error) bool {
+	return errors.Is(err, errors.ErrUnsupported) ||
+		errors.Is(err, syscall.ENOSYS) ||
+		errors.Is(err, syscall.ENOTSUP) ||
+		errors.Is(err, syscall.EOPNOTSUPP) ||
+		errors.Is(err, syscall.EPERM)
+}
 
 // readOrCreateExportOwner returns the canonical owner uid:gid stored in
 // <dir>/.scion-export-owner (beside .scion-export-id), creating the marker
@@ -62,13 +73,33 @@ func readOrCreateExportOwner(dir string, uid, gid int) (int, int, bool, error) {
 		return 0, 0, false, fmt.Errorf("chmod export owner marker %s: %w", tmpName, err)
 	}
 	// Link fails with EEXIST when another broker created the marker first;
-	// either way the marker now exists and is read back.
-	linkErr := os.Link(tmpName, marker)
-	if linkErr != nil && !errors.Is(linkErr, fs.ErrExist) {
+	// either way the marker now exists and is read back. On FUSE mounts that
+	// do not implement hard links (e.g. GCS FUSE, where CreateLinkOp surfaces
+	// as EPERM/ENOSYS), re-check that no marker appeared concurrently and
+	// fall back to atomic same-directory rename.
+	created := false
+	linkErr := exportOwnerLink(tmpName, marker)
+	switch {
+	case linkErr == nil:
+		created = true
+	case errors.Is(linkErr, fs.ErrExist):
+		// Another broker created the marker concurrently.
+	case isHardLinkUnsupported(linkErr):
+		if existingUID, existingGID, rerr := readExportOwnerMarker(marker); rerr == nil || !errors.Is(rerr, fs.ErrNotExist) {
+			return existingUID, existingGID, false, rerr
+		}
+		if renameErr := os.Rename(tmpName, marker); renameErr != nil {
+			if existingUID, existingGID, rerr := readExportOwnerMarker(marker); rerr == nil {
+				return existingUID, existingGID, false, nil
+			}
+			return 0, 0, false, fmt.Errorf("create export owner marker %s: %w", marker, renameErr)
+		}
+		created = true
+	default:
 		return 0, 0, false, fmt.Errorf("create export owner marker %s: %w", marker, linkErr)
 	}
 	ownerUID, ownerGID, err = readExportOwnerMarker(marker)
-	return ownerUID, ownerGID, linkErr == nil && err == nil, err
+	return ownerUID, ownerGID, created && err == nil, err
 }
 
 // effectiveAgentOwnerIDs returns the effective uid and gid agents started by

@@ -52,7 +52,9 @@ const (
 var defaultGCSFusePodAnnotations = [][2]string{
 	{"gke-gcsfuse/volumes", "true"},
 	{"gke-gcsfuse/cpu-request", "50m"},
+	{"gke-gcsfuse/cpu-limit", "500m"},
 	{"gke-gcsfuse/memory-request", "128Mi"},
+	{"gke-gcsfuse/memory-limit", "512Mi"},
 	{"gke-gcsfuse/ephemeral-storage-request", "500Mi"},
 }
 
