@@ -15,7 +15,9 @@
 
 # Scion Base Image - Adds sciontool and scion user on top of core-base
 ARG BASE_IMAGE
+ARG JYNKO_GIT_SERVER_IMAGE
 ARG SCION_BINARIES=source
+FROM ${JYNKO_GIT_SERVER_IMAGE} AS jynko-git-server
 FROM ${BASE_IMAGE} AS base
 
 # Builder stage for source compilation
@@ -164,12 +166,12 @@ RUN printf '#!/bin/sh\nif [ -n "${SCION_AGENT_SLUG:-}" ] || [ -n "${SCION_AGENT_
     chmod +x /usr/local/bin/whoami
 
 # Install jynko CLI + git-remote-jynko helper and configure transport-only Git URL rewrites
-COPY --from=eu.gcr.io/aparaturafiscala-178410/jynko-git-server-prd:latest \
+ARG JYNKO_GIT_URL="http://jynko-git-server.jynko-git.svc.cluster.local/"
+COPY --from=jynko-git-server \
   /app/web/dist/web/browser/downloads/jynko-linux-amd64 /usr/local/bin/jynko
 RUN chmod 0755 /usr/local/bin/jynko && \
     ln -sf /usr/local/bin/jynko /usr/local/bin/git-remote-jynko && \
-    git config --system url."jynko::https://jynko-git-server-prd-d2lb6vh75a-ey.a.run.app/".insteadOf "https://jynko-git-server-prd-d2lb6vh75a-ey.a.run.app/" && \
-    git config --system url."jynko::https://jynko-git-server-prd-32362200361.europe-west3.run.app/".insteadOf "https://jynko-git-server-prd-32362200361.europe-west3.run.app/"
+    git config --system url."jynko::${JYNKO_GIT_URL}".insteadOf "${JYNKO_GIT_URL}"
 
 # Create dev-override bin directory at highest PATH priority.
 # When SCION_DEV_BINARIES is set, this directory is bind-mounted with
