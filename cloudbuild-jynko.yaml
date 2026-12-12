@@ -16,6 +16,7 @@ steps:
         docker build \
           --platform=linux/amd64 \
           --target=hub-gke \
+          --build-arg "GIT_COMMIT=${COMMIT_SHA:-}" \
           -t "${_REGISTRY}/hub-gke:$${TAG}" \
           -t "${_REGISTRY}/hub-gke:latest" \
           -f Dockerfile \
@@ -26,7 +27,7 @@ steps:
     args: ['push', '--all-tags', '${_REGISTRY}/hub-gke']
     waitFor: ['build-hub-gke']
 
-  # 2. Apply GKE manifests and roll out new scion-hub image
+  # 2. Render GKE manifests from placeholders, apply, and verify scion-hub rollout
   - name: 'gcr.io/cloud-builders/kubectl'
     id: 'deploy-hub-gke'
     entrypoint: 'bash'
@@ -40,18 +41,32 @@ steps:
       - |
         TAG="${SHORT_SHA:-manual}"
         gcloud container clusters get-credentials "${_CLUSTER_NAME}" --zone="${_CLUSTER_ZONE}" --project="${PROJECT_ID}"
-        sed -i "s|hub-gke:latest|hub-gke:$${TAG}|g" k8s/scion-hub/04-deployment-service.yaml
+        sed -i \
+          -e "s|YOUR_REGION-docker.pkg.dev/YOUR_PROJECT_ID/jynko/hub-gke:latest|${_REGISTRY}/hub-gke:$${TAG}|g" \
+          -e "s|YOUR_PROJECT_ID-jynko-scion|${_GCSFUSE_BUCKET}|g" \
+          -e "s|YOUR_PROJECT_ID|${PROJECT_ID}|g" \
+          -e "s|scion.example.com|${_HUB_HOST}|g" \
+          -e "s|YOUR_WEB_IAP_CLIENT_ID|${_WEB_IAP_CLIENT_ID}|g" \
+          k8s/scion-hub/*.yaml
+        if grep -rnE 'YOUR_(PROJECT_ID|REGION|WEB_IAP_CLIENT_ID)|scion\.example\.com' k8s/scion-hub/; then
+          echo "ERROR: unresolved placeholder(s) remain in k8s/scion-hub/ — check Cloud Build trigger substitutions" >&2
+          exit 1
+        fi
         kubectl apply -f k8s/scion-hub/
         kubectl rollout status deployment/scion-hub -n "${_HUB_NAMESPACE}" --timeout=180s
     waitFor: ['push-hub-gke']
 
 substitutions:
-  _REGISTRY: 'europe-west3-docker.pkg.dev/YOUR_PROJECT_ID/jynko'
+  _REGISTRY: 'europe-west3-docker.pkg.dev/${PROJECT_ID}/jynko'
+  _GCSFUSE_BUCKET: '${PROJECT_ID}-jynko-scion'
+  _HUB_HOST: 'scion.example.com'
+  _WEB_IAP_CLIENT_ID: 'YOUR_WEB_IAP_CLIENT_ID'
   _CLUSTER_NAME: 'ap-cluster-v2'
   _CLUSTER_ZONE: 'europe-west3-c'
   _HUB_NAMESPACE: 'scion-system'
 
 options:
+  dynamicSubstitutions: true
   machineType: 'E2_HIGHCPU_8'
   logging: CLOUD_LOGGING_ONLY
 timeout: '1800s'
