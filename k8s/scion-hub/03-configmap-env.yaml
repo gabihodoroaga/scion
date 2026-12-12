@@ -7,4 +7,5 @@ data:
   HOME: "/home/scion"
   KUBECONFIG: ""
   SCION_SERVER_BASE_URL: "https://scion.example.com"
+  SCION_SERVER_DATABASE_DRIVER: "postgres"
   SCION_REQUIRE_STABLE_SIGNING_KEY: "true"
