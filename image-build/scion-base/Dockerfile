@@ -179,10 +179,11 @@ RUN chmod 0755 /usr/local/bin/jynko && \
 RUN mkdir -p /opt/scion/bin
 ENV PATH="/opt/scion/bin:${PATH}"
 
-# Create scion user with passwordless sudo
+# Create scion user with passwordless sudo and guard .bashrc against zsh sourcing
 RUN useradd -m -s /bin/zsh -u 1000 scion && \
     echo "scion ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/scion && \
-    chmod 0440 /etc/sudoers.d/scion
+    chmod 0440 /etc/sudoers.d/scion && \
+    if [ -f /home/scion/.bashrc ]; then sed -i '1i [ -z "$BASH_VERSION" ] && return' /home/scion/.bashrc; fi
 
 # Precreate shared Scion home state so mounted file secrets and runtime
 # config writes do not force root-owned parent directories at startup.

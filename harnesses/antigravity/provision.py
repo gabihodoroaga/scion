@@ -247,12 +247,24 @@ ANTIGRAVITY_AUTH = scion_harness.AuthSpec(
 )
 
 
+_AGY_TOKEN_FILENAMES = (
+    "antigravity-oauth-token-unified",
+    "antigravity-oauth-token",
+)
+
+
+def _find_disk_oauth_token(home: str) -> str | None:
+    """Return the first existing Antigravity OAuth token file path under home."""
+    for name in _AGY_TOKEN_FILENAMES:
+        path = os.path.join(home, ".gemini", "antigravity-cli", name)
+        if os.path.isfile(path):
+            return path
+    return None
+
+
 def _has_disk_oauth_token(ctx: scion_harness.ProvisionContext) -> bool:
-    """Check if a bind-mounted antigravity-oauth-token exists on disk."""
-    path = os.path.join(
-        ctx.home, ".gemini", "antigravity-cli", "antigravity-oauth-token"
-    )
-    return os.path.isfile(path)
+    """Check if a bind-mounted Antigravity OAuth token exists on disk."""
+    return _find_disk_oauth_token(ctx.home) is not None
 
 
 def _select_usage_source() -> str:
@@ -388,18 +400,17 @@ def provision(ctx: scion_harness.ProvisionContext) -> None:
     elif method == "oauth-token":
         token_raw = _read_agy_token(ctx)
         if not token_raw:
-            oauth_token_path = os.path.join(
-                ctx.home, ".gemini", "antigravity-cli", "antigravity-oauth-token"
-            )
-            try:
-                with open(oauth_token_path, "r", encoding="utf-8") as f:
-                    token_raw = f.read().rstrip("\r\n")
-                if token_raw:
-                    ctx.info(
-                        f"read AGY_TOKEN from bind-mounted path {oauth_token_path}"
-                    )
-            except OSError:
-                pass
+            oauth_token_path = _find_disk_oauth_token(ctx.home)
+            if oauth_token_path:
+                try:
+                    with open(oauth_token_path, "r", encoding="utf-8") as f:
+                        token_raw = f.read().rstrip("\r\n")
+                    if token_raw:
+                        ctx.info(
+                            f"read AGY_TOKEN from bind-mounted path {oauth_token_path}"
+                        )
+                except OSError:
+                    pass
         if not token_raw:
             raise scion_harness.ProvisionError("AGY_TOKEN secret is empty")
         try:
@@ -590,7 +601,7 @@ def _generate_wrapper_script(
         secrets_dir = os.path.join(home, ".scion", "harness", "secrets")
     secret_path = os.path.join(secrets_dir, "AGY_TOKEN")
     oauth_token_path = os.path.join(
-        home, ".gemini", "antigravity-cli", "antigravity-oauth-token"
+        home, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified"
     )
     settings_path = os.path.join(
         home, ".gemini", "antigravity-cli", "settings.json"

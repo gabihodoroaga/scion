@@ -89,29 +89,41 @@ def _validate_refresh_token(token_raw: str) -> bool:
     return False
 
 
-_AGY_TOKEN_PATH = "~/.gemini/antigravity-cli/antigravity-oauth-token"
+_AGY_TOKEN_PATHS = (
+    "~/.gemini/antigravity-cli/antigravity-oauth-token-unified",
+    "~/.gemini/antigravity-cli/antigravity-oauth-token",
+)
 
 
 def _try_capture_token_file(force: bool, scope: str = "project") -> int | None:
-    """Attempt to capture AGY_TOKEN directly from the known disk path.
+    """Attempt to capture AGY_TOKEN directly from known disk paths.
 
     Returns an exit code on definitive result, or None to continue to keyring.
     """
-    expanded = scion_harness.expand_path(_AGY_TOKEN_PATH)
-    if not os.path.isfile(expanded):
-        return None
-    try:
-        with open(expanded, "r", encoding="utf-8") as f:
-            raw = f.read().rstrip("\r\n")
-    except OSError:
-        return None
-    if not raw:
+    token_path = None
+    expanded = ""
+    raw = ""
+    for candidate in _AGY_TOKEN_PATHS:
+        cand_expanded = scion_harness.expand_path(candidate)
+        if not os.path.isfile(cand_expanded):
+            continue
+        try:
+            with open(cand_expanded, "r", encoding="utf-8") as f:
+                cand_raw = f.read().rstrip("\r\n")
+        except OSError:
+            continue
+        if cand_raw:
+            token_path = candidate
+            expanded = cand_expanded
+            raw = cand_raw
+            break
+    if not token_path:
         return None
     if not _validate_refresh_token(raw):
         print("capture-auth: AGY_TOKEN file does not contain refresh_token", file=sys.stderr)
         return _CA_EXIT_ERROR
     cmd = ["scion", "secret", "set", "AGY_TOKEN", f"@{expanded}",
-           "--type", "file", "--target", _AGY_TOKEN_PATH,
+           "--type", "file", "--target", token_path,
            "--scope", scope]
     if force:
         cmd.append("--force")
@@ -122,7 +134,7 @@ def _try_capture_token_file(force: bool, scope: str = "project") -> int | None:
         return _CA_EXIT_ERROR
     outcome = scion_harness.secret_set_outcome(result, scope)
     if outcome in ("pending", "stored"):
-        print(scion_harness.captured_message("AGY_TOKEN", _AGY_TOKEN_PATH, outcome))
+        print(scion_harness.captured_message("AGY_TOKEN", token_path, outcome))
         return _CA_EXIT_OK
     if outcome == "held":
         print(scion_harness.held_message("AGY_TOKEN"))
@@ -168,7 +180,7 @@ def main() -> int:
         print("capture-auth: keyring token does not contain refresh_token", file=sys.stderr)
         return _CA_EXIT_ERROR
 
-    target = "~/.gemini/antigravity-cli/antigravity-oauth-token"
+    target = _AGY_TOKEN_PATHS[0]
     fd, tmp_path = tempfile.mkstemp(prefix="agy_token_", suffix=".json")
     try:
         with os.fdopen(fd, "w") as f:
