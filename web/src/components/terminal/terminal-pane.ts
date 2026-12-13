@@ -1818,10 +1818,9 @@ export class ScionTerminalPane extends LitElement {
 
   private async initTerminal(signal: AbortSignal): Promise<TerminalResources> {
     // Dynamic import — xterm.js requires DOM APIs not available during SSR
-    const [{ Terminal }, { FitAddon }, { WebLinksAddon }] = await Promise.all([
+    const [{ Terminal }, { FitAddon }] = await Promise.all([
       import('@xterm/xterm'),
       import('@xterm/addon-fit'),
-      import('@xterm/addon-web-links'),
     ]);
 
     signal.throwIfAborted();
@@ -1872,7 +1871,7 @@ export class ScionTerminalPane extends LitElement {
 
     this.fitAddon = new FitAddon();
     this.terminal.loadAddon(this.fitAddon);
-    this.terminal.loadAddon(new WebLinksAddon());
+    this.registerWrappedWebLinkProvider(this.terminal);
 
     this.terminalStyle = xtermStyle;
     this.shadowRoot?.appendChild(xtermStyle);
@@ -2135,6 +2134,97 @@ export class ScionTerminalPane extends LitElement {
         this.disposeTerminal();
       },
     };
+  }
+
+  private registerWrappedWebLinkProvider(terminal: XtermTerminal): void {
+    const URL_REGEX = /https?:\/\/[^\s<>"'`]+/g;
+    const MAX_WRAP_LINES = 20;
+
+    terminal.registerLinkProvider({
+      provideLinks(bufferLineNumber, callback) {
+        const buffer = terminal.buffer.active;
+        const targetIdx = bufferLineNumber - 1;
+        const cols = terminal.cols || 80;
+
+        const getRawLine = (idx: number): string => {
+          const line = buffer.getLine(idx);
+          return line ? line.translateToString(true) : '';
+        };
+
+        const continuesToNext = (idx: number): boolean => {
+          if (idx < 0 || idx + 1 >= buffer.length) return false;
+          const nextLine = buffer.getLine(idx + 1);
+          if (nextLine?.isWrapped) return true;
+          const raw = getRawLine(idx);
+          // tmux hard-wraps at the pane right edge without setting isWrapped;
+          // if the line reaches near the right margin and has no trailing space, treat as wrapped.
+          return raw.length >= cols - 1 && !/\s$/.test(raw);
+        };
+
+        let startIdx = targetIdx;
+        while (startIdx > 0 && targetIdx - startIdx < MAX_WRAP_LINES && continuesToNext(startIdx - 1)) {
+          startIdx--;
+        }
+
+        let endIdx = targetIdx;
+        while (
+          endIdx + 1 < buffer.length &&
+          endIdx - startIdx < MAX_WRAP_LINES &&
+          continuesToNext(endIdx)
+        ) {
+          endIdx++;
+        }
+
+        const segments: Array<{ idx: number; text: string; startOffset: number; endOffset: number }> = [];
+        let joined = '';
+        for (let i = startIdx; i <= endIdx; i++) {
+          const text = getRawLine(i);
+          const startOffset = joined.length;
+          joined += text;
+          segments.push({ idx: i, text, startOffset, endOffset: joined.length });
+        }
+
+        const offsetToPos = (offset: number): { x: number; y: number } => {
+          for (const seg of segments) {
+            if (offset <= seg.endOffset) {
+              return { x: offset - seg.startOffset + 1, y: seg.idx + 1 };
+            }
+          }
+          const last = segments[segments.length - 1];
+          return { x: last.text.length + 1, y: last.idx + 1 };
+        };
+
+        const links: Array<{
+          range: { start: { x: number; y: number }; end: { x: number; y: number } };
+          text: string;
+          activate: (event: MouseEvent, text: string) => void;
+        }> = [];
+
+        URL_REGEX.lastIndex = 0;
+        let match: RegExpExecArray | null;
+        while ((match = URL_REGEX.exec(joined)) !== null) {
+          const url = match[0].replace(/[.,;:!?)]+$/, '');
+          if (!url) continue;
+          const matchStart = match.index;
+          const matchEnd = matchStart + url.length;
+          const startPos = offsetToPos(matchStart);
+          const endPos = offsetToPos(matchEnd);
+          if (bufferLineNumber < startPos.y || bufferLineNumber > endPos.y) continue;
+          links.push({
+            range: {
+              start: startPos,
+              end: { x: Math.max(1, endPos.x - 1), y: endPos.y },
+            },
+            text: url,
+            activate: () => {
+              window.open(url, '_blank', 'noopener,noreferrer');
+            },
+          });
+        }
+
+        callback(links.length > 0 ? links : undefined);
+      },
+    });
   }
 
   /**
