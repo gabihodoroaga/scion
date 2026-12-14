@@ -2151,14 +2151,27 @@ export class ScionTerminalPane extends LitElement {
           return line ? line.translateToString(true) : '';
         };
 
+        const getIndent = (text: string): number => {
+          const m = text.match(/^( {1,4})\S/);
+          return m ? m[1].length : 0;
+        };
+
         const continuesToNext = (idx: number): boolean => {
           if (idx < 0 || idx + 1 >= buffer.length) return false;
           const nextLine = buffer.getLine(idx + 1);
           if (nextLine?.isWrapped) return true;
           const raw = getRawLine(idx);
-          // tmux hard-wraps at the pane right edge without setting isWrapped;
-          // if the line reaches near the right margin and has no trailing space, treat as wrapped.
-          return raw.length >= cols - 1 && !/\s$/.test(raw);
+          // tmux or TUI layouts (e.g. agy) hard-wrap near the right margin without setting isWrapped,
+          // and padded TUIs may repeat a 1-4 space left margin on each wrapped line.
+          const minWrapLen = Math.max(40, cols - 12);
+          if (raw.length < minWrapLen || /\s$/.test(raw)) return false;
+          const nextRaw = getRawLine(idx + 1);
+          if (!nextRaw) return false;
+          const curIndent = getIndent(raw);
+          const nextIndent = getIndent(nextRaw);
+          if (nextIndent > 0 && nextIndent !== curIndent) return false;
+          const nextTrimmed = nextRaw.slice(nextIndent);
+          return /^[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]/.test(nextTrimmed);
         };
 
         let startIdx = targetIdx;
@@ -2175,23 +2188,36 @@ export class ScionTerminalPane extends LitElement {
           endIdx++;
         }
 
-        const segments: Array<{ idx: number; text: string; startOffset: number; endOffset: number }> = [];
+        const segments: Array<{
+          idx: number;
+          text: string;
+          colOffset: number;
+          startOffset: number;
+          endOffset: number;
+        }> = [];
         let joined = '';
         for (let i = startIdx; i <= endIdx; i++) {
-          const text = getRawLine(i);
+          const raw = getRawLine(i);
+          const nextLine = buffer.getLine(i);
+          let colOffset = 0;
+          let text = raw;
+          if (i > startIdx && !nextLine?.isWrapped) {
+            colOffset = getIndent(raw);
+            text = raw.slice(colOffset);
+          }
           const startOffset = joined.length;
           joined += text;
-          segments.push({ idx: i, text, startOffset, endOffset: joined.length });
+          segments.push({ idx: i, text, colOffset, startOffset, endOffset: joined.length });
         }
 
         const offsetToPos = (offset: number): { x: number; y: number } => {
           for (const seg of segments) {
             if (offset <= seg.endOffset) {
-              return { x: offset - seg.startOffset + 1, y: seg.idx + 1 };
+              return { x: offset - seg.startOffset + seg.colOffset + 1, y: seg.idx + 1 };
             }
           }
           const last = segments[segments.length - 1];
-          return { x: last.text.length + 1, y: last.idx + 1 };
+          return { x: last.text.length + last.colOffset + 1, y: last.idx + 1 };
         };
 
         const links: Array<{
