@@ -37,11 +37,11 @@ steps:
       - '--build-arg'
       - 'BASE_IMAGE=${_REGISTRY}/core-base:latest'
       - '--build-arg'
-      - 'JYNKO_GIT_SERVER_IMAGE=${_REGISTRY}/jynko-git-server:latest'
+      - 'JYNKO_GIT_SERVER_IMAGE=${_JYNKO_GIT_SERVER_IMAGE}'
       - '--build-arg'
       - 'JYNKO_GIT_URL=${_JYNKO_GIT_URL}'
       - '--build-arg'
-      - 'GIT_COMMIT=${SHORT_SHA}'
+      - 'GIT_COMMIT=${_GIT_COMMIT}'
       - '-t'
       - '${_REGISTRY}/scion-base:latest'
       - '-f'
@@ -105,10 +105,13 @@ images:
   - '${_REGISTRY}/scion-claude:latest'
 
 substitutions:
-  _REGISTRY: 'europe-west3-docker.pkg.dev/YOUR_PROJECT_ID/jynko'
+  _REGISTRY: 'europe-west3-docker.pkg.dev/${PROJECT_ID}/jynko'
+  _JYNKO_GIT_SERVER_IMAGE: '${_REGISTRY}/jynko-git-server:latest'
   _JYNKO_GIT_URL: 'http://jynko-git-server.jynko-git.svc.cluster.local/'
+  _GIT_COMMIT: '${SHORT_SHA}'
 
 options:
+  dynamicSubstitutions: true
   machineType: 'E2_HIGHCPU_32'
   logging: CLOUD_LOGGING_ONLY
 timeout: '3600s'

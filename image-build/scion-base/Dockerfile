@@ -171,7 +171,9 @@ COPY --from=jynko-git-server \
   /app/web/dist/web/browser/downloads/jynko-linux-amd64 /usr/local/bin/jynko
 RUN chmod 0755 /usr/local/bin/jynko && \
     ln -sf /usr/local/bin/jynko /usr/local/bin/git-remote-jynko && \
-    git config --system url."jynko::${JYNKO_GIT_URL}".insteadOf "${JYNKO_GIT_URL}"
+    for u in ${JYNKO_GIT_URL}; do \
+      git config --system url."jynko::${u}".insteadOf "${u}"; \
+    done
 
 # Create dev-override bin directory at highest PATH priority.
 # When SCION_DEV_BINARIES is set, this directory is bind-mounted with
